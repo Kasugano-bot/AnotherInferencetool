@@ -257,6 +257,7 @@ class CudaEvent {
   Status create(int device_id, bool enable_timing = true);
   void destroy();
   Status record(const CudaStream& stream);
+  Status record_raw(void* raw_cuda_stream);
   Status synchronize() const;
   Status wait_on(const CudaStream& stream) const;
   static float elapsed_ms(const CudaEvent& start, const CudaEvent& end);
@@ -310,6 +311,7 @@ Status cuda_enable_peer_access(int src_dev, int dst_dev);
 Status cuda_memcpy_async(void* dst, const void* src, size_t nbytes,
                          MemorySpace dst_space, MemorySpace src_space,
                          void* cuda_stream);
+Status cuda_stream_synchronize(void* raw_cuda_stream);
 
 // Bump-allocated VRAM workspace with checkpoint/restore for mutually exclusive
 // Chunked Prefill / Streaming Vision Tower / Decode scratch reuse.

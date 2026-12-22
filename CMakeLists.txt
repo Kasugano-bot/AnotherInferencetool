@@ -159,9 +159,10 @@ add_library(ait_host STATIC
   src/host/kv_tier_mgr.cpp
   src/host/prefix_cache.cpp
   src/host/vision_preproc.cpp
+  src/host/tokenizer.cpp
   src/host/telemetry_collector.cpp
 )
-target_link_libraries(ait_host PUBLIC ait_core ${AIT_NVML_LIBS} ${AIT_MEDIA_LIBS})
+target_link_libraries(ait_host PUBLIC ait_core ${CMAKE_DL_LIBS} ${AIT_NVML_LIBS} ${AIT_MEDIA_LIBS})
 if(AIT_HAS_NVML)
   target_include_directories(ait_host PRIVATE ${AIT_NVML_INCLUDES})
 endif()

@@ -31,9 +31,18 @@ Status hc_final_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorVi
                          void*, size_t, void*) {
   return Status::error("CUDA disabled");
 }
-Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const TensorView&, const TensorView&,
-                          const TensorView&, const TensorView&, const TensorView&, const TensorView&,
-                          TensorView&, TensorView&, float, void*, size_t, void*) {
+Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const QuantLinearDesc&,
+                          const QuantLinearDesc&, const TensorView&, const TensorView&,
+                          const TensorView&, const TensorView&, TensorView&, TensorView&,
+                          float, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status mtp_input_fuse_bf16(const TensorView&, const TensorView&, const TensorView&,
+                           const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&,
+                           TensorView&, float, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status qsa_split_q_gate_bf16(const TensorView&, TensorView&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
 Status moe_router_topk_bf16(const TensorView&, const TensorView&, TensorView&, TensorView&,
@@ -100,6 +109,11 @@ Status deltanet_prefill_chunkwise(const TensorView&, const TensorView&, const Te
 }  // namespace deltanet
 
 namespace qsa {
+Status qsa_indexer_compress_k_bf16(const TensorView&, const TensorView&, const TensorView&,
+                                   double, const std::array<int32_t, 3>&, float,
+                                   QsaLayerCacheView&, int32_t, void*) {
+  return Status::error("CUDA disabled");
+}
 Status qsa_kv_append(const TensorView&, const TensorView&, const TensorView&,
                      QsaLayerCacheView&, int32_t, void*) {
   return Status::error("CUDA disabled");
@@ -122,6 +136,16 @@ Status qsa_prefill_attn(const TensorView&, const TensorView&, const TensorView&,
 namespace vit {
 Status vit_patch_embed_bf16(const TensorView&, const TensorView&, const TensorView&,
                             TensorView&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status vit_add_pos_embed_bf16(TensorView&, const TensorView&, const TensorView&, int32_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status vit_layernorm_bf16(const TensorView&, const TensorView&, const TensorView&, TensorView&,
+                          float, void*) {
+  return Status::error("CUDA disabled");
+}
+Status vit_gelu_tanh_bf16(const TensorView&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
 Status vit_rotary_2d_bf16(TensorView&, TensorView&, const TensorView&, const TensorView&, void*) {

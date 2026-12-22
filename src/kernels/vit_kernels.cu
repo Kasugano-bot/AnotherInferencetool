@@ -8,6 +8,19 @@ Status vit_patch_embed_bf16(const TensorView&, const TensorView&, const TensorVi
   return Status::error("vit::vit_patch_embed_bf16 not yet implemented (owned by @kernels)");
 }
 
+Status vit_add_pos_embed_bf16(TensorView&, const TensorView&, const TensorView&, int32_t, void*) {
+  return Status::error("vit::vit_add_pos_embed_bf16 not yet implemented (owned by @kernels)");
+}
+
+Status vit_layernorm_bf16(const TensorView&, const TensorView&, const TensorView&, TensorView&,
+                          float, void*) {
+  return Status::error("vit::vit_layernorm_bf16 not yet implemented (owned by @kernels)");
+}
+
+Status vit_gelu_tanh_bf16(const TensorView&, TensorView&, void*) {
+  return Status::error("vit::vit_gelu_tanh_bf16 not yet implemented (owned by @kernels)");
+}
+
 Status vit_rotary_2d_bf16(TensorView&, TensorView&, const TensorView&, const TensorView&, void*) {
   return Status::error("vit::vit_rotary_2d_bf16 not yet implemented (owned by @kernels)");
 }

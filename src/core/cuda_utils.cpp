@@ -171,9 +171,13 @@ void CudaEvent::destroy() {
 }
 
 Status CudaEvent::record(const CudaStream& stream) {
+  return record_raw(stream.native_handle());
+}
+
+Status CudaEvent::record_raw(void* raw_cuda_stream) {
   if (!handle_) return Status::error("CudaEvent not created");
   return cuda_err(cudaEventRecord(reinterpret_cast<cudaEvent_t>(handle_),
-                                  reinterpret_cast<cudaStream_t>(stream.native_handle())),
+                                  reinterpret_cast<cudaStream_t>(raw_cuda_stream)),
                   "cudaEventRecord");
 }
 
@@ -326,6 +330,11 @@ Status cuda_memcpy_async(void* dst, const void* src, size_t nbytes,
                   "cudaMemcpyAsync");
 }
 
+Status cuda_stream_synchronize(void* raw_cuda_stream) {
+  return cuda_err(cudaStreamSynchronize(reinterpret_cast<cudaStream_t>(raw_cuda_stream)),
+                  "cudaStreamSynchronize");
+}
+
 #else  // Host-only build (AIT_ENABLE_CUDA=OFF, e.g. macOS syntax & unit test verification)
 
 CudaStream::~CudaStream() { destroy(); }
@@ -375,6 +384,7 @@ Status CudaEvent::create(int device_id, bool) {
 }
 void CudaEvent::destroy() { handle_ = nullptr; device_id_ = -1; }
 Status CudaEvent::record(const CudaStream&) { return Status::ok(); }
+Status CudaEvent::record_raw(void*) { return Status::ok(); }
 Status CudaEvent::synchronize() const { return Status::ok(); }
 Status CudaEvent::wait_on(const CudaStream&) const { return Status::ok(); }
 float CudaEvent::elapsed_ms(const CudaEvent&, const CudaEvent&) { return 0.0f; }
@@ -423,6 +433,7 @@ Status cuda_memcpy_async(void* dst, const void* src, size_t nbytes,
   if (nbytes > 0) std::memcpy(dst, src, nbytes);
   return Status::ok();
 }
+Status cuda_stream_synchronize(void*) { return Status::ok(); }
 
 #endif
 

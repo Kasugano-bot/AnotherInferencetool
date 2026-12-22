@@ -45,7 +45,8 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
     "ready": true,
     "uptime_sec": 412.7,
     "active_requests": 1,
-    "queued_requests": 0
+    "queued_requests": 0,
+    "total_requests": 42
   },
   "gpus": [
     {
@@ -61,9 +62,14 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
       "gpu_util_pct": 97.0,
       "mem_util_pct": 89.0,
       "vram_used_mb": 10240.0,
-      "vram_total_mb": 11930.0,
+      "vram_usable_mb": 11930.0,
+      "vram_total_mb": 12288.0,
       "pcie_tx_mbps": 1420.0,
       "pcie_rx_mbps": 1390.0,
+      "pstate": "P0",
+      "pcie_gen": 4,
+      "pcie_width": 8,
+      "throttle_reasons": [],
       "vram_breakdown": {
         "moe_mb": 7919.6,
         "dense_mb": 532.5,
@@ -107,9 +113,16 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
   ],
   "host": {
     "cpu_util_pct": 28.4,
+    "cpu_threads_util_pct": [30.1, 25.4, 29.0, 27.8, 31.2, 26.5, 28.0, 29.4, 24.1, 27.9, 30.0, 28.6, 26.2, 29.1, 27.5, 28.8],
+    "cpu_clock_mhz": 3600.0,
+    "cpu_boost_enabled": false,
+    "cpu_temp_c": 54.5,
+    "load_avg": [1.82, 1.65, 1.41],
     "ram_used_mb": 29184.0,
     "ram_total_mb": 65536.0,
     "pinned_ram_mb": 25800.0,
+    "swap_used_mb": 0.0,
+    "swap_total_mb": 8192.0,
     "ram_breakdown": {
       "engram_mb": 20971.5,
       "embed_mb": 1044.5,
@@ -117,9 +130,13 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
       "cold_kv_mb": 2744.3,
       "radix_l1_mb": 118.1
     },
+    "nvme_temp_c": 41.0,
     "nvme_read_mbps": 42.5,
     "nvme_write_mbps": 8.2,
     "nvme_iops": 1850.0,
+    "nvme_used_gb": 178.0,
+    "nvme_total_gb": 1000.0,
+    "io_uring_hit_rate": 0.96,
     "radix_l2_used_gb": 12.4,
     "radix_l2_max_gb": 256.0
   },
@@ -131,6 +148,7 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
     "avg_ttft_ms": 310.5,
     "mtp_accept_rate": 0.74,
     "mtp_avg_accepted_tokens": 3.22,
+    "mtp_speedup": 1.90,
     "allreduce_avg_us": 3.09,
     "active_context_len": 16384,
     "total_tokens_generated": 124850,
@@ -352,4 +370,4 @@ Supports standard OpenAI multimodal content blocks plus native video frames, rea
 
 ## 5. Static WebUI Serving
 
-When `--webui-dist <dir>` exists (default `webui/dist`), the HTTP server serves static files from that directory on `/` (with SPA fallback to `index.html` for non-`/api/` and non-`/v1/` paths).
+When `--webui-dist <dir>` exists (default `web/dist`, with automatic fallback to `webui/dist`), the HTTP server serves static files from that directory on `/` (with SPA fallback to `index.html` for non-`/api/` and non-`/v1/` paths).

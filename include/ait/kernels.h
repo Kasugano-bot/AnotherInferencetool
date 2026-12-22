@@ -99,10 +99,11 @@ Status hc_final_mix_bf16(const TensorView& hc_stream_in,
 //   g = sum_d(K * Q) / sqrt(2048); g = sign(g) * sqrt(max(|g|, 1e-6))
 //   gv = (sigmoid(g) * V.unsqueeze(-2)).flatten(-2) [8192]
 //   H_out = H + gv + silu(causal_conv1d_dil3(GroupedRMSNorm_1p(gv, 2048)))
+// key_proj & val_proj use QuantLinearDesc so speed (W4), fidelity (W8), and lossless BF16 (None) all work seamlessly.
 Status ple_conv_gate_bf16(const TensorView& engram_emb_bf16,  // [T, 2048] from Tier-1/2 EngramTable
                           const TensorView& hc_stream_in,     // [T, 8192]
-                          const TensorView& key_proj,         // [8192, 2048]
-                          const TensorView& val_proj,         // [2048, 2048]
+                          const QuantLinearDesc& key_proj,    // [8192, 2048]
+                          const QuantLinearDesc& val_proj,    // [2048, 2048]
                           const TensorView& conv1d_weight,    // [8192, 1, 4]
                           const TensorView& norm_query,       // [8192]
                           const TensorView& norm_key,         // [8192]
@@ -113,6 +114,28 @@ Status ple_conv_gate_bf16(const TensorView& engram_emb_bf16,  // [T, 2048] from 
                           void* workspace,
                           size_t workspace_bytes,
                           void* cuda_stream);
+
+// MTP input fusion:
+//   e = fc_embedding(GemmaRMSNorm_1p(embed(tok), 2048))
+//   h = fc_hidden(GemmaRMSNorm_1p_ungrouped(H_prev_8192, 8192).view(4, 2048))
+//   H_mtp_in = (e.unsqueeze(-2) + h).view(8192)
+Status mtp_input_fuse_bf16(const TensorView& token_embed_bf16,      // [T, 2048]
+                           const TensorView& prev_hc_stream_bf16,   // [T, 8192]
+                           const TensorView& pre_fc_norm_embed,     // [2048]
+                           const TensorView& pre_fc_norm_hidden,    // [8192] ungrouped GemmaRMSNorm!
+                           const QuantLinearDesc& fc_embedding,     // [2048, 2048]
+                           const QuantLinearDesc& fc_hidden,        // [2048, 2048]
+                           TensorView& out_mtp_hc_stream_bf16,      // [T, 8192]
+                           float eps,
+                           void* workspace,
+                           size_t workspace_bytes,
+                           void* cuda_stream);
+
+// Split per-head interleaved QSA q_proj output [T, Hq_local, 512] -> Q[T, Hq_local, 256] + gate[T, Hq_local, 256].
+Status qsa_split_q_gate_bf16(const TensorView& q_and_gate_interleaved,
+                             TensorView& q_out,
+                             TensorView& gate_out,
+                             void* cuda_stream);
 
 // MoE Router GEMV/GEMM + Top-K selection + renormalization (replicated on both GPUs for zero-dispatch EP=2).
 // router_weight: [num_experts, hidden_size] BF16
@@ -305,22 +328,27 @@ namespace qsa {
 
 struct QsaLayerCacheView {
   KvMode kv_mode = KvMode::Fp4Vram;
-  int32_t layer_qsa_idx = 0;       // [0..9]
+  int32_t layer_qsa_idx = 0;       // [0..9] (10 for MTP QSA layer)
   int32_t seq_len = 0;             // Current total tokens stored
   int32_t max_blocks = 65536;      // 262144 / 4
-  int32_t block_size = 4;
-  int32_t top_k_blocks = 512;
-  int32_t local_window_tokens = 512;
+  int32_t block_size = 4;          // indexer_compress_ratio = 4
+  int32_t top_k_blocks = 512;      // Top-512 causal complete blocks (+ incomplete tail 0..3 tokens)
   int32_t num_kv_heads_local = 1;  // TP=2 over 2 KV heads -> 1 KV head per GPU!
   int32_t head_dim = 256;
-  int32_t indexer_n_heads = 4;
+  int32_t indexer_n_heads = 4;     // index_qk_proj[640,2048] is replicated on both GPUs!
   int32_t indexer_kv_heads = 1;
   int32_t indexer_head_dim = 128;
 
-  // GPU-resident 256K FP8 Indexer keys (~80 MB/GPU across 10 layers):
+  // GPU-resident 256K FP8 Indexer keys (~80 MB/GPU across 10+1 layers):
   // [max_blocks, indexer_kv_heads=1, indexer_head_dim=128] FP8_E4M3 + [max_blocks, 1] FP16
   TensorView indexer_k_fp8;
   TensorView indexer_k_scales;
+
+  // Cross-step incomplete 0..3 token tail buffer for 4-token Indexer compression:
+  // Stores raw per-token k_i [batch, 4, 1, 128] BF16 + 3D mRoPE pos_ids [3, batch] of block's 1st token.
+  TensorView indexer_k_tail_bf16;
+  TensorView indexer_tail_start_pos;  // int32 [3, batch]
+  int32_t indexer_tail_len = 0;       // 0..3 (seq_len % block_size)
 
   // GPU-resident KV pool (full 256K in Fp4Vram/Fp8Vram, or Hot Pool in Fp8Tiered/Bf16Tiered)
   // Layout: [num_gpu_slots, num_kv_heads_local, block_size, head_dim_packed]
@@ -333,6 +361,20 @@ struct QsaLayerCacheView {
   // or -1 if the block is currently Cold in Tier-1 Pinned RAM!
   TensorView block_table;  // int32 [max_blocks]
 };
+
+// Compress per-token raw indexer_k_raw_bf16 [batch, num_tokens, 1, 128] across 4-token blocks:
+//   FP32 mean(4 tokens) -> GemmaRMSNorm_1p(128) -> interleaved mRoPE_64(first token pos_id)
+//   -> quantize to FP8-E4M3 + FP16 scale into cache.indexer_k_fp8 / cache.indexer_k_scales,
+//   maintaining cache.indexer_k_tail_bf16 across decode steps when num_tokens % 4 != 0.
+Status qsa_indexer_compress_k_bf16(const TensorView& indexer_k_raw_bf16,
+                                   const TensorView& k_layernorm_weight,
+                                   const TensorView& pos_ids,  // int32 [3, num_tokens]
+                                   double rope_theta,
+                                   const std::array<int32_t, 3>& mrope_section,
+                                   float eps,
+                                   QsaLayerCacheView& cache,
+                                   int32_t start_pos,
+                                   void* cuda_stream);
 
 // Append newly computed K/V [batch, num_tokens, Hkv_local, D] and Indexer K into cache.
 Status qsa_kv_append(const TensorView& k_bf16,
@@ -398,6 +440,24 @@ Status vit_patch_embed_bf16(const TensorView& patches_bf16,
                             const TensorView& bias_bf16,
                             TensorView& out_bf16,
                             void* cuda_stream);
+
+// Bilinear align_corners=True interpolation of pos_embed[48*48, 1152] + in-place add to patch tokens.
+Status vit_add_pos_embed_bf16(TensorView& patches_inout,
+                              const TensorView& pos_embed_bf16,  // [2304, 1152]
+                              const TensorView& grid_thw,        // int32 [num_items, 3]
+                              int32_t spatial_merge_size,
+                              void* cuda_stream);
+
+// Standard LayerNorm (mean + variance, eps=1e-6) with weight and bias for Vision Tower blocks & merger.
+Status vit_layernorm_bf16(const TensorView& x,
+                          const TensorView& weight,
+                          const TensorView& bias,
+                          TensorView& out,
+                          float eps,
+                          void* cuda_stream);
+
+// Elementwise gelu_pytorch_tanh activation for Vision Tower MLP.
+Status vit_gelu_tanh_bf16(const TensorView& x, TensorView& out, void* cuda_stream);
 
 // 2D spatial RoPE for variable-resolution images & video frame pairs.
 Status vit_rotary_2d_bf16(TensorView& q_inout,

@@ -20,6 +20,7 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   eng["uptime_sec"] = snap.engine.uptime_sec;
   eng["active_requests"] = snap.engine.active_requests;
   eng["queued_requests"] = snap.engine.queued_requests;
+  eng["total_requests"] = snap.engine.total_requests;
   root["engine"] = std::move(eng);
 
   JsonValue gpus = JsonValue::array();
@@ -37,9 +38,16 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
     jg["gpu_util_pct"] = g.gpu_util_pct;
     jg["mem_util_pct"] = g.mem_util_pct;
     jg["vram_used_mb"] = g.vram_used_mb;
+    jg["vram_usable_mb"] = g.vram_usable_mb;
     jg["vram_total_mb"] = g.vram_total_mb;
     jg["pcie_tx_mbps"] = g.pcie_tx_mbps;
     jg["pcie_rx_mbps"] = g.pcie_rx_mbps;
+    jg["pstate"] = g.pstate;
+    jg["pcie_gen"] = g.pcie_gen;
+    jg["pcie_width"] = g.pcie_width;
+    JsonValue tr = JsonValue::array();
+    for (const auto& r : g.throttle_reasons) tr.push_back(r);
+    jg["throttle_reasons"] = std::move(tr);
 
     JsonValue vb = JsonValue::object();
     vb["moe_mb"] = g.vram_breakdown.moe_mb;
@@ -59,9 +67,20 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
 
   JsonValue host = JsonValue::object();
   host["cpu_util_pct"] = snap.host.cpu_util_pct;
+  JsonValue cpu_thr = JsonValue::array();
+  for (double u : snap.host.cpu_threads_util_pct) cpu_thr.push_back(u);
+  host["cpu_threads_util_pct"] = std::move(cpu_thr);
+  host["cpu_clock_mhz"] = snap.host.cpu_clock_mhz;
+  host["cpu_boost_enabled"] = snap.host.cpu_boost_enabled;
+  host["cpu_temp_c"] = snap.host.cpu_temp_c;
+  JsonValue la = JsonValue::array();
+  for (double x : snap.host.load_avg) la.push_back(x);
+  host["load_avg"] = std::move(la);
   host["ram_used_mb"] = snap.host.ram_used_mb;
   host["ram_total_mb"] = snap.host.ram_total_mb;
   host["pinned_ram_mb"] = snap.host.pinned_ram_mb;
+  host["swap_used_mb"] = snap.host.swap_used_mb;
+  host["swap_total_mb"] = snap.host.swap_total_mb;
   JsonValue rb = JsonValue::object();
   rb["engram_mb"] = snap.host.ram_breakdown.engram_mb;
   rb["embed_mb"] = snap.host.ram_breakdown.embed_mb;
@@ -69,9 +88,13 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   rb["cold_kv_mb"] = snap.host.ram_breakdown.cold_kv_mb;
   rb["radix_l1_mb"] = snap.host.ram_breakdown.radix_l1_mb;
   host["ram_breakdown"] = std::move(rb);
+  host["nvme_temp_c"] = snap.host.nvme_temp_c;
   host["nvme_read_mbps"] = snap.host.nvme_read_mbps;
   host["nvme_write_mbps"] = snap.host.nvme_write_mbps;
   host["nvme_iops"] = snap.host.nvme_iops;
+  host["nvme_used_gb"] = snap.host.nvme_used_gb;
+  host["nvme_total_gb"] = snap.host.nvme_total_gb;
+  host["io_uring_hit_rate"] = snap.host.io_uring_hit_rate;
   host["radix_l2_used_gb"] = snap.host.radix_l2_used_gb;
   host["radix_l2_max_gb"] = snap.host.radix_l2_max_gb;
   root["host"] = std::move(host);
@@ -84,6 +107,7 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   inf["avg_ttft_ms"] = snap.inference.avg_ttft_ms;
   inf["mtp_accept_rate"] = snap.inference.mtp_accept_rate;
   inf["mtp_avg_accepted_tokens"] = snap.inference.mtp_avg_accepted_tokens;
+  inf["mtp_speedup"] = snap.inference.mtp_speedup;
   inf["allreduce_avg_us"] = snap.inference.allreduce_avg_us;
   inf["active_context_len"] = snap.inference.active_context_len;
   inf["total_tokens_generated"] = snap.inference.total_tokens_generated;

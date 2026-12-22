@@ -34,9 +34,14 @@ struct GpuTelemetry {
   double gpu_util_pct = 0.0;
   double mem_util_pct = 0.0;
   double vram_used_mb = 0.0;
-  double vram_total_mb = 11930.0;  // 11.65 GiB verified usable VRAM on RTX 3060 12 GB
+  double vram_usable_mb = 11930.0;  // 11.65 GiB verified usable VRAM on RTX 3060 12 GB
+  double vram_total_mb = 12288.0;   // 12.00 GiB nominal VRAM
   double pcie_tx_mbps = 0.0;
   double pcie_rx_mbps = 0.0;
+  std::string pstate = "P0";
+  uint32_t pcie_gen = 4;
+  uint32_t pcie_width = 8;
+  std::vector<std::string> throttle_reasons;
   GpuVramBreakdown vram_breakdown;
 };
 
@@ -50,13 +55,24 @@ struct HostRamBreakdown {
 
 struct HostTelemetry {
   double cpu_util_pct = 0.0;
+  std::vector<double> cpu_threads_util_pct;  // 16 logical threads on Ryzen 7 5700X
+  double cpu_clock_mhz = 0.0;
+  bool cpu_boost_enabled = false;
+  double cpu_temp_c = 0.0;
+  std::array<double, 3> load_avg = {0.0, 0.0, 0.0};
   double ram_used_mb = 0.0;
   double ram_total_mb = 65536.0;
   double pinned_ram_mb = 0.0;
+  double swap_used_mb = 0.0;
+  double swap_total_mb = 0.0;
   HostRamBreakdown ram_breakdown;
+  double nvme_temp_c = 0.0;
   double nvme_read_mbps = 0.0;
   double nvme_write_mbps = 0.0;
   double nvme_iops = 0.0;
+  double nvme_used_gb = 0.0;
+  double nvme_total_gb = 1000.0;
+  double io_uring_hit_rate = 0.0;
   double radix_l2_used_gb = 0.0;
   double radix_l2_max_gb = 256.0;
 };
@@ -75,6 +91,7 @@ struct EngineTelemetry {
   double uptime_sec = 0.0;
   uint32_t active_requests = 0;
   uint32_t queued_requests = 0;
+  uint64_t total_requests = 0;
 };
 
 struct InferenceTelemetry {
@@ -85,6 +102,7 @@ struct InferenceTelemetry {
   double avg_ttft_ms = 0.0;
   double mtp_accept_rate = 0.0;          // 0.0 - 1.0
   double mtp_avg_accepted_tokens = 1.0;  // 1.0 - (K+1)
+  double mtp_speedup = 1.0;
   double allreduce_avg_us = 0.0;
   uint32_t active_context_len = 0;
   uint64_t total_tokens_generated = 0;
