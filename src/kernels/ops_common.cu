@@ -349,6 +349,87 @@ __global__ void apply_mrope_bf16_kernel(
   }
 }
 
+__global__ void apply_mrope_batched_bf16_kernel(
+    __nv_bfloat16* __restrict__ q,
+    __nv_bfloat16* __restrict__ k,
+    const int32_t* __restrict__ d_pos_ids_3d,
+    const int32_t* __restrict__ d_slot_ids,
+    const int32_t* __restrict__ d_start_pos_per_slot,
+    const int32_t* __restrict__ d_mrope_delta_per_slot,
+    int32_t batch_size,
+    int32_t num_q_heads,
+    int32_t num_k_heads,
+    int32_t head_dim,
+    int32_t rotary_dim,
+    double rope_theta,
+    bool interleaved,
+    int32_t sec0,
+    int32_t sec1,
+    int32_t sec2) {
+  const int32_t b = blockIdx.x;
+  if (b >= batch_size) return;
+  const int32_t half_dim = rotary_dim >> 1;
+  const int32_t total_heads = num_q_heads + (k != nullptr ? num_k_heads : 0);
+
+  double pos_t, pos_h, pos_w;
+  if (d_pos_ids_3d != nullptr) {
+    pos_t = static_cast<double>(d_pos_ids_3d[0 * batch_size + b]);
+    pos_h = static_cast<double>(d_pos_ids_3d[1 * batch_size + b]);
+    pos_w = static_cast<double>(d_pos_ids_3d[2 * batch_size + b]);
+  } else {
+    const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+    const int32_t delta = (d_mrope_delta_per_slot != nullptr) ? d_mrope_delta_per_slot[slot] : 0;
+    const double p = static_cast<double>(d_start_pos_per_slot[slot] + delta);
+    pos_t = p;
+    pos_h = p;
+    pos_w = p;
+  }
+
+  __shared__ float s_cos[128];
+  __shared__ float s_sin[128];
+
+  for (int32_t j = threadIdx.x; j < half_dim; j += blockDim.x) {
+    double pos = pos_t;
+    if (interleaved) {
+      if ((j % 3) == 1 && j < sec1 * 3) {
+        pos = pos_h;
+      } else if ((j % 3) == 2 && j < sec2 * 3) {
+        pos = pos_w;
+      }
+    } else {
+      if (j < sec0) pos = pos_t;
+      else if (j < sec0 + sec1) pos = pos_h;
+      else pos = pos_w;
+    }
+    double inv_freq = 1.0 / pow(rope_theta, static_cast<double>(2 * j) / static_cast<double>(rotary_dim));
+    float angle = static_cast<float>(pos * inv_freq);
+    float c, s;
+    __sincosf(angle, &s, &c);
+    s_cos[j] = bf16_to_f32(f32_to_bf16(c));
+    s_sin[j] = bf16_to_f32(f32_to_bf16(s));
+  }
+  __syncthreads();
+
+  const int32_t work = total_heads * half_dim;
+  for (int32_t idx = threadIdx.x; idx < work; idx += blockDim.x) {
+    const int32_t h = idx / half_dim;
+    const int32_t j = idx % half_dim;
+    __nv_bfloat16* ptr = nullptr;
+    if (h < num_q_heads) {
+      ptr = q + (static_cast<int64_t>(b) * num_q_heads + h) * head_dim;
+    } else {
+      const int32_t kh = h - num_q_heads;
+      ptr = k + (static_cast<int64_t>(b) * num_k_heads + kh) * head_dim;
+    }
+    float x1 = bf16_to_f32(ptr[j]);
+    float x2 = bf16_to_f32(ptr[j + half_dim]);
+    float c = s_cos[j];
+    float s = s_sin[j];
+    ptr[j] = f32_to_bf16(x1 * c - x2 * s);
+    ptr[j + half_dim] = f32_to_bf16(x2 * c + x1 * s);
+  }
+}
+
 // ===========================================================================
 // 5. High-Bandwidth Batched (M=1..4) BF16 & W8A16 Dense Linear Kernels (sm_86)
 //    Reads each weight row ONCE across all M=1..4 tokens (eliminates 4x MTP verify BW waste!)
@@ -1423,6 +1504,234 @@ __global__ void ple_dilated_conv1d_combine_kernel(
   for (int i = 0; i < state_len; ++i) {
     int32_t src_t = seq_len - state_len + i;
     st_ptr[i] = f32_to_bf16(read_u(src_t));
+  }
+}
+
+// Batched 1-step-per-slot Layer-1 PLE dilated causal conv1d + residual combine (CUDA Graph capturable).
+// Updates ONLY conv_states_pool[slot] for active slots in d_slot_ids[0..batch_size-1].
+__global__ void ple_dilated_conv1d_combine_batched_kernel(
+    const __nv_bfloat16* __restrict__ H_in,         // [B, channels]
+    const __nv_bfloat16* __restrict__ gv,           // [B, channels]
+    const __nv_bfloat16* __restrict__ gv_norm,      // [B, channels]
+    const __nv_bfloat16* __restrict__ conv_weight,  // [channels, kernel_size]
+    __nv_bfloat16* __restrict__ conv_states_pool,   // [max_slots, channels, state_len]
+    const int32_t* __restrict__ d_slot_ids,         // optional [B]
+    __nv_bfloat16* __restrict__ H_out,              // [B, channels]
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t channels,
+    int32_t kernel_size,
+    int32_t dilation) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total_bc = static_cast<int64_t>(batch_size) * channels;
+  if (idx >= total_bc) return;
+
+  const int32_t b = static_cast<int32_t>(idx / channels);
+  const int32_t c = static_cast<int32_t>(idx % channels);
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int32_t state_len = (kernel_size - 1) * dilation;  // 9 for k=4, d=3
+  __nv_bfloat16* st_ptr =
+      conv_states_pool + (static_cast<int64_t>(slot) * channels + c) * state_len;
+
+  __nv_bfloat16 old_bf16[16];
+  for (int32_t i = 0; i < state_len && i < 16; ++i) {
+    old_bf16[i] = st_ptr[i];
+  }
+
+  const __nv_bfloat16 u_cur_bf16 = gv_norm[idx];
+  const float u_cur = bf16_to_f32(u_cur_bf16);
+
+  float acc = 0.0f;
+  #pragma unroll
+  for (int32_t k = 0; k < 4; ++k) {
+    if (k < kernel_size) {
+      const float wk = bf16_to_f32(conv_weight[static_cast<int64_t>(c) * kernel_size + k]);
+      const int32_t src_t = -(kernel_size - 1 - k) * dilation;
+      float uv = u_cur;
+      if (src_t < 0) {
+        const int32_t si = state_len + src_t;
+        uv = (si >= 0 && si < state_len && si < 16) ? bf16_to_f32(old_bf16[si]) : 0.0f;
+      }
+      acc += uv * wk;
+    }
+  }
+
+  const float conv_bf16 = bf16_to_f32(f32_to_bf16(acc));
+  const float conv_act = silu_f32(conv_bf16);
+  const float res = bf16_to_f32(H_in[idx]) + bf16_to_f32(gv[idx]) + conv_act;
+  H_out[idx] = f32_to_bf16(res);
+
+  if (state_len > 0) {
+    for (int32_t i = 0; i + 1 < state_len && i + 1 < 16; ++i) {
+      st_ptr[i] = old_bf16[i + 1];
+    }
+    st_ptr[state_len - 1] = u_cur_bf16;
+  }
+}
+
+// Per-device static scratch for high-bandwidth M=1..4 batched MoE router logits (zero cudaMalloc!).
+__device__ float g_router_logits_buf[4 * 512];
+
+template <int kM, int kWarpsPerRow>
+__global__ void moe_router_gemv_f32_batched_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [kM, H]
+    const __nv_bfloat16* __restrict__ router_weight,  // [E, H]
+    float* __restrict__ logits_out,                   // [kM, E]
+    int32_t E,
+    int32_t H) {
+  constexpr int kWarpsPerBlk = 8;
+  constexpr int kRowsPerBlk = kWarpsPerBlk / kWarpsPerRow;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t row_in_blk = wid / kWarpsPerRow;
+  const int32_t w_in_row = wid % kWarpsPerRow;
+  const int32_t e = blockIdx.x * kRowsPerBlk + row_in_blk;
+  if (e >= E) return;
+
+  const __nv_bfloat16* w_row = router_weight + static_cast<int64_t>(e) * H;
+  float acc[kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+
+  const int32_t vec_h = H >> 3;
+  const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+  const int32_t stride = 32 * kWarpsPerRow;
+  const int32_t start = w_in_row * 32 + lane;
+  for (int32_t i = start; i < vec_h; i += stride) {
+    uint4 wv = __ldg(&w_vec[i]);
+    const __nv_bfloat162* w2 = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    float2 fw0 = __bfloat1622float2(w2[0]);
+    float2 fw1 = __bfloat1622float2(w2[1]);
+    float2 fw2 = __bfloat1622float2(w2[2]);
+    float2 fw3 = __bfloat1622float2(w2[3]);
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      uint4 av = reinterpret_cast<const uint4*>(hidden + static_cast<int64_t>(m) * H)[i];
+      const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+      float2 fa0 = __bfloat1622float2(a2[0]);
+      float2 fa1 = __bfloat1622float2(a2[1]);
+      float2 fa2 = __bfloat1622float2(a2[2]);
+      float2 fa3 = __bfloat1622float2(a2[3]);
+      acc[m] += fa0.x * fw0.x + fa0.y * fw0.y + fa1.x * fw1.x + fa1.y * fw1.y +
+                fa2.x * fw2.x + fa2.y * fw2.y + fa3.x * fw3.x + fa3.y * fw3.y;
+    }
+  }
+
+  __shared__ float s_red[kRowsPerBlk][kWarpsPerRow][kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    float v = warp_reduce_sum(acc[m]);
+    if (lane == 0) s_red[row_in_blk][w_in_row][m] = v;
+  }
+  __syncthreads();
+  if (w_in_row == 0 && lane < kM) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWarpsPerRow; ++w) sum += s_red[row_in_blk][w][lane];
+    logits_out[static_cast<int64_t>(lane) * E + e] = sum;
+  }
+}
+
+__global__ void moe_router_softmax_topk_from_logits_kernel(
+    const float* __restrict__ logits_in,  // [T, E]
+    int32_t* __restrict__ topk_ids,
+    void* __restrict__ topk_weights,
+    bool weights_bf16,
+    int32_t num_experts,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  extern __shared__ float s_logits[];
+  const int32_t t = blockIdx.x;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t num_warps = blockDim.x >> 5;
+
+  const float* row = logits_in + static_cast<int64_t>(t) * num_experts;
+  float local_max = -INFINITY;
+  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
+    float v = row[e];
+    s_logits[e] = v;
+    local_max = fmaxf(local_max, v);
+  }
+  float max_val = block_reduce_max<256>(local_max);
+
+  float local_sum = 0.0f;
+  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
+    float p = __expf(s_logits[e] - max_val);
+    s_logits[e] = p;
+    local_sum += p;
+  }
+  float sum_exp = block_reduce_sum<256>(local_sum);
+  float inv_sum = 1.0f / sum_exp;
+  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
+    s_logits[e] *= inv_sum;
+  }
+  __syncthreads();
+
+  __shared__ float s_best_val[32];
+  __shared__ int32_t s_best_idx[32];
+  __shared__ float s_topk_vals[32];
+  __shared__ int32_t s_topk_ids[32];
+
+  for (int32_t k = 0; k < top_k; ++k) {
+    float bv = -1.0f;
+    int32_t bi = -1;
+    for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
+      float v = s_logits[e];
+      if (v > bv || (v == bv && (bi < 0 || e < bi))) {
+        bv = v;
+        bi = e;
+      }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+      int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
+      if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) { s_best_val[wid] = bv; s_best_idx[wid] = bi; }
+    __syncthreads();
+    if (wid == 0) {
+      float wv = (lane < num_warps) ? s_best_val[lane] : -1.0f;
+      int32_t wi = (lane < num_warps) ? s_best_idx[lane] : -1;
+      #pragma unroll
+      for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, wv, off);
+        int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
+        if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) {
+          wv = ov;
+          wi = oi;
+        }
+      }
+      if (lane == 0) {
+        s_topk_vals[k] = wv;
+        s_topk_ids[k] = wi;
+        if (wi >= 0) s_logits[wi] = -2.0f;
+      }
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x < top_k) {
+    float norm_denom = 1.0f;
+    if (norm_topk_prob) {
+      float s = 0.0f;
+      for (int32_t k = 0; k < top_k; ++k) s += s_topk_vals[k];
+      norm_denom = (s > 0.0f) ? (1.0f / s) : 1.0f;
+    }
+    int64_t out_off = static_cast<int64_t>(t) * top_k + threadIdx.x;
+    topk_ids[out_off] = s_topk_ids[threadIdx.x];
+    float w = s_topk_vals[threadIdx.x] * norm_denom;
+    if (weights_bf16) {
+      reinterpret_cast<__nv_bfloat16*>(topk_weights)[out_off] = f32_to_bf16(w);
+    } else {
+      reinterpret_cast<float*>(topk_weights)[out_off] = w;
+    }
   }
 }
 
@@ -2510,9 +2819,39 @@ Status moe_router_topk_bf16(const TensorView& hidden,
   if (top_k <= 0 || top_k > 32 || top_k > E) {
     return Status::error("ops::moe_router_topk_bf16: invalid top_k");
   }
-  const size_t smem_bytes = ((H + 7) & ~7) * sizeof(__nv_bfloat16) + E * sizeof(float);
   const bool weights_bf16 = (topk_weights.dtype == DType::BF16);
-  moe_router_topk_bf16_kernel<<<T, 256, smem_bytes, as_stream(cuda_stream)>>>(
+  cudaStream_t stream = as_stream(cuda_stream);
+  const bool aligned16 = ((H & 7) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(hidden.data) & 15u) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(router_weight.data) & 15u) == 0);
+  if (T >= 1 && T <= 4 && E <= 512 && H >= 512 && aligned16) {
+    float* d_logits = nullptr;
+    auto st_sym = cuda_status(cudaGetSymbolAddress(reinterpret_cast<void**>(&d_logits), g_router_logits_buf),
+                              "cudaGetSymbolAddress(g_router_logits_buf)");
+    if (st_sym) {
+      const int blocks = (E + 3) / 4;  // 2 warps/row = 4 rows/CTA -> 64 CTAs for E=256!
+      if (T == 1) {
+        moe_router_gemv_f32_batched_kernel<1, 2><<<blocks, 256, 0, stream>>>(
+            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, E, H);
+      } else if (T == 2) {
+        moe_router_gemv_f32_batched_kernel<2, 2><<<blocks, 256, 0, stream>>>(
+            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, E, H);
+      } else if (T == 3) {
+        moe_router_gemv_f32_batched_kernel<3, 2><<<blocks, 256, 0, stream>>>(
+            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, E, H);
+      } else {
+        moe_router_gemv_f32_batched_kernel<4, 2><<<blocks, 256, 0, stream>>>(
+            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, E, H);
+      }
+      auto st = cuda_status(cudaGetLastError(), "moe_router_gemv_f32_batched_kernel");
+      if (!st) return st;
+      moe_router_softmax_topk_from_logits_kernel<<<T, 256, static_cast<size_t>(E) * sizeof(float), stream>>>(
+          d_logits, topk_ids.as<int32_t>(), topk_weights.data, weights_bf16, E, top_k, norm_topk_prob);
+      return cuda_status(cudaGetLastError(), "moe_router_softmax_topk_from_logits_kernel");
+    }
+  }
+  const size_t smem_bytes = ((H + 7) & ~7) * sizeof(__nv_bfloat16) + E * sizeof(float);
+  moe_router_topk_bf16_kernel<<<T, 256, smem_bytes, stream>>>(
       hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(),
       topk_ids.as<int32_t>(), topk_weights.data, weights_bf16,
       E, H, top_k, norm_topk_prob);
@@ -2653,7 +2992,6 @@ Status mtp_verify_tokens(const TensorView& target_logits,
   return cuda_status(cudaGetLastError(), "mtp_accept_compare_kernel");
 }
 
-// TODO(cb-kernels): Replace stubs below with true B=1..4 CUDA-Graph capturable batched kernels.
 Status apply_mrope_batched_bf16(TensorView& q_inout,
                                 TensorView& k_inout,
                                 const int32_t* d_pos_ids_3d,
@@ -2666,11 +3004,45 @@ Status apply_mrope_batched_bf16(TensorView& q_inout,
                                 bool mrope_interleaved,
                                 const std::array<int32_t, 3>& mrope_section,
                                 void* cuda_stream) {
-  (void)q_inout; (void)k_inout; (void)d_pos_ids_3d; (void)d_slot_ids;
-  (void)d_start_pos_per_slot; (void)d_mrope_delta_per_slot; (void)batch_size;
-  (void)rope_theta; (void)partial_rotary_factor; (void)mrope_interleaved;
-  (void)mrope_section; (void)cuda_stream;
-  return Status::error("ops::apply_mrope_batched_bf16: not yet implemented (pending cb-kernels)");
+  if (batch_size <= 0) return Status::ok();
+  if (q_inout.empty()) {
+    return Status::error("ops::apply_mrope_batched_bf16: empty Q");
+  }
+  if (d_pos_ids_3d == nullptr && d_start_pos_per_slot == nullptr) {
+    return Status::error("ops::apply_mrope_batched_bf16: require d_pos_ids_3d or d_start_pos_per_slot");
+  }
+  if (q_inout.ndim < 3 || q_inout.ndim > 4) {
+    return Status::error("ops::apply_mrope_batched_bf16: Q must be 3D [B,H,D] or 4D [B,1,H,D]");
+  }
+  const int32_t num_q_heads = static_cast<int32_t>(q_inout.shape[q_inout.ndim - 2]);
+  const int32_t head_dim = static_cast<int32_t>(q_inout.shape[q_inout.ndim - 1]);
+  const int32_t num_k_heads = k_inout.empty()
+                                  ? 0
+                                  : static_cast<int32_t>(k_inout.shape[k_inout.ndim - 2]);
+  const int32_t rotary_dim = static_cast<int32_t>(std::lround(head_dim * partial_rotary_factor));
+  if (rotary_dim <= 0 || rotary_dim > head_dim || (rotary_dim & 1) != 0 || (rotary_dim >> 1) > 128) {
+    return Status::error("ops::apply_mrope_batched_bf16: invalid rotary_dim");
+  }
+
+  cudaStream_t stream = as_stream(cuda_stream);
+  apply_mrope_batched_bf16_kernel<<<batch_size, 256, 0, stream>>>(
+      q_inout.as<__nv_bfloat16>(),
+      k_inout.empty() ? nullptr : k_inout.as<__nv_bfloat16>(),
+      d_pos_ids_3d,
+      d_slot_ids,
+      d_start_pos_per_slot,
+      d_mrope_delta_per_slot,
+      batch_size,
+      num_q_heads,
+      num_k_heads,
+      head_dim,
+      rotary_dim,
+      rope_theta,
+      mrope_interleaved,
+      mrope_section[0],
+      mrope_section[1],
+      mrope_section[2]);
+  return cuda_status(cudaGetLastError(), "apply_mrope_batched_bf16");
 }
 
 Status ple_conv_gate_batched_bf16(const TensorView& engram_emb_bf16,
@@ -2689,11 +3061,84 @@ Status ple_conv_gate_batched_bf16(const TensorView& engram_emb_bf16,
                                   void* workspace,
                                   size_t workspace_bytes,
                                   void* cuda_stream) {
-  (void)engram_emb_bf16; (void)hc_stream_in; (void)key_proj; (void)val_proj;
-  (void)conv1d_weight; (void)norm_query; (void)norm_key; (void)norm_conv;
-  (void)conv_states_pool; (void)d_slot_ids; (void)batch_size; (void)hc_stream_out;
-  (void)eps; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
-  return Status::error("ops::ple_conv_gate_batched_bf16: not yet implemented (pending cb-kernels)");
+  if (batch_size <= 0) return Status::ok();
+  if (engram_emb_bf16.empty() || hc_stream_in.empty() || key_proj.qweight.empty() ||
+      val_proj.qweight.empty() || conv1d_weight.empty() || norm_query.empty() ||
+      norm_key.empty() || norm_conv.empty() || conv_states_pool.empty() || hc_stream_out.empty()) {
+    return Status::error("ops::ple_conv_gate_batched_bf16: empty tensor");
+  }
+  const int32_t hc_dim = static_cast<int32_t>(tensor_last_dim(hc_stream_in));        // 8192
+  const int32_t embed_dim = static_cast<int32_t>(tensor_last_dim(engram_emb_bf16));  // 2048
+  const int32_t H = val_proj.out_features > 0 ? val_proj.out_features : 2048;        // 2048
+  const int32_t hc_count = hc_dim / H;                                               // 4
+  const int32_t max_slots = static_cast<int32_t>(conv_states_pool.shape[0]);
+  const int32_t state_len =
+      static_cast<int32_t>(conv_states_pool.shape[conv_states_pool.ndim - 1]);       // 9
+  const int32_t kernel_size =
+      static_cast<int32_t>(conv1d_weight.shape[conv1d_weight.ndim - 1]);             // 4
+  const int32_t dilation = (kernel_size > 1) ? (state_len / (kernel_size - 1)) : 1;  // 3
+  if (batch_size > max_slots || state_len > 16 || kernel_size > 4) {
+    return Status::error("ops::ple_conv_gate_batched_bf16: invalid batch_size or conv state/kernel shape");
+  }
+
+  const size_t hc_bytes = (static_cast<size_t>(batch_size) * hc_dim * 2ULL + 255ULL) & ~255ULL;
+  const size_t v_bytes = (static_cast<size_t>(batch_size) * H * 2ULL + 255ULL) & ~255ULL;
+  const size_t act_bytes = 4ULL * hc_bytes + v_bytes;
+  if (workspace == nullptr || workspace_bytes < act_bytes) {
+    return Status::error("ops::ple_conv_gate_batched_bf16: insufficient workspace");
+  }
+
+  uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+  const int8_t dev = hc_stream_in.device_id;
+  TensorView k_buf = TensorView::make_contiguous(ws, {batch_size, hc_dim}, DType::BF16,
+                                                 MemorySpace::Device, dev);
+  TensorView q_buf = TensorView::make_contiguous(ws + hc_bytes, {batch_size, hc_dim}, DType::BF16,
+                                                 MemorySpace::Device, dev);
+  TensorView gv_buf = TensorView::make_contiguous(ws + 2 * hc_bytes, {batch_size, hc_dim}, DType::BF16,
+                                                  MemorySpace::Device, dev);
+  TensorView gv_norm_buf = TensorView::make_contiguous(ws + 3 * hc_bytes, {batch_size, hc_dim}, DType::BF16,
+                                                       MemorySpace::Device, dev);
+  TensorView v_buf = TensorView::make_contiguous(ws + 4 * hc_bytes, {batch_size, H}, DType::BF16,
+                                                 MemorySpace::Device, dev);
+  void* rem_ws = ws + act_bytes;
+  size_t rem_bytes = workspace_bytes - act_bytes;
+
+  TensorView eng_view = TensorView::make_contiguous(
+      engram_emb_bf16.data, {batch_size, embed_dim}, DType::BF16, MemorySpace::Device, engram_emb_bf16.device_id);
+  TensorView hc_in_view = TensorView::make_contiguous(
+      hc_stream_in.data, {batch_size, hc_dim}, DType::BF16, MemorySpace::Device, hc_stream_in.device_id);
+  TensorView hc_out_view = TensorView::make_contiguous(
+      hc_stream_out.data, {batch_size, hc_dim}, DType::BF16, MemorySpace::Device, hc_stream_out.device_id);
+
+  // Share 100% of key_proj & val_proj weight reads across all B tokens via batched W4/W8/BF16 GEMV!
+  auto st = quant_linear_bf16(eng_view, key_proj, k_buf, false, rem_ws, rem_bytes, cuda_stream);
+  if (!st) return st;
+  st = quant_linear_bf16(eng_view, val_proj, v_buf, false, rem_ws, rem_bytes, cuda_stream);
+  if (!st) return st;
+
+  st = rmsnorm_bf16(k_buf, norm_key, k_buf, eps, /*gemma_plus_one=*/true, H, cuda_stream);
+  if (!st) return st;
+  st = rmsnorm_bf16(hc_in_view, norm_query, q_buf, eps, /*gemma_plus_one=*/true, H, cuda_stream);
+  if (!st) return st;
+
+  cudaStream_t stream = as_stream(cuda_stream);
+  ple_signed_sqrt_gate_kernel<<<batch_size * hc_count, 256, 0, stream>>>(
+      k_buf.as<__nv_bfloat16>(), q_buf.as<__nv_bfloat16>(),
+      v_buf.as<__nv_bfloat16>(), gv_buf.as<__nv_bfloat16>(),
+      batch_size, hc_count, H);
+  st = cuda_status(cudaGetLastError(), "ple_signed_sqrt_gate_kernel");
+  if (!st) return st;
+
+  st = rmsnorm_bf16(gv_buf, norm_conv, gv_norm_buf, eps, /*gemma_plus_one=*/true, H, cuda_stream);
+  if (!st) return st;
+
+  const int64_t total_bc = static_cast<int64_t>(batch_size) * hc_dim;
+  ple_dilated_conv1d_combine_batched_kernel<<<static_cast<int>((total_bc + 255) / 256), 256, 0, stream>>>(
+      hc_in_view.as<__nv_bfloat16>(), gv_buf.as<__nv_bfloat16>(), gv_norm_buf.as<__nv_bfloat16>(),
+      conv1d_weight.as<__nv_bfloat16>(), conv_states_pool.as<__nv_bfloat16>(),
+      d_slot_ids, hc_out_view.as<__nv_bfloat16>(),
+      batch_size, max_slots, hc_dim, kernel_size, dilation);
+  return cuda_status(cudaGetLastError(), "ple_dilated_conv1d_combine_batched_kernel");
 }
 
 }  // namespace ait::kernels::ops

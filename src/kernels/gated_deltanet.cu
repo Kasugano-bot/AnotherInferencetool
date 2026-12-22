@@ -462,6 +462,202 @@ __global__ void deltanet_chunk_out_rmsnorm_gated_kernel(
   }
 }
 
+// ===========================================================================
+// 4. Single-Launch Fused Batched Continuous-Batching Decode Kernel (B = 1..4)
+//    Grid: (Hv_local, B), Block: 512 threads (4 groups x 128 coalesced cols)
+//    - Fuses Causal Conv1D (k=4) + SiLU + L2-Norm + SSM S[slot, hv, 128, 128] update
+//      + Standard-w Sigmoid-Gated RMSNorm (NO +1.0!) in ONE launch with ZERO HBM scratch!
+//    - Lock-free last-reader GVA handoff via zero-initialized `.bss` counter `g_deltanet_qk_sync`
+//      guarantees 100% race-free Q/K conv_state updates across sibling V-heads and 100% CUDA Graph replay!
+// ===========================================================================
+__device__ int32_t g_deltanet_qk_sync[4096];
+
+template <bool kWeightFp32>
+__global__ void deltanet_decode_batched_fused_kernel(
+    const __nv_bfloat16* __restrict__ qkv_proj,       // [B, conv_dim]
+    const __nv_bfloat16* __restrict__ z_proj,         // [B, Hv * 128]
+    const __nv_bfloat16* __restrict__ conv_weight,    // [conv_dim, K]
+    const __nv_bfloat16* __restrict__ a_proj,         // [B, Hv]
+    const __nv_bfloat16* __restrict__ b_proj,         // [B, Hv]
+    const void* __restrict__ a_log,                   // [Hv] FP32/BF16
+    DType a_log_dtype,
+    const void* __restrict__ dt_bias,                 // [Hv] FP32/BF16
+    DType dt_bias_dtype,
+    const void* __restrict__ norm_weight,             // [128] FP32/BF16 (NO +1.0!)
+    float* __restrict__ ssm_states_pool,              // [max_slots, Hv, 128, 128] FP32
+    __nv_bfloat16* __restrict__ conv_states_pool,     // [max_slots, conv_dim, K-1] BF16
+    const int32_t* __restrict__ d_slot_ids,           // optional [B]
+    __nv_bfloat16* __restrict__ out_bf16,             // [B, Hv, 128] BF16
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t num_k_heads,
+    int32_t num_v_heads,
+    int32_t conv_kernel_size,
+    float eps) {
+  constexpr int32_t kDim = 128;
+  const int32_t hv = blockIdx.x;
+  const int32_t b = blockIdx.y;
+  if (hv >= num_v_heads || b >= batch_size) return;
+
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int32_t gva_ratio = num_v_heads / num_k_heads;
+  const int32_t hk = hv / gva_ratio;
+  const int32_t key_total = num_k_heads * kDim;
+  const int32_t conv_dim = 2 * key_total + num_v_heads * kDim;
+  const int32_t state_len = conv_kernel_size - 1;
+
+  const int32_t tid = threadIdx.x;   // 0..511
+  const int32_t wid = tid >> 5;      // 0..15
+  const int32_t lane = tid & 31;     // 0..31
+  const int32_t grp = tid >> 7;      // 0..3 (0=Q, 1=K, 2=V, 3=extra for SSM)
+  const int32_t d = tid & 127;       // 0..127 (coalesced dim / vd!)
+
+  __shared__ float s_q[kDim];
+  __shared__ float s_k[kDim];
+  __shared__ float s_v[kDim];
+  __shared__ float s_red[4][kDim];
+  __shared__ float s_q_wsum[4];
+  __shared__ float s_k_wsum[4];
+  __shared__ int32_t s_is_last;
+
+  // Step 1: Concurrent Causal Conv1D (k=4) + SiLU for Q (grp 0), K (grp 1), V (grp 2)
+  __nv_bfloat16* qk_st_ptr = nullptr;
+  __nv_bfloat16 qk_old[7];
+  __nv_bfloat16 qk_x_raw = f32_to_bf16(0.0f);
+
+  if (grp < 3) {
+    const int32_t ch = (grp == 0)
+                           ? (hk * kDim + d)
+                           : ((grp == 1) ? (key_total + hk * kDim + d)
+                                         : (2 * key_total + hv * kDim + d));
+    __nv_bfloat16* st_ptr =
+        conv_states_pool + (static_cast<int64_t>(slot) * conv_dim + ch) * state_len;
+    const __nv_bfloat16 x_raw = qkv_proj[static_cast<int64_t>(b) * conv_dim + ch];
+
+    float acc = 0.0f;
+    for (int32_t i = 0; i < state_len; ++i) {
+      __nv_bfloat16 ov = st_ptr[i];
+      qk_old[i] = ov;
+      acc += bf16_to_f32(ov) *
+             bf16_to_f32(conv_weight[static_cast<int64_t>(ch) * conv_kernel_size + i]);
+    }
+    acc += bf16_to_f32(x_raw) *
+           bf16_to_f32(conv_weight[static_cast<int64_t>(ch) * conv_kernel_size + state_len]);
+    const float conv_bf16 = bf16_to_f32(f32_to_bf16(acc));
+    const float val = bf16_to_f32(f32_to_bf16(silu_f32(conv_bf16)));
+
+    if (grp == 0) {
+      s_q[d] = val;
+      qk_st_ptr = st_ptr;
+      qk_x_raw = x_raw;
+      float wsq = warp_reduce_sum(val * val);
+      if (lane == 0) s_q_wsum[wid] = wsq;
+    } else if (grp == 1) {
+      s_k[d] = val;
+      qk_st_ptr = st_ptr;
+      qk_x_raw = x_raw;
+      float wsq = warp_reduce_sum(val * val);
+      if (lane == 0) s_k_wsum[wid - 4] = wsq;
+    } else {
+      // V conv_state is exclusive to this hv block -> update immediately with zero race!
+      s_v[d] = val;
+      for (int32_t i = 0; i + 1 < state_len; ++i) st_ptr[i] = qk_old[i + 1];
+      if (state_len > 0) st_ptr[state_len - 1] = x_raw;
+    }
+  }
+  __syncthreads();
+
+  // Step 2: Finish Q/K L2-Norm + Elect last sibling V-head to commit Q/K conv_state update!
+  if (tid == 0) {
+    if (gva_ratio == 1) {
+      s_is_last = 1;
+    } else {
+      __threadfence();
+      const int32_t sync_idx = slot * num_k_heads + hk;
+      const int32_t prev = atomicAdd(&g_deltanet_qk_sync[sync_idx], 1);
+      if (prev == gva_ratio - 1) {
+        atomicExch(&g_deltanet_qk_sync[sync_idx], 0);
+        s_is_last = 1;
+      } else {
+        s_is_last = 0;
+      }
+    }
+  }
+  if (grp == 0) {
+    const float q_sq = s_q_wsum[0] + s_q_wsum[1] + s_q_wsum[2] + s_q_wsum[3];
+    s_q[d] = s_q[d] * rsqrtf(q_sq + 1e-6f) * rsqrtf(static_cast<float>(kDim));
+  } else if (grp == 1) {
+    const float k_sq = s_k_wsum[0] + s_k_wsum[1] + s_k_wsum[2] + s_k_wsum[3];
+    s_k[d] = s_k[d] * rsqrtf(k_sq + 1e-6f);
+  }
+  __syncthreads();
+
+  if (s_is_last && grp < 2) {
+    for (int32_t i = 0; i + 1 < state_len; ++i) qk_st_ptr[i] = qk_old[i + 1];
+    if (state_len > 0) qk_st_ptr[state_len - 1] = qk_x_raw;
+  }
+
+  // Step 3: Decay + Delta Update on S[slot, hv, 128, 128] FP32 (512 threads = 4 groups x 128 coalesced cols)
+  const int64_t ab_off = static_cast<int64_t>(b) * num_v_heads + hv;
+  const float beta = sigmoid_f32(bf16_to_f32(b_proj[ab_off]));
+  const float a_val = bf16_to_f32(a_proj[ab_off]);
+  const float neg_exp_a = -expf(load_scale_f32(a_log, hv, a_log_dtype));
+  const float dt_bias_val = load_scale_f32(dt_bias, hv, dt_bias_dtype);
+  const float decay = expf(neg_exp_a * softplus_f32(a_val + dt_bias_val));
+
+  float* s_head =
+      ssm_states_pool + (static_cast<int64_t>(slot) * num_v_heads + hv) * (static_cast<int64_t>(kDim) * kDim);
+  const int32_t kd_base = grp * 32;
+
+  float s_reg[32];
+  float p_kv = 0.0f;
+  #pragma unroll
+  for (int r = 0; r < 32; ++r) {
+    float sv = s_head[(kd_base + r) * kDim + d] * decay;
+    s_reg[r] = sv;
+    p_kv += sv * s_k[kd_base + r];
+  }
+  s_red[grp][d] = p_kv;
+  __syncthreads();
+
+  const float kv_mem = s_red[0][d] + s_red[1][d] + s_red[2][d] + s_red[3][d];
+  const float delta = (s_v[d] - kv_mem) * beta;
+
+  float p_o = 0.0f;
+  #pragma unroll
+  for (int r = 0; r < 32; ++r) {
+    float sv = s_reg[r] + s_k[kd_base + r] * delta;
+    s_head[(kd_base + r) * kDim + d] = sv;
+    p_o += sv * s_q[kd_base + r];
+  }
+  s_red[grp][d] = p_o;
+  __syncthreads();
+
+  // Step 4: Fused Standard-w Sigmoid-Gated RMSNorm (NO +1.0!) -> out_bf16[b, hv, 0..127]
+  float o_bf16 = 0.0f;
+  if (grp == 0) {
+    const float o_f32 = s_red[0][d] + s_red[1][d] + s_red[2][d] + s_red[3][d];
+    o_bf16 = bf16_to_f32(f32_to_bf16(o_f32));
+    float wsq = warp_reduce_sum(o_bf16 * o_bf16);
+    if (lane == 0) s_q_wsum[wid] = wsq;
+  }
+  __syncthreads();
+
+  if (grp == 0) {
+    const float tot_sq = s_q_wsum[0] + s_q_wsum[1] + s_q_wsum[2] + s_q_wsum[3];
+    const float inv_rms = rsqrtf(tot_sq / static_cast<float>(kDim) + eps);
+    const float v_norm = bf16_to_f32(f32_to_bf16(o_bf16 * inv_rms));
+    const float w = kWeightFp32
+                        ? reinterpret_cast<const float*>(norm_weight)[d]
+                        : bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(norm_weight)[d]);
+    const int64_t out_off = (static_cast<int64_t>(b) * num_v_heads + hv) * kDim + d;
+    const float g_z = sigmoid_f32(bf16_to_f32(z_proj[out_off]));
+    out_bf16[out_off] = f32_to_bf16(v_norm * w * g_z);
+  }
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -805,7 +1001,6 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
   return Status::ok();
 }
 
-// TODO(cb-kernels): Replace stub below with true B=1..4 single-launch batched DeltaNet decode kernel.
 Status deltanet_decode_batched(const TensorView& qkv_proj,
                                const TensorView& z_proj,
                                const TensorView& conv_weight,
@@ -821,10 +1016,50 @@ Status deltanet_decode_batched(const TensorView& qkv_proj,
                                TensorView& out_bf16,
                                const DeltaNetParams& params,
                                void* cuda_stream) {
-  (void)qkv_proj; (void)z_proj; (void)conv_weight; (void)a_proj; (void)b_proj;
-  (void)a_log; (void)dt_bias; (void)norm_weight; (void)ssm_states_pool; (void)conv_states_pool;
-  (void)d_slot_ids; (void)batch_size; (void)out_bf16; (void)params; (void)cuda_stream;
-  return Status::error("deltanet::deltanet_decode_batched: not yet implemented (pending cb-kernels)");
+  if (batch_size <= 0) return Status::ok();
+  if (qkv_proj.empty() || z_proj.empty() || conv_weight.empty() ||
+      a_proj.empty() || b_proj.empty() || a_log.empty() || dt_bias.empty() ||
+      norm_weight.empty() || ssm_states_pool.empty() || conv_states_pool.empty() ||
+      out_bf16.empty()) {
+    return Status::error("deltanet::deltanet_decode_batched: empty tensor");
+  }
+  if (params.key_head_dim != 128 || params.val_head_dim != 128) {
+    return Status::error("deltanet::deltanet_decode_batched: requires key_head_dim == val_head_dim == 128");
+  }
+  if (params.num_k_heads_local <= 0 || params.num_v_heads_local <= 0 ||
+      (params.num_v_heads_local % params.num_k_heads_local) != 0) {
+    return Status::error("deltanet::deltanet_decode_batched: num_v_heads must be multiple of num_k_heads");
+  }
+  if (params.conv_kernel_size < 1 || params.conv_kernel_size > 8) {
+    return Status::error("deltanet::deltanet_decode_batched: unsupported conv_kernel_size");
+  }
+  const int32_t max_slots = static_cast<int32_t>(ssm_states_pool.shape[0]);
+  if (batch_size > max_slots || max_slots * params.num_k_heads_local > 4096) {
+    return Status::error("deltanet::deltanet_decode_batched: batch_size/max_slots out of range");
+  }
+
+  dim3 grid(params.num_v_heads_local, batch_size);
+  cudaStream_t stream = as_stream(cuda_stream);
+  if (norm_weight.dtype == DType::FP32) {
+    deltanet_decode_batched_fused_kernel<true><<<grid, 512, 0, stream>>>(
+        qkv_proj.as<__nv_bfloat16>(), z_proj.as<__nv_bfloat16>(),
+        conv_weight.as<__nv_bfloat16>(), a_proj.as<__nv_bfloat16>(), b_proj.as<__nv_bfloat16>(),
+        a_log.data, a_log.dtype, dt_bias.data, dt_bias.dtype, norm_weight.data,
+        ssm_states_pool.as<float>(), conv_states_pool.as<__nv_bfloat16>(),
+        d_slot_ids, out_bf16.as<__nv_bfloat16>(),
+        batch_size, max_slots, params.num_k_heads_local, params.num_v_heads_local,
+        params.conv_kernel_size, params.eps);
+  } else {
+    deltanet_decode_batched_fused_kernel<false><<<grid, 512, 0, stream>>>(
+        qkv_proj.as<__nv_bfloat16>(), z_proj.as<__nv_bfloat16>(),
+        conv_weight.as<__nv_bfloat16>(), a_proj.as<__nv_bfloat16>(), b_proj.as<__nv_bfloat16>(),
+        a_log.data, a_log.dtype, dt_bias.data, dt_bias.dtype, norm_weight.data,
+        ssm_states_pool.as<float>(), conv_states_pool.as<__nv_bfloat16>(),
+        d_slot_ids, out_bf16.as<__nv_bfloat16>(),
+        batch_size, max_slots, params.num_k_heads_local, params.num_v_heads_local,
+        params.conv_kernel_size, params.eps);
+  }
+  return cuda_status(cudaGetLastError(), "deltanet_decode_batched_fused_kernel");
 }
 
 }  // namespace ait::kernels::deltanet

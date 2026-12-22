@@ -1396,6 +1396,1001 @@ __global__ void marlin_moe_decode_down_and_shared_reduce_kernel(
 }
 
 // ===========================================================================
+// 3B. Multi-Token Batched (M = 2..4) Deduplicated Fused MoE Decode Kernels
+//     - Deduplicates overlapping local experts across M tokens with ZERO host sync & ZERO extra launch!
+//     - Reads shared expert weights ONCE across all M tokens (2x-4x shared-expert BW savings)!
+//     - 100% deterministic reduction (ZERO atomicAdd, ZERO memset) & 100% CUDA Graph capturable!
+// ===========================================================================
+template <int kWarps = 8>
+__global__ void marlin_moe_decode_gate_up_silu_batched_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [M, H]
+    const uint32_t* __restrict__ gate_up_qweight,     // [E_local, H/16, (2*I)*2]
+    const void* __restrict__ gate_up_scales,          // [E_local, H/g, 2*I]
+    DType scale_dtype,
+    const int32_t* __restrict__ topk_ids,             // [M, top_k]
+    __nv_bfloat16* __restrict__ inter_buf,            // [M * top_k, I]
+    int32_t M,
+    int32_t top_k,
+    int32_t expert_start,
+    int32_t num_local_experts,
+    int32_t H,
+    int32_t I,
+    int32_t group_size) {
+  // Grid: (I / 64, M * top_k), Block: 256 threads (8 warps)
+  const int32_t tn = blockIdx.x;
+  const int32_t pair = blockIdx.y;
+  const int32_t total_pairs = M * top_k;
+  if (pair >= total_pairs) return;
+
+  __shared__ int32_t s_local_e;
+  __shared__ int32_t s_hit_cnt;
+  __shared__ int32_t s_hit_pair[16];
+  __shared__ int32_t s_hit_m[16];
+
+  if (threadIdx.x == 0) {
+    const int32_t eid = topk_ids[pair];
+    const int32_t le = eid - expert_start;
+    if (le < 0 || le >= num_local_experts) {
+      s_hit_cnt = 0;
+    } else {
+      bool dup = false;
+      for (int32_t q = 0; q < pair; ++q) {
+        if (topk_ids[q] == eid) { dup = true; break; }
+      }
+      if (dup) {
+        s_hit_cnt = 0;
+      } else {
+        int32_t cnt = 0;
+        for (int32_t q = pair; q < total_pairs && cnt < 16; ++q) {
+          if (topk_ids[q] == eid) {
+            s_hit_pair[cnt] = q;
+            s_hit_m[cnt] = q / top_k;
+            ++cnt;
+          }
+        }
+        s_local_e = le;
+        s_hit_cnt = cnt;
+      }
+    }
+  }
+  __syncthreads();
+
+  const int32_t hit_cnt = s_hit_cnt;
+  if (hit_cnt == 0) return;
+
+  const int32_t local_e = s_local_e;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
+
+  const int32_t N_gu = 2 * I;
+  const int32_t num_k_tiles = H >> 4;
+  const int32_t num_groups = H / group_size;
+  const int32_t k_tiles_per_group = group_size >> 4;
+  const int32_t tn_up = tn + (I >> 6);
+  const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
+
+  const uint32_t* q_base = gate_up_qweight + static_cast<int64_t>(local_e) * num_k_tiles * N_gu * 2;
+  const uint8_t* s_base = reinterpret_cast<const uint8_t*>(gate_up_scales) +
+                          static_cast<int64_t>(local_e) * num_groups * N_gu * s_elem_bytes;
+
+  __shared__ float s_gate[kWarps][4][64];
+  __shared__ float s_up[kWarps][4][64];
+
+  if (hit_cnt == 1) {
+    // Fast single-hit path (zero multi-hit overhead!)
+    const int32_t m0 = s_hit_m[0];
+    const int32_t p0 = s_hit_pair[0];
+    const __nv_bfloat16* a_row = hidden + static_cast<int64_t>(m0) * H;
+    float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t cached_g = -1;
+    __half sg[8], su[8];
+
+    for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        const uint8_t* s_row = s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes;
+        load_marlin_scales_8(s_row, scale_dtype, tn, col, sg);
+        load_marlin_scales_8(s_row, scale_dtype, tn_up, col, su);
+      }
+      const int32_t k0 = tk << 4;
+      const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t)));
+      const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8)));
+      const uint4 qg = __ldg(reinterpret_cast<const uint4*>(
+          q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4));
+      const uint4 qu = __ldg(reinterpret_cast<const uint4*>(
+          q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4));
+      const uint32_t wg[4] = {qg.x, qg.y, qg.z, qg.w};
+      const uint32_t wu[4] = {qu.x, qu.y, qu.z, qu.w};
+
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 sg0 = __half2half2(sg[2 * j]);
+        const __half2 sg1 = __half2half2(sg[2 * j + 1]);
+        float2 pg0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j], sg0),
+                                            __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 4, sg0))));
+        acc_g[2 * j] += pg0.x + pg0.y;
+        float2 pg1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j] >> 8, sg1),
+                                            __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 12, sg1))));
+        acc_g[2 * j + 1] += pg1.x + pg1.y;
+
+        const __half2 su0 = __half2half2(su[2 * j]);
+        const __half2 su1 = __half2half2(su[2 * j + 1]);
+        float2 pu0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j], su0),
+                                            __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 4, su0))));
+        acc_u[2 * j] += pu0.x + pu0.y;
+        float2 pu1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j] >> 8, su1),
+                                            __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 12, su1))));
+        acc_u[2 * j + 1] += pu1.x + pu1.y;
+      }
+    }
+
+    #pragma unroll
+    for (int m8 = 0; m8 < 8; ++m8) {
+      float vg = acc_g[m8];
+      vg += __shfl_xor_sync(0xffffffffu, vg, 1);
+      vg += __shfl_xor_sync(0xffffffffu, vg, 2);
+      float vu = acc_u[m8];
+      vu += __shfl_xor_sync(0xffffffffu, vu, 1);
+      vu += __shfl_xor_sync(0xffffffffu, vu, 2);
+      if (t == 0) {
+        const int32_t ln = col + 8 * m8;
+        s_gate[wid][0][ln] = vg;
+        s_up[wid][0][ln] = vu;
+      }
+    }
+    __syncthreads();
+    if (threadIdx.x < 64) {
+      const int32_t ln = threadIdx.x;
+      float g_sum = 0.0f, u_sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        g_sum += s_gate[w][0][ln];
+        u_sum += s_up[w][0][ln];
+      }
+      float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+      float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+      inter_buf[static_cast<int64_t>(p0) * I + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    }
+    return;
+  }
+
+  // Multi-hit path (2..4+ tokens routed to the same local expert): read & dequant weights ONCE!
+  // Compute Gate then Up sequentially to reuse the same 32 accumulator registers (cuts reg pressure 128 -> ~72 = 3 CTAs/SM!)
+  for (int32_t h0 = 0; h0 < hit_cnt; h0 += 4) {
+    const int32_t cur = min(4, hit_cnt - h0);
+    const int32_t m_idx[4] = {
+        s_hit_m[h0],
+        s_hit_m[h0 + min(1, cur - 1)],
+        s_hit_m[h0 + min(2, cur - 1)],
+        s_hit_m[h0 + min(3, cur - 1)]};
+
+    // Pass A: Gate projection (reads gate_qweight ONCE across all 4 hits)
+    {
+      float acc[4][8];
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[r][i] = 0.0f;
+      }
+      int32_t cached_g = -1;
+      __half sg[8];
+      for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+        const int32_t g = tk / k_tiles_per_group;
+        if (g != cached_g) {
+          cached_g = g;
+          load_marlin_scales_8(s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes,
+                               scale_dtype, tn, col, sg);
+        }
+        const int32_t k0 = tk << 4;
+        __half2 a0[4], a1[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const __nv_bfloat16* ar = hidden + static_cast<int64_t>(m_idx[r]) * H + k0;
+          a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+          a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+        }
+        const uint4 qg = __ldg(reinterpret_cast<const uint4*>(
+            q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4));
+        const uint32_t wg[4] = {qg.x, qg.y, qg.z, qg.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const __half2 sg0 = __half2half2(sg[2 * j]);
+          const __half2 sg1 = __half2half2(sg[2 * j + 1]);
+          const __half2 b00 = dequant_u4x2_to_f16x2(wg[j], sg0);
+          const __half2 b01 = dequant_u4x2_to_f16x2(wg[j] >> 4, sg0);
+          const __half2 b10 = dequant_u4x2_to_f16x2(wg[j] >> 8, sg1);
+          const __half2 b11 = dequant_u4x2_to_f16x2(wg[j] >> 12, sg1);
+          #pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            float2 p0 = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
+            float2 p1 = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
+            acc[r][2 * j]     += p0.x + p0.y;
+            acc[r][2 * j + 1] += p1.x + p1.y;
+          }
+        }
+      }
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int m8 = 0; m8 < 8; ++m8) {
+          float v = acc[r][m8];
+          v += __shfl_xor_sync(0xffffffffu, v, 1);
+          v += __shfl_xor_sync(0xffffffffu, v, 2);
+          if (t == 0) s_gate[wid][r][col + 8 * m8] = v;
+        }
+      }
+    }
+
+    // Pass B: Up projection (reuses the exact same 32 accumulator registers!)
+    {
+      float acc[4][8];
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) acc[r][i] = 0.0f;
+      }
+      int32_t cached_g = -1;
+      __half su[8];
+      for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+        const int32_t g = tk / k_tiles_per_group;
+        if (g != cached_g) {
+          cached_g = g;
+          load_marlin_scales_8(s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes,
+                               scale_dtype, tn_up, col, su);
+        }
+        const int32_t k0 = tk << 4;
+        __half2 a0[4], a1[4];
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+          const __nv_bfloat16* ar = hidden + static_cast<int64_t>(m_idx[r]) * H + k0;
+          a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+          a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+        }
+        const uint4 qu = __ldg(reinterpret_cast<const uint4*>(
+            q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4));
+        const uint32_t wu[4] = {qu.x, qu.y, qu.z, qu.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const __half2 su0 = __half2half2(su[2 * j]);
+          const __half2 su1 = __half2half2(su[2 * j + 1]);
+          const __half2 b00 = dequant_u4x2_to_f16x2(wu[j], su0);
+          const __half2 b01 = dequant_u4x2_to_f16x2(wu[j] >> 4, su0);
+          const __half2 b10 = dequant_u4x2_to_f16x2(wu[j] >> 8, su1);
+          const __half2 b11 = dequant_u4x2_to_f16x2(wu[j] >> 12, su1);
+          #pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            float2 p0 = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
+            float2 p1 = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
+            acc[r][2 * j]     += p0.x + p0.y;
+            acc[r][2 * j + 1] += p1.x + p1.y;
+          }
+        }
+      }
+      #pragma unroll
+      for (int r = 0; r < 4; ++r) {
+        #pragma unroll
+        for (int m8 = 0; m8 < 8; ++m8) {
+          float v = acc[r][m8];
+          v += __shfl_xor_sync(0xffffffffu, v, 1);
+          v += __shfl_xor_sync(0xffffffffu, v, 2);
+          if (t == 0) s_up[wid][r][col + 8 * m8] = v;
+        }
+      }
+    }
+    __syncthreads();
+
+    const int32_t total_out = cur * 64;
+    for (int32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+      const int32_t r = idx >> 6;
+      const int32_t ln = idx & 63;
+      float g_sum = 0.0f, u_sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        g_sum += s_gate[w][r][ln];
+        u_sum += s_up[w][r][ln];
+      }
+      float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+      float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+      const int32_t dst_pair = s_hit_pair[h0 + r];
+      inter_buf[static_cast<int64_t>(dst_pair) * I + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    }
+    __syncthreads();
+  }
+}
+
+// Batched Shared Expert W4A16 Gate+Up+SiLU + Sigmoid Gate Scalar (reads weights ONCE across kM tokens!)
+template <int kM, int kWarps = 8>
+__global__ void shared_expert_w4_gu_silu_and_gate_batched_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [kM, H]
+    const uint32_t* __restrict__ gu_qweight,          // [H/16, (2*I_sh)*2]
+    const void* __restrict__ gu_scales,               // [H/g, 2*I_sh]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ sh_gate_w,      // optional [H]
+    __nv_bfloat16* __restrict__ sh_act_out,           // [kM, I_sh] (when split_k == 1)
+    float* __restrict__ sh_gu_split_buf,              // [split_k, kM, 2*I_sh] (when split_k > 1)
+    float* __restrict__ sh_gate_scalar_out,           // [kM]
+    int32_t H,
+    int32_t I_sh,
+    int32_t group_size) {
+  const int32_t tn = blockIdx.x;
+  const int32_t sk_id = blockIdx.y;
+  const int32_t sk_cnt = gridDim.y;
+  const int32_t n_tiles = I_sh >> 6;
+
+  if (tn == n_tiles) {
+    if (sk_id != 0) return;
+    if (sh_gate_w == nullptr) {
+      if (threadIdx.x < kM) sh_gate_scalar_out[threadIdx.x] = 1.0f;
+      return;
+    }
+    float dot[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) dot[m] = 0.0f;
+    for (int32_t d = threadIdx.x; d < H; d += blockDim.x) {
+      const float wv = bf16_to_f32(__ldg(&sh_gate_w[d]));
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        dot[m] += bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]) * wv;
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float sum = block_reduce_sum<kWarps * 32>(dot[m]);
+      if (threadIdx.x == 0) sh_gate_scalar_out[m] = sigmoid_f32(sum);
+    }
+    return;
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
+  const int32_t N_gu = 2 * I_sh;
+  const int32_t num_k_tiles = H >> 4;
+  const int32_t tiles_per_sk = (num_k_tiles + sk_cnt - 1) / sk_cnt;
+  const int32_t tk_start = sk_id * tiles_per_sk;
+  const int32_t tk_end = min(tk_start + tiles_per_sk, num_k_tiles);
+  const int32_t k_tiles_per_group = group_size >> 4;
+  const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
+  const int32_t tn_up = tn + n_tiles;
+
+  __shared__ float s_gate[kWarps][kM][64];
+  __shared__ float s_up[kWarps][kM][64];
+
+  // Pass A: Shared Gate (reuses accumulator regs for Up -> 3 CTAs/SM!)
+  {
+    float acc[kM][8];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) acc[m][i] = 0.0f;
+    }
+    int32_t cached_g = -1;
+    __half sg[8];
+    for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(
+            reinterpret_cast<const uint8_t*>(gu_scales) + static_cast<int64_t>(g) * N_gu * s_elem_bytes,
+            scale_dtype, tn, col, sg);
+      }
+      const int32_t k0 = tk << 4;
+      __half2 a0[kM], a1[kM];
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const __nv_bfloat16* ar = hidden + static_cast<int64_t>(m) * H + k0;
+        a0[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+        a1[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+      }
+      const uint4 qg = __ldg(reinterpret_cast<const uint4*>(
+          gu_qweight + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4));
+      const uint32_t wg[4] = {qg.x, qg.y, qg.z, qg.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 sg0 = __half2half2(sg[2 * j]);
+        const __half2 sg1 = __half2half2(sg[2 * j + 1]);
+        const __half2 b00 = dequant_u4x2_to_f16x2(wg[j], sg0);
+        const __half2 b01 = dequant_u4x2_to_f16x2(wg[j] >> 4, sg0);
+        const __half2 b10 = dequant_u4x2_to_f16x2(wg[j] >> 8, sg1);
+        const __half2 b11 = dequant_u4x2_to_f16x2(wg[j] >> 12, sg1);
+        #pragma unroll
+        for (int m = 0; m < kM; ++m) {
+          float2 p0 = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
+          float2 p1 = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
+          acc[m][2 * j]     += p0.x + p0.y;
+          acc[m][2 * j + 1] += p1.x + p1.y;
+        }
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int m8 = 0; m8 < 8; ++m8) {
+        float v = acc[m][m8];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (t == 0) s_gate[wid][m][col + 8 * m8] = v;
+      }
+    }
+  }
+
+  // Pass B: Shared Up (reuses the same accumulator regs!)
+  {
+    float acc[kM][8];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) acc[m][i] = 0.0f;
+    }
+    int32_t cached_g = -1;
+    __half su[8];
+    for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(
+            reinterpret_cast<const uint8_t*>(gu_scales) + static_cast<int64_t>(g) * N_gu * s_elem_bytes,
+            scale_dtype, tn_up, col, su);
+      }
+      const int32_t k0 = tk << 4;
+      __half2 a0[kM], a1[kM];
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const __nv_bfloat16* ar = hidden + static_cast<int64_t>(m) * H + k0;
+        a0[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+        a1[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+      }
+      const uint4 qu = __ldg(reinterpret_cast<const uint4*>(
+          gu_qweight + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4));
+      const uint32_t wu[4] = {qu.x, qu.y, qu.z, qu.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 su0 = __half2half2(su[2 * j]);
+        const __half2 su1 = __half2half2(su[2 * j + 1]);
+        const __half2 b00 = dequant_u4x2_to_f16x2(wu[j], su0);
+        const __half2 b01 = dequant_u4x2_to_f16x2(wu[j] >> 4, su0);
+        const __half2 b10 = dequant_u4x2_to_f16x2(wu[j] >> 8, su1);
+        const __half2 b11 = dequant_u4x2_to_f16x2(wu[j] >> 12, su1);
+        #pragma unroll
+        for (int m = 0; m < kM; ++m) {
+          float2 p0 = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
+          float2 p1 = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
+          acc[m][2 * j]     += p0.x + p0.y;
+          acc[m][2 * j + 1] += p1.x + p1.y;
+        }
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int m8 = 0; m8 < 8; ++m8) {
+        float v = acc[m][m8];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (t == 0) s_up[wid][m][col + 8 * m8] = v;
+      }
+    }
+  }
+  __syncthreads();
+
+  const int32_t total_out = kM * 64;
+  for (int32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+    const int32_t m = idx >> 6;
+    const int32_t ln = idx & 63;
+    float g_sum = 0.0f, u_sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      g_sum += s_gate[w][m][ln];
+      u_sum += s_up[w][m][ln];
+    }
+    if (sk_cnt == 1) {
+      float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+      float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+      sh_act_out[static_cast<int64_t>(m) * I_sh + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    } else {
+      float* dst = sh_gu_split_buf + (static_cast<int64_t>(sk_id) * kM + m) * (2 * I_sh);
+      dst[tn * 64 + ln] = g_sum;
+      dst[I_sh + tn * 64 + ln] = u_sum;
+    }
+  }
+}
+
+__global__ void shared_gu_splitk_silu_kernel(
+    const float* __restrict__ sh_gu_split_buf,  // [split_k, M, 2 * I_sh]
+    __nv_bfloat16* __restrict__ sh_act_out,     // [M, I_sh]
+    int32_t split_k,
+    int32_t M,
+    int32_t I_sh) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(M) * I_sh;
+  if (idx >= total) return;
+  const int32_t m = static_cast<int32_t>(idx / I_sh);
+  const int32_t col = static_cast<int32_t>(idx % I_sh);
+  const int64_t sk_stride = static_cast<int64_t>(M) * (2 * I_sh);
+  float g_sum = 0.0f, u_sum = 0.0f;
+  for (int32_t s = 0; s < split_k; ++s) {
+    const float* base = sh_gu_split_buf + static_cast<int64_t>(s) * sk_stride +
+                        static_cast<int64_t>(m) * (2 * I_sh);
+    g_sum += base[col];
+    u_sum += base[I_sh + col];
+  }
+  float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+  float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+  sh_act_out[idx] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+}
+
+// Batched Shared Expert W8A16 Gate+Up+SiLU + Sigmoid Gate Scalar (reads INT8 weights ONCE across kM tokens!)
+template <int kM>
+__global__ void shared_expert_w8_gu_silu_and_gate_batched_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [kM, H]
+    const int8_t* __restrict__ gu_w8,                 // [2*I_sh, H] INT8
+    const void* __restrict__ gu_scales,               // [2*I_sh, H/g]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ sh_gate_w,      // optional [H]
+    __nv_bfloat16* __restrict__ sh_act_out,           // [kM, I_sh]
+    float* __restrict__ sh_gate_scalar_out,           // [kM]
+    int32_t H,
+    int32_t I_sh,
+    int32_t group_size) {
+  const int32_t n_blocks = (I_sh + 7) >> 3;
+  if (blockIdx.x == n_blocks) {
+    if (sh_gate_w == nullptr) {
+      if (threadIdx.x < kM) sh_gate_scalar_out[threadIdx.x] = 1.0f;
+      return;
+    }
+    float dot[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) dot[m] = 0.0f;
+    for (int32_t d = threadIdx.x; d < H; d += blockDim.x) {
+      const float wv = bf16_to_f32(__ldg(&sh_gate_w[d]));
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        dot[m] += bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]) * wv;
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float sum = block_reduce_sum<256>(dot[m]);
+      if (threadIdx.x == 0) sh_gate_scalar_out[m] = sigmoid_f32(sum);
+    }
+    return;
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t i_out = blockIdx.x * 8 + wid;
+  if (i_out >= I_sh) return;
+
+  const bool per_ch = (group_size <= 0 || group_size >= H);
+  const int32_t num_groups = per_ch ? 1 : (H / group_size);
+  const int8_t* wg_row = gu_w8 + static_cast<int64_t>(i_out) * H;
+  const int8_t* wu_row = gu_w8 + static_cast<int64_t>(I_sh + i_out) * H;
+
+  float acc_g[kM], acc_u[kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) { acc_g[m] = 0.0f; acc_u[m] = 0.0f; }
+
+  const int32_t vec16_h = H >> 4;
+  const uint4* wg_vec = reinterpret_cast<const uint4*>(wg_row);
+  const uint4* wu_vec = reinterpret_cast<const uint4*>(wu_row);
+
+  for (int32_t v = lane; v < vec16_h; v += 32) {
+    const uint4 gv = __ldg(&wg_vec[v]);
+    const uint4 uv = __ldg(&wu_vec[v]);
+    const int8_t* gb = reinterpret_cast<const int8_t*>(&gv);
+    const int8_t* ub = reinterpret_cast<const int8_t*>(&uv);
+    const int32_t grp = per_ch ? 0 : ((v << 4) / group_size);
+    const float sg = load_scale_f32(gu_scales, static_cast<int64_t>(i_out) * num_groups + grp, scale_dtype);
+    const float su = load_scale_f32(gu_scales, static_cast<int64_t>(I_sh + i_out) * num_groups + grp, scale_dtype);
+
+    float gf[16], uf[16];
+    #pragma unroll
+    for (int k = 0; k < 16; ++k) {
+      gf[k] = static_cast<float>(gb[k]);
+      uf[k] = static_cast<float>(ub[k]);
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const uint4* a_vec = reinterpret_cast<const uint4*>(hidden + static_cast<int64_t>(m) * H);
+      const uint4 av0 = a_vec[2 * v];
+      const uint4 av1 = a_vec[2 * v + 1];
+      const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+      const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+      float lg = 0.0f, lu = 0.0f;
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float2 fa0 = __bfloat1622float2(ab0[p]);
+        float2 fa1 = __bfloat1622float2(ab1[p]);
+        lg += fa0.x * gf[2 * p] + fa0.y * gf[2 * p + 1] +
+              fa1.x * gf[8 + 2 * p] + fa1.y * gf[8 + 2 * p + 1];
+        lu += fa0.x * uf[2 * p] + fa0.y * uf[2 * p + 1] +
+              fa1.x * uf[8 + 2 * p] + fa1.y * uf[8 + 2 * p + 1];
+      }
+      acc_g[m] += lg * sg;
+      acc_u[m] += lu * su;
+    }
+  }
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    float vg = warp_reduce_sum(acc_g[m]);
+    float vu = warp_reduce_sum(acc_u[m]);
+    if (lane == 0) {
+      float g_bf = bf16_to_f32(f32_to_bf16(vg));
+      float u_bf = bf16_to_f32(f32_to_bf16(vu));
+      sh_act_out[static_cast<int64_t>(m) * I_sh + i_out] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    }
+  }
+}
+
+// Batched Stage 3: Deduplicated Routed Down + Shared Expert Down Reduce (M = 2..4, 100% deterministic!)
+// Reads each unique active local expert's Down weights ONCE + Shared Expert Down weights ONCE across all kM tokens!
+// Optional gridDim.y split-K (1 or 2) eliminates 32-CTA vs 28-SM wave quantization!
+template <int kM, int kWarps = 8, int kSharedMode = 0>
+__global__ void __launch_bounds__(256, 3) marlin_moe_decode_down_and_shared_reduce_batched_kernel(
+    const __nv_bfloat16* __restrict__ inter_buf,      // [kM * top_k, I]
+    const uint32_t* __restrict__ down_qweight,        // [E_local, I/16, H*2]
+    const void* __restrict__ down_scales,             // [E_local, I/g, H]
+    DType scale_dtype,
+    const int32_t* __restrict__ topk_ids,             // [kM, top_k]
+    const float* __restrict__ topk_weights,           // [kM, top_k]
+    const __nv_bfloat16* __restrict__ sh_act,         // [kM, I_sh] (optional)
+    const float* __restrict__ sh_gate_scalar,         // [kM] (optional)
+    const void* __restrict__ sh_down_qweight,         // optional W4 or INT8 W8
+    const void* __restrict__ sh_down_scales,          // optional scales
+    DType sh_scale_dtype,
+    int32_t I_sh,
+    int32_t sh_group_size,
+    __nv_bfloat16* __restrict__ out_partial_bf16,     // [kM, H] (when split_k == 1)
+    float* __restrict__ down_split_buf,               // [split_k, kM, H] (when split_k > 1)
+    int32_t top_k,
+    int32_t expert_start,
+    int32_t num_local_experts,
+    int32_t H,
+    int32_t I,
+    int32_t group_size) {
+  const int32_t tn = blockIdx.x;
+  const int32_t sk_id = blockIdx.y;
+  const int32_t sk_cnt = gridDim.y;
+
+  __shared__ int32_t s_ids[64];
+  __shared__ int32_t s_num_unique;
+  __shared__ int32_t s_unique_le[64];
+  __shared__ int32_t s_hit_start[64];
+  __shared__ int32_t s_hit_cnt[64];
+  __shared__ int32_t s_hit_m[64];
+  __shared__ int32_t s_hit_pair[64];
+  __shared__ float s_hit_rw[64];
+
+  const int32_t total_pairs = kM * top_k;
+  if (threadIdx.x < total_pairs) {
+    s_ids[threadIdx.x] = topk_ids[threadIdx.x];
+  }
+  __syncthreads();
+
+  if (threadIdx.x == 0) {
+    int32_t u_cnt = 0;
+    int32_t h_total = 0;
+    for (int32_t p = 0; p < total_pairs; ++p) {
+      const int32_t eid = s_ids[p];
+      const int32_t le = eid - expert_start;
+      if (le < 0 || le >= num_local_experts) continue;
+      bool seen = false;
+      for (int32_t q = 0; q < p; ++q) {
+        if (s_ids[q] == eid) { seen = true; break; }
+      }
+      if (seen) continue;
+      s_unique_le[u_cnt] = le;
+      s_hit_start[u_cnt] = h_total;
+      int32_t cnt = 0;
+      for (int32_t q = p; q < total_pairs; ++q) {
+        if (s_ids[q] == eid) {
+          s_hit_m[h_total] = q / top_k;
+          s_hit_pair[h_total] = q;
+          s_hit_rw[h_total] = topk_weights[q];
+          ++h_total;
+          ++cnt;
+        }
+      }
+      s_hit_cnt[u_cnt] = cnt;
+      ++u_cnt;
+    }
+    s_num_unique = u_cnt;
+  }
+  __syncthreads();
+
+  const int32_t n_unique = s_num_unique;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
+
+  const int32_t num_k_tiles = I >> 4;
+  const int32_t tiles_per_sk = (num_k_tiles + sk_cnt - 1) / sk_cnt;
+  const int32_t tk_start = sk_id * tiles_per_sk;
+  const int32_t tk_end = min(tk_start + tiles_per_sk, num_k_tiles);
+
+  const int32_t num_groups = I / group_size;
+  const int32_t k_tiles_per_group = group_size >> 4;
+  const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
+  const int64_t q_expert_stride = static_cast<int64_t>(num_k_tiles) * H * 2;
+  const int64_t s_expert_stride = static_cast<int64_t>(num_groups) * H;
+
+  float acc[kM][8];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) acc[m][i] = 0.0f;
+  }
+
+  for (int32_t u = 0; u < n_unique; ++u) {
+    const int32_t local_e = s_unique_le[u];
+    const int32_t h_base = s_hit_start[u];
+    const int32_t h_cnt = s_hit_cnt[u];
+
+    const uint32_t* q_base = down_qweight + static_cast<int64_t>(local_e) * q_expert_stride;
+    const uint8_t* s_base = reinterpret_cast<const uint8_t*>(down_scales) +
+                            static_cast<int64_t>(local_e) * s_expert_stride * s_elem_bytes;
+
+    if (h_cnt == 1) {
+      const int32_t m0 = s_hit_m[h_base];
+      const int32_t p0 = s_hit_pair[h_base];
+      const float rw0 = s_hit_rw[h_base];
+      const __nv_bfloat16* a_row = inter_buf + static_cast<int64_t>(p0) * I;
+
+      float e_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+      int32_t cached_g = -1;
+      __half s_reg[8];
+
+      for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
+        const int32_t g = tk / k_tiles_per_group;
+        if (g != cached_g) {
+          cached_g = g;
+          load_marlin_scales_8(s_base + static_cast<int64_t>(g) * H * s_elem_bytes,
+                               scale_dtype, tn, col, s_reg);
+        }
+        const int32_t k0 = tk << 4;
+        const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t)));
+        const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8)));
+        const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
+            q_base + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
+        const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
+
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const __half2 sc0 = __half2half2(s_reg[2 * j]);
+          const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+          float2 p0v = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j], sc0),
+                                              __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 4, sc0))));
+          e_acc[2 * j] += p0v.x + p0v.y;
+          float2 p1v = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j] >> 8, sc1),
+                                              __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 12, sc1))));
+          e_acc[2 * j + 1] += p1v.x + p1v.y;
+        }
+      }
+      // Compile-time unrolled update keeps acc[kM][8] 100% in registers (ZERO local-memory stack frame!)
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        if (m == m0) {
+          #pragma unroll
+          for (int m8 = 0; m8 < 8; ++m8) acc[m][m8] += rw0 * e_acc[m8];
+        }
+      }
+    } else {
+      // Multi-hit overlapping expert: read & dequant Down weights ONCE across up to kM hits!
+      for (int32_t ho = 0; ho < h_cnt; ho += kM) {
+        const int32_t cur = min(kM, h_cnt - ho);
+        int32_t p_idx[kM];
+        int32_t m_idx[kM];
+        float rw_idx[kM];
+        #pragma unroll
+        for (int r = 0; r < kM; ++r) {
+          const int32_t ri = min(r, cur - 1);
+          p_idx[r] = s_hit_pair[h_base + ho + ri];
+          m_idx[r] = s_hit_m[h_base + ho + ri];
+          rw_idx[r] = (r < cur) ? s_hit_rw[h_base + ho + r] : 0.0f;
+        }
+
+        int32_t cached_g = -1;
+        __half s_reg[8];
+
+        for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
+          const int32_t g = tk / k_tiles_per_group;
+          if (g != cached_g) {
+            cached_g = g;
+            load_marlin_scales_8(s_base + static_cast<int64_t>(g) * H * s_elem_bytes,
+                                 scale_dtype, tn, col, s_reg);
+          }
+          const int32_t k0 = tk << 4;
+          __half2 a0[kM], a1[kM];
+          #pragma unroll
+          for (int r = 0; r < kM; ++r) {
+            const __nv_bfloat16* ar = inter_buf + static_cast<int64_t>(p_idx[r]) * I + k0;
+            a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+            a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+          }
+          const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
+              q_base + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
+          const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
+
+          #pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const __half2 sc0 = __half2half2(s_reg[2 * j]);
+            const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+            const __half2 b00 = dequant_u4x2_to_f16x2(wd[j], sc0);
+            const __half2 b01 = dequant_u4x2_to_f16x2(wd[j] >> 4, sc0);
+            const __half2 b10 = dequant_u4x2_to_f16x2(wd[j] >> 8, sc1);
+            const __half2 b11 = dequant_u4x2_to_f16x2(wd[j] >> 12, sc1);
+            #pragma unroll
+            for (int r = 0; r < kM; ++r) {
+              float2 p0v = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
+              float2 p1v = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
+              const float v0 = rw_idx[r] * (p0v.x + p0v.y);
+              const float v1 = rw_idx[r] * (p1v.x + p1v.y);
+              #pragma unroll
+              for (int m = 0; m < kM; ++m) {
+                if (m == m_idx[r]) {
+                  acc[m][2 * j]     += v0;
+                  acc[m][2 * j + 1] += v1;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Fold W4A16 Shared Expert Down ONCE directly into acc[kM][8] (ZERO sh_acc registers!)
+  if constexpr (kSharedMode == 1) {
+    const uint32_t* q_sh = reinterpret_cast<const uint32_t*>(sh_down_qweight);
+    const int32_t sh_s_bytes = (sh_scale_dtype == DType::FP32) ? 4 : 2;
+    const int32_t sh_k_tiles = I_sh >> 4;
+    const int32_t sh_tiles_per_sk = (sh_k_tiles + sk_cnt - 1) / sk_cnt;
+    const int32_t sh_tk_start = sk_id * sh_tiles_per_sk;
+    const int32_t sh_tk_end = min(sh_tk_start + sh_tiles_per_sk, sh_k_tiles);
+    const int32_t sh_kt_per_g = sh_group_size >> 4;
+
+    float sh_g[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) sh_g[m] = sh_gate_scalar[m];
+
+    int32_t cached_g = -1;
+    __half s_reg[8];
+    for (int32_t tk = sh_tk_start + wid; tk < sh_tk_end; tk += kWarps) {
+      const int32_t g = tk / sh_kt_per_g;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(
+            reinterpret_cast<const uint8_t*>(sh_down_scales) + static_cast<int64_t>(g) * H * sh_s_bytes,
+            sh_scale_dtype, tn, col, s_reg);
+      }
+      const int32_t k0 = tk << 4;
+      __half2 a0[kM], a1[kM];
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const __nv_bfloat16* ar = sh_act + static_cast<int64_t>(m) * I_sh + k0;
+        a0[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+        a1[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+      }
+      const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
+          q_sh + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
+      const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+        const __half2 b00 = dequant_u4x2_to_f16x2(wd[j], sc0);
+        const __half2 b01 = dequant_u4x2_to_f16x2(wd[j] >> 4, sc0);
+        const __half2 b10 = dequant_u4x2_to_f16x2(wd[j] >> 8, sc1);
+        const __half2 b11 = dequant_u4x2_to_f16x2(wd[j] >> 12, sc1);
+        #pragma unroll
+        for (int m = 0; m < kM; ++m) {
+          float2 p0v = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
+          float2 p1v = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
+          acc[m][2 * j]     += sh_g[m] * (p0v.x + p0v.y);
+          acc[m][2 * j + 1] += sh_g[m] * (p1v.x + p1v.y);
+        }
+      }
+    }
+  }
+
+  __shared__ float s_out[kWarps][kM][64];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    #pragma unroll
+    for (int m8 = 0; m8 < 8; ++m8) {
+      float v = acc[m][m8];
+      v += __shfl_xor_sync(0xffffffffu, v, 1);
+      v += __shfl_xor_sync(0xffffffffu, v, 2);
+      if (t == 0) s_out[wid][m][col + 8 * m8] = v;
+    }
+  }
+  __syncthreads();
+
+  if constexpr (kSharedMode == 2) {
+    // Fold W8A16 Shared Expert Down ONCE across all kM tokens! 256 threads = 64 cols x 4 sub-lanes!
+    const int32_t ln = threadIdx.x >> 2;  // 0..63
+    const int32_t sub = threadIdx.x & 3;  // 0..3
+    const int32_t gn = tn * 64 + ln;
+    const int8_t* w_row = reinterpret_cast<const int8_t*>(sh_down_qweight) + static_cast<int64_t>(gn) * I_sh;
+    const bool per_ch = (sh_group_size <= 0 || sh_group_size >= I_sh);
+    const int32_t n_grp = per_ch ? 1 : (I_sh / sh_group_size);
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+    const int32_t vec16_i = I_sh >> 4;
+    const int32_t v_per_sk = (vec16_i + sk_cnt - 1) / sk_cnt;
+    const int32_t v_start = sk_id * v_per_sk;
+    const int32_t v_end = min(v_start + v_per_sk, vec16_i);
+
+    float sh_dot[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) sh_dot[m] = 0.0f;
+
+    for (int32_t v = v_start + sub; v < v_end; v += 4) {
+      const uint4 wv = __ldg(&w_vec[v]);
+      const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+      const int32_t grp = per_ch ? 0 : ((v << 4) / sh_group_size);
+      const float sc = load_scale_f32(sh_down_scales, static_cast<int64_t>(gn) * n_grp + grp, sh_scale_dtype);
+      float wf[16];
+      #pragma unroll
+      for (int k = 0; k < 16; ++k) wf[k] = static_cast<float>(wb[k]);
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const uint4* a_vec = reinterpret_cast<const uint4*>(sh_act + static_cast<int64_t>(m) * I_sh);
+        const uint4 av0 = a_vec[2 * v];
+        const uint4 av1 = a_vec[2 * v + 1];
+        const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+        const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+        float loc = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          float2 fa0 = __bfloat1622float2(ab0[p]);
+          float2 fa1 = __bfloat1622float2(ab1[p]);
+          loc += fa0.x * wf[2 * p] + fa0.y * wf[2 * p + 1] +
+                 fa1.x * wf[8 + 2 * p] + fa1.y * wf[8 + 2 * p + 1];
+        }
+        sh_dot[m] += loc * sc;
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      sh_dot[m] += __shfl_xor_sync(0xffffffffu, sh_dot[m], 1);
+      sh_dot[m] += __shfl_xor_sync(0xffffffffu, sh_dot[m], 2);
+      if (sub == 0) {
+        float routed = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < kWarps; ++w) routed += s_out[w][m][ln];
+        const float tot = routed + sh_gate_scalar[m] * sh_dot[m];
+        if (sk_cnt == 1) {
+          out_partial_bf16[static_cast<int64_t>(m) * H + gn] = f32_to_bf16(tot);
+        } else {
+          down_split_buf[(static_cast<int64_t>(sk_id) * kM + m) * H + gn] = tot;
+        }
+      }
+    }
+  } else {
+    const int32_t total_out = kM * 64;
+    for (int32_t idx = threadIdx.x; idx < total_out; idx += blockDim.x) {
+      const int32_t m = idx >> 6;
+      const int32_t ln = idx & 63;
+      const int32_t gn = tn * 64 + ln;
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) sum += s_out[w][m][ln];
+      if (sk_cnt == 1) {
+        out_partial_bf16[static_cast<int64_t>(m) * H + gn] = f32_to_bf16(sum);
+      } else {
+        down_split_buf[(static_cast<int64_t>(sk_id) * kM + m) * H + gn] = sum;
+      }
+    }
+  }
+}
+
+// ===========================================================================
 // 4. Counting-Sort Grouped MoE Prefill Kernels (M > 8, up to 2048+!)
 //    ZERO host sync! Pure GPU counting sort + tile table + Grouped Marlin Tensor Core GEMM!
 // ===========================================================================
@@ -1928,6 +2923,138 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   float* gu_split_buf = (split_k_gu > 1) ? reinterpret_cast<float*>(ws + inter_bytes) : nullptr;
   __nv_bfloat16* sh_act_buf = has_sh ? reinterpret_cast<__nv_bfloat16*>(ws + inter_bytes + gu_split_bytes) : nullptr;
   float* sh_gate_buf = has_sh ? reinterpret_cast<float*>(ws + inter_bytes + gu_split_bytes + sh_act_bytes) : nullptr;
+  const size_t used_ws = inter_bytes + gu_split_bytes + sh_act_bytes + sh_gate_bytes;
+  uint8_t* extra_ws = ws + used_ws;
+  const size_t extra_ws_bytes = workspace_bytes - used_ws;
+
+  // Optimized Multi-Token Continuous Batching Decode Path (M = 2, 3, 4):
+  //   - Deduplicates overlapping local experts across tokens (zero host sync, 100% deterministic!)
+  //   - Batches Shared Expert W4/W8 Gate+Up and Down across all M tokens (reads weights ONCE!)
+  //   - Optional deterministic Split-K saturates all 28 SMs of RTX 3060!
+  if (M >= 2 && M <= 4 && M * top_k <= 64) {
+    // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul
+    {
+      dim3 grid(I / 64, M * top_k);
+      marlin_moe_decode_gate_up_silu_batched_kernel<8><<<grid, 256, 0, stream>>>(
+          hidden_bf16.as<__nv_bfloat16>(),
+          weights.gate_up_qweight.as<uint32_t>(),
+          weights.gate_up_scales.data, weights.gate_up_scales.dtype,
+          topk_ids.as<int32_t>(), inter_buf,
+          M, top_k, weights.expert_start, weights.num_local_experts, H, I, gu_gsize);
+      auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_gate_up_silu_batched_kernel");
+      if (!st) return st;
+    }
+
+    // Stage 2: Batched Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (reads weights ONCE!)
+    const __nv_bfloat16* sgw =
+        weights.shared_gate_weight.empty() ? nullptr : weights.shared_gate_weight.as<__nv_bfloat16>();
+    auto run_batched_stage2_3 = [&]<int kM>() -> Status {
+      if (sh_is_w4) {
+        const int32_t sh_gu_g = (weights.shared_gate_up.group_size > 0)
+                                    ? weights.shared_gate_up.group_size
+                                    : ((weights.shared_gate_up.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+        const size_t sh_sk_bytes = align256(4ULL * kM * (2 * I_sh) * sizeof(float));
+        const int32_t split_k_sh =
+            (H >= 1024 && (H % 256) == 0 && (I_sh / 64) < 14 && extra_ws_bytes >= sh_sk_bytes) ? 4 : 1;
+        float* sh_gu_split = (split_k_sh > 1) ? reinterpret_cast<float*>(extra_ws) : nullptr;
+        dim3 sgrid(I_sh / 64 + 1, split_k_sh);
+        shared_expert_w4_gu_silu_and_gate_batched_kernel<kM, 8><<<sgrid, 256, 0, stream>>>(
+            hidden_bf16.as<__nv_bfloat16>(),
+            weights.shared_gate_up.qweight.as<uint32_t>(),
+            weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+            sgw, sh_act_buf, sh_gu_split, sh_gate_buf, H, I_sh, sh_gu_g);
+        auto st = cuda_status(cudaGetLastError(), "shared_expert_w4_gu_silu_and_gate_batched_kernel");
+        if (!st) return st;
+        if (split_k_sh > 1) {
+          int64_t total = static_cast<int64_t>(kM) * I_sh;
+          shared_gu_splitk_silu_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+              sh_gu_split, sh_act_buf, split_k_sh, kM, I_sh);
+          st = cuda_status(cudaGetLastError(), "shared_gu_splitk_silu_kernel");
+          if (!st) return st;
+        }
+      } else if (sh_is_w8) {
+        const int32_t sh_gu_g = (weights.shared_gate_up.scheme == QuantScheme::W8A16_PerChannel)
+                                    ? -1 : weights.shared_gate_up.group_size;
+        shared_expert_w8_gu_silu_and_gate_batched_kernel<kM><<<(I_sh + 7) / 8 + 1, 256, 0, stream>>>(
+            hidden_bf16.as<__nv_bfloat16>(),
+            weights.shared_gate_up.qweight.as<int8_t>(),
+            weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+            sgw, sh_act_buf, sh_gate_buf, H, I_sh, sh_gu_g);
+        auto st = cuda_status(cudaGetLastError(), "shared_expert_w8_gu_silu_and_gate_batched_kernel");
+        if (!st) return st;
+      }
+
+      // Stage 3: Deduplicated Batched Down + Shared Expert Down Reduce (deterministic Split-K=2!)
+      const size_t dn_sk_bytes = align256(2ULL * kM * H * sizeof(float));
+      const bool can_sk2 =
+          (H / 64 < 56) && (I >= 256) && ((I % 128) == 0) &&
+          (!sh_is_w4 || (I_sh >= 128 && (I_sh % 64) == 0)) &&
+          (!sh_is_w8 || (I_sh >= 128 && (I_sh % 64) == 0)) &&
+          (extra_ws_bytes >= dn_sk_bytes);
+      const int32_t split_k_dn = can_sk2 ? 2 : 1;
+      float* dn_split_buf = (split_k_dn > 1) ? reinterpret_cast<float*>(extra_ws) : nullptr;
+      dim3 dgrid(H / 64, split_k_dn);
+
+      if (sh_is_w4) {
+        const int32_t sh_dn_g = (weights.shared_down.group_size > 0)
+                                    ? weights.shared_down.group_size
+                                    : ((weights.shared_down.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+        marlin_moe_decode_down_and_shared_reduce_batched_kernel<kM, 8, 1><<<dgrid, 256, 0, stream>>>(
+            inter_buf, weights.down_qweight.as<uint32_t>(),
+            weights.down_scales.data, weights.down_scales.dtype,
+            topk_ids.as<int32_t>(), topk_weights.as<float>(),
+            sh_act_buf, sh_gate_buf,
+            weights.shared_down.qweight.data, weights.shared_down.scales.data,
+            weights.shared_down.scales.dtype, I_sh, sh_dn_g,
+            out_partial_bf16.as<__nv_bfloat16>(), dn_split_buf,
+            top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+        auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_batched_w4");
+        if (!st) return st;
+      } else if (sh_is_w8) {
+        const int32_t sh_dn_g = (weights.shared_down.scheme == QuantScheme::W8A16_PerChannel)
+                                    ? -1 : weights.shared_down.group_size;
+        marlin_moe_decode_down_and_shared_reduce_batched_kernel<kM, 8, 2><<<dgrid, 256, 0, stream>>>(
+            inter_buf, weights.down_qweight.as<uint32_t>(),
+            weights.down_scales.data, weights.down_scales.dtype,
+            topk_ids.as<int32_t>(), topk_weights.as<float>(),
+            sh_act_buf, sh_gate_buf,
+            weights.shared_down.qweight.data, weights.shared_down.scales.data,
+            weights.shared_down.scales.dtype, I_sh, sh_dn_g,
+            out_partial_bf16.as<__nv_bfloat16>(), dn_split_buf,
+            top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+        auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_batched_w8");
+        if (!st) return st;
+      } else {
+        marlin_moe_decode_down_and_shared_reduce_batched_kernel<kM, 8, 0><<<dgrid, 256, 0, stream>>>(
+            inter_buf, weights.down_qweight.as<uint32_t>(),
+            weights.down_scales.data, weights.down_scales.dtype,
+            topk_ids.as<int32_t>(), topk_weights.as<float>(),
+            nullptr, nullptr, nullptr, nullptr, DType::FP16, 0, 128,
+            out_partial_bf16.as<__nv_bfloat16>(), dn_split_buf,
+            top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+        auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_batched_none");
+        if (!st) return st;
+      }
+
+      if (split_k_dn > 1) {
+        int64_t total = static_cast<int64_t>(kM) * H;
+        finalize_splitk_deterministic_kernel<false><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+            dn_split_buf, nullptr, out_partial_bf16.as<__nv_bfloat16>(), split_k_dn, kM, H, 1.0f);
+        auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_splitk_finalize");
+        if (!st) return st;
+      }
+
+      if (has_sh && !sh_is_w4 && !sh_is_w8) {
+        return run_shared_expert_add(hidden_bf16, weights, out_partial_bf16,
+                                     /*use_fp16_acc=*/false, workspace, workspace_bytes, stream);
+      }
+      return Status::ok();
+    };
+
+    if (M == 2) return run_batched_stage2_3.template operator()<2>();
+    if (M == 3) return run_batched_stage2_3.template operator()<3>();
+    return run_batched_stage2_3.template operator()<4>();
+  }
 
   // Stage 1: Fused Routed Gate+Up + SiLU*Mul (8 warps, __hfma2, deterministic Split-K=2 for M=1!)
   {
@@ -1950,21 +3077,38 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
     }
   }
 
-  // Stage 2: Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (1 launch for W4 or W8!)
+  // Stage 2: Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (Split-K=4 for M=1 W4 too!)
   const __nv_bfloat16* sgw =
       weights.shared_gate_weight.empty() ? nullptr : weights.shared_gate_weight.as<__nv_bfloat16>();
   if (sh_is_w4) {
     const int32_t sh_gu_g = (weights.shared_gate_up.group_size > 0)
                                 ? weights.shared_gate_up.group_size
                                 : ((weights.shared_gate_up.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
-    dim3 sgrid(I_sh / 64 + 1, M);
-    shared_expert_w4_gu_silu_and_gate_kernel<8><<<sgrid, 256, 0, stream>>>(
-        hidden_bf16.as<__nv_bfloat16>(),
-        weights.shared_gate_up.qweight.as<uint32_t>(),
-        weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
-        sgw, sh_act_buf, sh_gate_buf, M, H, I_sh, sh_gu_g);
-    auto st = cuda_status(cudaGetLastError(), "shared_expert_w4_gu_silu_and_gate_kernel");
-    if (!st) return st;
+    const size_t sh_sk_bytes = align256(4ULL * (2 * I_sh) * sizeof(float));
+    if (M == 1 && H >= 1024 && (H % 256) == 0 && (I_sh / 64) < 14 && extra_ws_bytes >= sh_sk_bytes) {
+      float* sh_gu_split = reinterpret_cast<float*>(extra_ws);
+      dim3 sgrid(I_sh / 64 + 1, 4);
+      shared_expert_w4_gu_silu_and_gate_batched_kernel<1, 8><<<sgrid, 256, 0, stream>>>(
+          hidden_bf16.as<__nv_bfloat16>(),
+          weights.shared_gate_up.qweight.as<uint32_t>(),
+          weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+          sgw, sh_act_buf, sh_gu_split, sh_gate_buf, H, I_sh, sh_gu_g);
+      auto st = cuda_status(cudaGetLastError(), "shared_expert_w4_gu_silu_and_gate_m1_sk4");
+      if (!st) return st;
+      shared_gu_splitk_silu_kernel<<<(I_sh + 255) / 256, 256, 0, stream>>>(
+          sh_gu_split, sh_act_buf, 4, 1, I_sh);
+      st = cuda_status(cudaGetLastError(), "shared_gu_splitk_silu_m1");
+      if (!st) return st;
+    } else {
+      dim3 sgrid(I_sh / 64 + 1, M);
+      shared_expert_w4_gu_silu_and_gate_kernel<8><<<sgrid, 256, 0, stream>>>(
+          hidden_bf16.as<__nv_bfloat16>(),
+          weights.shared_gate_up.qweight.as<uint32_t>(),
+          weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+          sgw, sh_act_buf, sh_gate_buf, M, H, I_sh, sh_gu_g);
+      auto st = cuda_status(cudaGetLastError(), "shared_expert_w4_gu_silu_and_gate_kernel");
+      if (!st) return st;
+    }
   } else if (sh_is_w8) {
     const int32_t sh_gu_g = (weights.shared_gate_up.scheme == QuantScheme::W8A16_PerChannel)
                                 ? -1 : weights.shared_gate_up.group_size;
