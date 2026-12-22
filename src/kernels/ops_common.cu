@@ -350,8 +350,90 @@ __global__ void apply_mrope_bf16_kernel(
 }
 
 // ===========================================================================
-// 5. BF16 & W8A16 Quantized Dense Linear Helpers (sm_86)
+// 5. High-Bandwidth Batched (M=1..4) BF16 & W8A16 Dense Linear Kernels (sm_86)
+//    Reads each weight row ONCE across all M=1..4 tokens (eliminates 4x MTP verify BW waste!)
+//    and splits K across kWarpsPerRow warps in SMEM for small-N matrices (ZERO atomics!).
 // ===========================================================================
+template <int kM, int kWarpsPerRow>
+__global__ void bf16_gemv_batched_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const __nv_bfloat16* __restrict__ B,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ C,
+    int32_t N,
+    int32_t K) {
+  constexpr int kWarpsPerBlk = 8;
+  constexpr int kRowsPerBlk = kWarpsPerBlk / kWarpsPerRow;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t row_in_blk = wid / kWarpsPerRow;
+  const int32_t w_in_row = wid % kWarpsPerRow;
+  const int32_t n = blockIdx.x * kRowsPerBlk + row_in_blk;
+  if (n >= N) return;
+
+  const __nv_bfloat16* b_row = B + static_cast<int64_t>(n) * K;
+  float acc[kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+
+  const int32_t vec_k = K >> 3;
+  const uint4* b_vec = reinterpret_cast<const uint4*>(b_row);
+  const int32_t stride = 32 * kWarpsPerRow;
+  const int32_t start = w_in_row * 32 + lane;
+  for (int32_t i = start; i < vec_k; i += stride) {
+    uint4 bv = __ldg(&b_vec[i]);
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+    float2 fb0 = __bfloat1622float2(b2[0]);
+    float2 fb1 = __bfloat1622float2(b2[1]);
+    float2 fb2 = __bfloat1622float2(b2[2]);
+    float2 fb3 = __bfloat1622float2(b2[3]);
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      uint4 av = reinterpret_cast<const uint4*>(A + static_cast<int64_t>(m) * K)[i];
+      const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+      float2 fa0 = __bfloat1622float2(a2[0]);
+      float2 fa1 = __bfloat1622float2(a2[1]);
+      float2 fa2 = __bfloat1622float2(a2[2]);
+      float2 fa3 = __bfloat1622float2(a2[3]);
+      acc[m] += fa0.x * fb0.x + fa0.y * fb0.y + fa1.x * fb1.x + fa1.y * fb1.y +
+                fa2.x * fb2.x + fa2.y * fb2.y + fa3.x * fb3.x + fa3.y * fb3.y;
+    }
+  }
+  for (int32_t i = (vec_k << 3) + start; i < K; i += stride) {
+    float bv = bf16_to_f32(b_row[i]);
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      acc[m] += bf16_to_f32(A[static_cast<int64_t>(m) * K + i]) * bv;
+    }
+  }
+
+  if constexpr (kWarpsPerRow == 1) {
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float v = warp_reduce_sum(acc[m]);
+      if (lane == 0) {
+        if (bias) v += bf16_to_f32(bias[n]);
+        C[static_cast<int64_t>(m) * N + n] = f32_to_bf16(v);
+      }
+    }
+  } else {
+    __shared__ float s_red[kRowsPerBlk][kWarpsPerRow][kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float v = warp_reduce_sum(acc[m]);
+      if (lane == 0) s_red[row_in_blk][w_in_row][m] = v;
+    }
+    __syncthreads();
+    if (w_in_row == 0 && lane < kM) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarpsPerRow; ++w) sum += s_red[row_in_blk][w][lane];
+      if (bias) sum += bf16_to_f32(bias[n]);
+      C[static_cast<int64_t>(lane) * N + n] = f32_to_bf16(sum);
+    }
+  }
+}
+
 __global__ void bf16_gemv_kernel(
     const __nv_bfloat16* __restrict__ A,
     const __nv_bfloat16* __restrict__ B,
@@ -375,7 +457,7 @@ __global__ void bf16_gemv_kernel(
   const uint4* b_vec = reinterpret_cast<const uint4*>(b_row);
   for (int32_t i = lane; i < vec_k; i += 32) {
     uint4 av = a_vec[i];
-    uint4 bv = b_vec[i];
+    uint4 bv = __ldg(&b_vec[i]);
     const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
     const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
     #pragma unroll
@@ -407,6 +489,26 @@ __global__ void add_bias_bf16_kernel(
   C[idx] = f32_to_bf16(bf16_to_f32(C[idx]) + bf16_to_f32(bias[n]));
 }
 
+template <int kM>
+inline Status launch_bf16_gemv_batched(const __nv_bfloat16* A,
+                                       const __nv_bfloat16* B,
+                                       const __nv_bfloat16* bias,
+                                       __nv_bfloat16* C,
+                                       int32_t N,
+                                       int32_t K,
+                                       cudaStream_t stream) {
+  if (N <= 64 && K >= 512) {
+    // 8 warps/row = 1 CTA per output row (e.g. DeltaNet in_proj_a/b [16, 2048] -> 16 CTAs!)
+    bf16_gemv_batched_kernel<kM, 8><<<N, 256, 0, stream>>>(A, B, bias, C, N, K);
+  } else if (N <= 512 && K >= 1024) {
+    // 2 warps/row = 4 rows/CTA (e.g. MoE router [256, 2048] -> 64 CTAs!)
+    bf16_gemv_batched_kernel<kM, 2><<<(N + 3) / 4, 256, 0, stream>>>(A, B, bias, C, N, K);
+  } else {
+    bf16_gemv_batched_kernel<kM, 1><<<(N + 7) / 8, 256, 0, stream>>>(A, B, bias, C, N, K);
+  }
+  return cuda_status(cudaGetLastError(), "bf16_gemv_batched_kernel");
+}
+
 Status dense_bf16_linear(const __nv_bfloat16* A,
                          const __nv_bfloat16* B,
                          const __nv_bfloat16* bias,
@@ -418,7 +520,11 @@ Status dense_bf16_linear(const __nv_bfloat16* A,
                          int device_id,
                          cudaStream_t stream) {
   if (M <= 0 || N <= 0 || K <= 0) return Status::ok();
-  if (M <= 4 || (M <= 8 && N <= 256)) {
+  if (M == 1) return launch_bf16_gemv_batched<1>(A, B, bias, C, N, K, stream);
+  if (M == 2) return launch_bf16_gemv_batched<2>(A, B, bias, C, N, K, stream);
+  if (M == 3) return launch_bf16_gemv_batched<3>(A, B, bias, C, N, K, stream);
+  if (M == 4) return launch_bf16_gemv_batched<4>(A, B, bias, C, N, K, stream);
+  if (M <= 8 && N <= 256) {
     const int threads = 256;
     const int warps_per_blk = threads / 32;
     const int blocks = (M * N + warps_per_blk - 1) / warps_per_blk;
@@ -447,6 +553,132 @@ Status dense_bf16_linear(const __nv_bfloat16* A,
     return cuda_status(cudaGetLastError(), "add_bias_bf16_kernel");
   }
   return Status::ok();
+}
+
+// High-Bandwidth Batched W8A16 GEMV (M=1..4): reads W ONCE across all kM tokens, hoisted group scales,
+// 1 KiB SMEM FP8 LUT, and kWarpsPerRow SMEM Split-K for small-N saturation (ZERO atomics!).
+template <bool kIsFp8, int kM, int kWarpsPerRow, bool kScaleSilu>
+__global__ void w8a16_gemv_batched_kernel(
+    const __nv_bfloat16* __restrict__ A,
+    const uint8_t* __restrict__ W,
+    const void* __restrict__ scales,
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ C,
+    int32_t N,
+    int32_t K,
+    int32_t group_size,
+    float inv_scale) {
+  constexpr int kWarpsPerBlk = 8;
+  constexpr int kRowsPerBlk = kWarpsPerBlk / kWarpsPerRow;
+
+  __shared__ float s_fp8_lut[kIsFp8 ? 256 : 1];
+  if constexpr (kIsFp8) {
+    s_fp8_lut[threadIdx.x] = fp8_e4m3_u8_to_f32(static_cast<uint8_t>(threadIdx.x));
+    __syncthreads();
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t row_in_blk = wid / kWarpsPerRow;
+  const int32_t w_in_row = wid % kWarpsPerRow;
+  const int32_t n = blockIdx.x * kRowsPerBlk + row_in_blk;
+  if (n >= N) return;
+
+  const uint8_t* w_row = W + static_cast<int64_t>(n) * K;
+  const bool per_channel = (group_size <= 0 || group_size >= K);
+  const int32_t num_groups = per_channel ? 1 : (K / group_size);
+  const float ch_scale = per_channel ? load_scale_f32(scales, n, scale_dtype) : 1.0f;
+
+  float acc[kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) acc[m] = 0.0f;
+
+  const int32_t stride = 32 * kWarpsPerRow;
+  const int32_t start = w_in_row * 32 + lane;
+
+  if ((K & 15) == 0 && (per_channel || (group_size & 15) == 0)) {
+    const int32_t vec16_k = K >> 4;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+    int32_t cached_grp = -1;
+    float s = ch_scale;
+
+    for (int32_t i = start; i < vec16_k; i += stride) {
+      if (!per_channel) {
+        int32_t grp = (i << 4) / group_size;
+        if (grp != cached_grp) {
+          cached_grp = grp;
+          s = load_scale_f32(scales, static_cast<int64_t>(n) * num_groups + grp, scale_dtype);
+        }
+      }
+      uint4 wv = __ldg(&w_vec[i]);
+      const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+      float wf[16];
+      #pragma unroll
+      for (int k = 0; k < 16; ++k) {
+        wf[k] = kIsFp8 ? s_fp8_lut[wb[k]] : static_cast<float>(static_cast<int8_t>(wb[k]));
+      }
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const uint4* a_vec = reinterpret_cast<const uint4*>(A + static_cast<int64_t>(m) * K);
+        uint4 av0 = a_vec[2 * i];
+        uint4 av1 = a_vec[2 * i + 1];
+        const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+        const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+        float loc = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          float2 fa0 = __bfloat1622float2(ab0[p]);
+          float2 fa1 = __bfloat1622float2(ab1[p]);
+          loc += fa0.x * wf[2 * p] + fa0.y * wf[2 * p + 1] +
+                 fa1.x * wf[8 + 2 * p] + fa1.y * wf[8 + 2 * p + 1];
+        }
+        acc[m] += loc * s;
+      }
+    }
+  } else {
+    for (int32_t k = start; k < K; k += stride) {
+      float s = per_channel
+                    ? ch_scale
+                    : load_scale_f32(scales, static_cast<int64_t>(n) * num_groups + (k / group_size),
+                                     scale_dtype);
+      float wv = (kIsFp8 ? s_fp8_lut[w_row[k]] : static_cast<float>(static_cast<int8_t>(w_row[k]))) * s;
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        acc[m] += bf16_to_f32(A[static_cast<int64_t>(m) * K + k]) * wv;
+      }
+    }
+  }
+
+  auto finalize_val = [&](float v) -> __nv_bfloat16 {
+    if (bias) v += bf16_to_f32(bias[n]);
+    if constexpr (kScaleSilu) {
+      v = silu_f32(bf16_to_f32(f32_to_bf16(v)) * inv_scale);
+    }
+    return f32_to_bf16(v);
+  };
+
+  if constexpr (kWarpsPerRow == 1) {
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float v = warp_reduce_sum(acc[m]);
+      if (lane == 0) C[static_cast<int64_t>(m) * N + n] = finalize_val(v);
+    }
+  } else {
+    __shared__ float s_red[kRowsPerBlk][kWarpsPerRow][kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float v = warp_reduce_sum(acc[m]);
+      if (lane == 0) s_red[row_in_blk][w_in_row][m] = v;
+    }
+    __syncthreads();
+    if (w_in_row == 0 && lane < kM) {
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarpsPerRow; ++w) sum += s_red[row_in_blk][w][lane];
+      C[static_cast<int64_t>(lane) * N + n] = finalize_val(sum);
+    }
+  }
 }
 
 template <bool kIsFp8>
@@ -643,6 +875,36 @@ Status w8a16_linear(const TensorView& input,
   const __nv_bfloat16* bias = weight.bias.empty() ? nullptr : weight.bias.as<__nv_bfloat16>();
   __nv_bfloat16* C = output.as<__nv_bfloat16>();
 
+  if (M >= 1 && M <= 4) {
+    auto dispatch_m = [&]<int kM>() -> Status {
+      if (N <= 512 && K >= 1024) {
+        // 4 warps/row = 2 rows/CTA -> 128 CTAs for N=256 (saturates all 28 SMs!)
+        int blocks = (N + 1) / 2;
+        if (is_fp8) {
+          w8a16_gemv_batched_kernel<true, kM, 4, false><<<blocks, 256, 0, stream>>>(
+              A, W, weight.scales.data, weight.scales.dtype, bias, C, N, K, gsize, 1.0f);
+        } else {
+          w8a16_gemv_batched_kernel<false, kM, 4, false><<<blocks, 256, 0, stream>>>(
+              A, W, weight.scales.data, weight.scales.dtype, bias, C, N, K, gsize, 1.0f);
+        }
+      } else {
+        int blocks = (N + 7) / 8;
+        if (is_fp8) {
+          w8a16_gemv_batched_kernel<true, kM, 1, false><<<blocks, 256, 0, stream>>>(
+              A, W, weight.scales.data, weight.scales.dtype, bias, C, N, K, gsize, 1.0f);
+        } else {
+          w8a16_gemv_batched_kernel<false, kM, 1, false><<<blocks, 256, 0, stream>>>(
+              A, W, weight.scales.data, weight.scales.dtype, bias, C, N, K, gsize, 1.0f);
+        }
+      }
+      return cuda_status(cudaGetLastError(), "w8a16_gemv_batched_kernel");
+    };
+    if (M == 1) return dispatch_m.template operator()<1>();
+    if (M == 2) return dispatch_m.template operator()<2>();
+    if (M == 3) return dispatch_m.template operator()<3>();
+    return dispatch_m.template operator()<4>();
+  }
+
   if (M <= 8) {
     const int threads = 256;
     const int warps_per_blk = threads / 32;
@@ -756,6 +1018,197 @@ Status w8a16_linear(const TensorView& input,
 // ===========================================================================
 // 6. 4-Stream Hyper-Connections (HC-4) & MTP Input Fusion Kernels
 // ===========================================================================
+// Fused GroupedRMSNorm_1p(hc_in, group=2048) + block_inject_weight[4, 8192] dot product!
+// 1 CTA of 512 threads per token: keeps h_norm[8192] in 16 KiB SMEM -> ZERO HBM re-read for inject!
+template <bool kOutFp32, bool kWeightFp32>
+__global__ void hc_norm_and_inject_fused_kernel(
+    const __nv_bfloat16* __restrict__ hc_in,       // [T, 8192]
+    const void* __restrict__ hc_norm_w,            // [8192]
+    const __nv_bfloat16* __restrict__ inj_weight,  // optional [4, 8192]
+    __nv_bfloat16* __restrict__ h_norm_out,        // [T, 8192]
+    void* __restrict__ inj_out,                    // optional [T, 4]
+    float eps,
+    int32_t hc_count,
+    int32_t H) {
+  const int32_t t = blockIdx.x;
+  const int32_t hc_dim = hc_count * H;  // 8192
+  const int32_t wid = threadIdx.x >> 5; // 0..15
+  const int32_t lane = threadIdx.x & 31;
+  // 4 warps (128 threads) per stream group s = 0..3
+  const int32_t s = wid >> 2;           // 0..3
+  const int32_t sw = wid & 3;           // 0..3
+  const int32_t stid = sw * 32 + lane;  // 0..127
+
+  __shared__ __nv_bfloat16 s_hn[8192];
+  __shared__ float s_wsum[4][4];
+
+  const __nv_bfloat16* x_row = hc_in + static_cast<int64_t>(t) * hc_dim;
+  __nv_bfloat16* out_row = h_norm_out + static_cast<int64_t>(t) * hc_dim;
+
+  // Step 1: 4 streams compute GroupedRMSNorm_1p concurrently in 128 threads/stream (vec8 = 256 chunks!)
+  const int32_t vec_h = H >> 3;  // 256
+  const uint4* xv = reinterpret_cast<const uint4*>(x_row + s * H);
+  float sum_sq = 0.0f;
+  for (int32_t i = stid; i < vec_h; i += 128) {
+    uint4 v = xv[i];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float2 f = __bfloat1622float2(b2[p]);
+      sum_sq += f.x * f.x + f.y * f.y;
+    }
+  }
+  sum_sq = warp_reduce_sum(sum_sq);
+  if (lane == 0) s_wsum[s][sw] = sum_sq;
+  __syncthreads();
+
+  float total_sq = s_wsum[s][0] + s_wsum[s][1] + s_wsum[s][2] + s_wsum[s][3];
+  float inv_rms = rsqrtf(total_sq / static_cast<float>(H) + eps);
+
+  uint4* ov = reinterpret_cast<uint4*>(out_row + s * H);
+  uint4* sv = reinterpret_cast<uint4*>(s_hn + s * H);
+  const int32_t w_base = s * H;
+  for (int32_t i = stid; i < vec_h; i += 128) {
+    uint4 v = xv[i];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+    uint4 res;
+    __nv_bfloat162* r2 = reinterpret_cast<__nv_bfloat162*>(&res);
+    const int32_t d0 = w_base + (i << 3);
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float2 f = __bfloat1622float2(b2[p]);
+      float w0 = 1.0f + (kWeightFp32 ? reinterpret_cast<const float*>(hc_norm_w)[d0 + 2 * p]
+                                     : bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(hc_norm_w)[d0 + 2 * p]));
+      float w1 = 1.0f + (kWeightFp32 ? reinterpret_cast<const float*>(hc_norm_w)[d0 + 2 * p + 1]
+                                     : bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(hc_norm_w)[d0 + 2 * p + 1]));
+      r2[p] = __floats2bfloat162_rn(f.x * inv_rms * w0, f.y * inv_rms * w1);
+    }
+    ov[i] = res;
+    sv[i] = res;
+  }
+  __syncthreads();
+
+  // Step 2: Compute all 4 block_inject_weight dot products directly from SMEM s_hn[8192]!
+  if (inj_weight != nullptr && inj_out != nullptr) {
+    const int32_t vec_all = hc_dim >> 3;  // 1024
+    const uint4* h_sv = reinterpret_cast<const uint4*>(s_hn);
+    const uint4* w_sv = reinterpret_cast<const uint4*>(inj_weight + static_cast<int64_t>(s) * hc_dim);
+    float dot = 0.0f;
+    for (int32_t i = stid; i < vec_all; i += 128) {
+      uint4 a = h_sv[i];
+      uint4 b = __ldg(&w_sv[i]);
+      const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float2 fa = __bfloat1622float2(a2[p]);
+        float2 fb = __bfloat1622float2(b2[p]);
+        dot += fa.x * fb.x + fa.y * fb.y;
+      }
+    }
+    dot = warp_reduce_sum(dot);
+    if (lane == 0) s_wsum[s][sw] = dot;
+    __syncthreads();
+    if (sw == 0 && lane == 0) {
+      float tot = s_wsum[s][0] + s_wsum[s][1] + s_wsum[s][2] + s_wsum[s][3];
+      float val = 2.0f * sigmoid_f32(tot / static_cast<float>(hc_count));
+      int64_t idx = static_cast<int64_t>(t) * hc_count + s;
+      if constexpr (kOutFp32) {
+        reinterpret_cast<float*>(inj_out)[idx] = val;
+      } else {
+        reinterpret_cast<__nv_bfloat16*>(inj_out)[idx] = f32_to_bf16(val);
+      }
+    }
+  }
+}
+
+// Fused W8A16 HC-4 Up Projection + Sigmoid*H_norm + Stream Mean (M = 1..4, ZERO HBM up[8192] buf!)
+template <int kM>
+__global__ void w8a16_hc_up_mix_reduce_kernel(
+    const __nv_bfloat16* __restrict__ down_bf16,   // [kM, K] (K=256)
+    const int8_t* __restrict__ W_up,               // [hc_count*H, K] INT8
+    const void* __restrict__ scales,               // [hc_count*H, K/g]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ h_norm,      // [kM, hc_count*H]
+    __nv_bfloat16* __restrict__ blk_out,           // [kM, H]
+    int32_t hc_count,
+    int32_t H,
+    int32_t K,
+    int32_t group_size) {
+  // 256 threads/CTA: 16 rows of d per CTA (16 threads per row d, each thread does 16 elements of K=256!)
+  __shared__ __nv_bfloat16 s_down[kM][512];
+  for (int32_t i = threadIdx.x; i < kM * K; i += blockDim.x) {
+    s_down[i / K][i % K] = down_bf16[i];
+  }
+  __syncthreads();
+
+  const int32_t sub_lane = threadIdx.x & 15;       // 0..15 (16 lanes cooperate on K=256 -> 1 uint4/lane!)
+  const int32_t row_in_blk = threadIdx.x >> 4;     // 0..15
+  const int32_t d = blockIdx.x * 16 + row_in_blk;
+  if (d >= H) return;
+
+  const uint32_t lane_mask = 0xffffu << (((threadIdx.x & 31) >> 4) * 16);
+  const bool per_ch = (group_size <= 0 || group_size >= K);
+  const int32_t num_groups = per_ch ? 1 : (K / group_size);
+  const int32_t vec16_k = K >> 4;                  // 16 for K=256
+  const int32_t hc_dim = hc_count * H;
+
+  float mix_acc[kM];
+  #pragma unroll
+  for (int m = 0; m < kM; ++m) mix_acc[m] = 0.0f;
+
+  for (int32_t s = 0; s < hc_count; ++s) {
+    const int32_t gn = s * H + d;
+    const uint4* w_vec = reinterpret_cast<const uint4*>(W_up + static_cast<int64_t>(gn) * K);
+    float up_acc[kM];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) up_acc[m] = 0.0f;
+
+    for (int32_t i = sub_lane; i < vec16_k; i += 16) {
+      uint4 wv = __ldg(&w_vec[i]);
+      const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+      const int32_t grp = per_ch ? 0 : ((i << 4) / group_size);
+      const float sc = load_scale_f32(scales, static_cast<int64_t>(gn) * num_groups + grp, scale_dtype);
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const uint4* a_vec = reinterpret_cast<const uint4*>(&s_down[m][0]);
+        uint4 av0 = a_vec[2 * i];
+        uint4 av1 = a_vec[2 * i + 1];
+        const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+        const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+        float loc = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          float2 fa0 = __bfloat1622float2(ab0[p]);
+          float2 fa1 = __bfloat1622float2(ab1[p]);
+          loc += fa0.x * float(wb[2 * p]) + fa0.y * float(wb[2 * p + 1]) +
+                 fa1.x * float(wb[8 + 2 * p]) + fa1.y * float(wb[8 + 2 * p + 1]);
+        }
+        up_acc[m] += loc * sc;
+      }
+    }
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      float v = up_acc[m];
+      #pragma unroll
+      for (int off = 8; off > 0; off >>= 1) v += __shfl_xor_sync(lane_mask, v, off);
+      if (sub_lane == 0) {
+        float gate = sigmoid_f32(bf16_to_f32(f32_to_bf16(v)));
+        float hn = bf16_to_f32(h_norm[static_cast<int64_t>(m) * hc_dim + gn]);
+        mix_acc[m] += gate * hn;
+      }
+    }
+  }
+
+  if (sub_lane == 0) {
+    const float inv_hc = 1.0f / static_cast<float>(hc_count);
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      blk_out[static_cast<int64_t>(m) * H + d] = f32_to_bf16(mix_acc[m] * inv_hc);
+    }
+  }
+}
+
 __global__ void scale_silu_inplace_bf16_kernel(
     __nv_bfloat16* __restrict__ data,
     int64_t n,
@@ -1621,6 +2074,129 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
   const int32_t lowrank = hc.hc_lowrank;
   cudaStream_t stream = as_stream(cuda_stream);
 
+  // Fast fused Decode/MTP path (total_T <= 4, hc_count == 4, H == 2048):
+  // Slashes 9 GPU ops/call -> 3-4 zero-memset fused launches with ZERO HBM up[8192] round-trip!
+  if (total_T <= 4 && hc_count == 4 && H == 2048 && hc_dim == 8192 && lowrank <= 512) {
+    const size_t hn_bytes = (static_cast<size_t>(total_T) * hc_dim * 2 + 255ULL) & ~255ULL;
+    const size_t down_bytes = (static_cast<size_t>(total_T) * lowrank * 2 + 255ULL) & ~255ULL;
+    if (workspace != nullptr && workspace_bytes >= hn_bytes + down_bytes + 65536ULL) {
+      uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+      TensorView h_norm = TensorView::make_contiguous(ws, {total_T, hc_dim}, DType::BF16,
+                                                      MemorySpace::Device, hc_stream_in.device_id);
+      TensorView down = TensorView::make_contiguous(ws + hn_bytes, {total_T, lowrank}, DType::BF16,
+                                                    MemorySpace::Device, hc_stream_in.device_id);
+      void* rem_ws = ws + hn_bytes + down_bytes;
+      size_t rem_bytes = workspace_bytes - (hn_bytes + down_bytes);
+
+      // 1. Fused GroupedRMSNorm_1p(8192, g=2048) + block_inject_weight[4, 8192] (1 launch!)
+      const bool w_fp32 = (hc.hc_norm.dtype == DType::FP32);
+      const __nv_bfloat16* inj_w =
+          hc.block_inject_weight.empty() ? nullptr : hc.block_inject_weight.as<__nv_bfloat16>();
+      void* inj_dst = inj_weights_out.empty() ? nullptr : inj_weights_out.data;
+      const bool inj_fp32 = inj_weights_out.empty() || (inj_weights_out.dtype == DType::FP32);
+      if (inj_fp32) {
+        if (w_fp32) {
+          hc_norm_and_inject_fused_kernel<true, true><<<total_T, 512, 0, stream>>>(
+              hc_stream_in.as<__nv_bfloat16>(), hc.hc_norm.data, inj_w,
+              h_norm.as<__nv_bfloat16>(), inj_dst, eps, hc_count, H);
+        } else {
+          hc_norm_and_inject_fused_kernel<true, false><<<total_T, 512, 0, stream>>>(
+              hc_stream_in.as<__nv_bfloat16>(), hc.hc_norm.data, inj_w,
+              h_norm.as<__nv_bfloat16>(), inj_dst, eps, hc_count, H);
+        }
+      } else {
+        if (w_fp32) {
+          hc_norm_and_inject_fused_kernel<false, true><<<total_T, 512, 0, stream>>>(
+              hc_stream_in.as<__nv_bfloat16>(), hc.hc_norm.data, inj_w,
+              h_norm.as<__nv_bfloat16>(), inj_dst, eps, hc_count, H);
+        } else {
+          hc_norm_and_inject_fused_kernel<false, false><<<total_T, 512, 0, stream>>>(
+              hc_stream_in.as<__nv_bfloat16>(), hc.hc_norm.data, inj_w,
+              h_norm.as<__nv_bfloat16>(), inj_dst, eps, hc_count, H);
+        }
+      }
+      auto st = cuda_status(cudaGetLastError(), "hc_norm_and_inject_fused_kernel");
+      if (!st) return st;
+
+      const float inv_hc = 1.0f / static_cast<float>(hc_count);
+      const bool down_w4 = (hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G64 ||
+                            hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G128);
+      const bool up_w4 = (hc.input_mix_up.scheme == QuantScheme::MarlinW4A16_G64 ||
+                          hc.input_mix_up.scheme == QuantScheme::MarlinW4A16_G128);
+      const bool down_w8 = (hc.input_mix_down.scheme == QuantScheme::W8A16_G128 ||
+                            hc.input_mix_down.scheme == QuantScheme::W8A16_PerChannel) &&
+                           hc.input_mix_down.qweight.dtype == DType::INT8;
+      const bool up_w8 = (hc.input_mix_up.scheme == QuantScheme::W8A16_G128 ||
+                          hc.input_mix_up.scheme == QuantScheme::W8A16_PerChannel) &&
+                         hc.input_mix_up.qweight.dtype == DType::INT8 && ((lowrank & 15) == 0);
+
+      // 2. Fused Down + (1/4)*SiLU
+      if (down_w4) {
+        st = internal::hc_w4a16_down_silu(h_norm, hc.input_mix_down, down, inv_hc, rem_ws, rem_bytes, cuda_stream);
+        if (!st) return st;
+      } else if (down_w8) {
+        const int32_t gsize = (hc.input_mix_down.scheme == QuantScheme::W8A16_PerChannel)
+                                  ? -1 : hc.input_mix_down.group_size;
+        const int blocks = (lowrank + 1) / 2;  // 4 warps/row = 2 rows/CTA -> 128 CTAs!
+        auto run_dn_w8 = [&]<int kM>() -> Status {
+          w8a16_gemv_batched_kernel<false, kM, 4, true><<<blocks, 256, 0, stream>>>(
+              h_norm.as<__nv_bfloat16>(), hc.input_mix_down.qweight.as<uint8_t>(),
+              hc.input_mix_down.scales.data, hc.input_mix_down.scales.dtype,
+              hc.input_mix_down.bias.empty() ? nullptr : hc.input_mix_down.bias.as<__nv_bfloat16>(),
+              down.as<__nv_bfloat16>(), lowrank, hc_dim, gsize, inv_hc);
+          return cuda_status(cudaGetLastError(), "hc_w8a16_down_silu");
+        };
+        if (total_T == 1) st = run_dn_w8.template operator()<1>();
+        else if (total_T == 2) st = run_dn_w8.template operator()<2>();
+        else if (total_T == 3) st = run_dn_w8.template operator()<3>();
+        else st = run_dn_w8.template operator()<4>();
+        if (!st) return st;
+      } else {
+        st = quant_linear_bf16(h_norm, hc.input_mix_down, down, false, rem_ws, rem_bytes, cuda_stream);
+        if (!st) return st;
+        int64_t n = static_cast<int64_t>(total_T) * lowrank;
+        scale_silu_inplace_bf16_kernel<<<static_cast<int>((n + 255) / 256), 256, 0, stream>>>(
+            down.as<__nv_bfloat16>(), n, inv_hc);
+        st = cuda_status(cudaGetLastError(), "scale_silu_inplace_bf16_kernel");
+        if (!st) return st;
+      }
+
+      // 3. Fused Up + Sigmoid*H_norm + Stream Mean (ZERO HBM up[8192] buffer!)
+      if (up_w4) {
+        return internal::hc_w4a16_up_mix_reduce(down, hc.input_mix_up, h_norm, block_input_out,
+                                                hc_count, H, cuda_stream);
+      } else if (up_w8) {
+        const int32_t gsize = (hc.input_mix_up.scheme == QuantScheme::W8A16_PerChannel)
+                                  ? -1 : hc.input_mix_up.group_size;
+        const int blocks = (H + 15) / 16;  // 128 CTAs for H=2048!
+        auto run_up_w8 = [&]<int kM>() -> Status {
+          w8a16_hc_up_mix_reduce_kernel<kM><<<blocks, 256, 0, stream>>>(
+              down.as<__nv_bfloat16>(), hc.input_mix_up.qweight.as<int8_t>(),
+              hc.input_mix_up.scales.data, hc.input_mix_up.scales.dtype,
+              h_norm.as<__nv_bfloat16>(), block_input_out.as<__nv_bfloat16>(),
+              hc_count, H, lowrank, gsize);
+          return cuda_status(cudaGetLastError(), "w8a16_hc_up_mix_reduce_kernel");
+        };
+        if (total_T == 1) return run_up_w8.template operator()<1>();
+        if (total_T == 2) return run_up_w8.template operator()<2>();
+        if (total_T == 3) return run_up_w8.template operator()<3>();
+        return run_up_w8.template operator()<4>();
+      } else {
+        TensorView up = TensorView::make_contiguous(rem_ws, {total_T, hc_dim}, DType::BF16,
+                                                    MemorySpace::Device, hc_stream_in.device_id);
+        st = quant_linear_bf16(down, hc.input_mix_up, up, false,
+                               static_cast<uint8_t*>(rem_ws) + hn_bytes,
+                               rem_bytes > hn_bytes ? (rem_bytes - hn_bytes) : 0, cuda_stream);
+        if (!st) return st;
+        int64_t total = static_cast<int64_t>(total_T) * H;
+        hc_mix_reduce_bf16_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+            up.as<__nv_bfloat16>(), h_norm.as<__nv_bfloat16>(),
+            block_input_out.as<__nv_bfloat16>(), total_T, hc_count, H);
+        return cuda_status(cudaGetLastError(), "hc_mix_reduce_bf16_kernel");
+      }
+    }
+  }
+
   // Reserve at least 16 MiB for inner quant_linear_bf16 (e.g. W8A16 strip dequant) when workspace is large,
   // and sub-batch tokens cleanly so T=2048 fits effortlessly inside a 64 MiB workspace!
   const size_t per_tok_bytes = static_cast<size_t>(2 * hc_dim + lowrank) * 2ULL + 1024ULL;
@@ -1631,6 +2207,7 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
     return Status::error("ops::hc_pre_mix_bf16: insufficient workspace");
   }
   max_chunk_T = std::min(total_T, max_chunk_T);
+  const bool prefill_fp16 = (total_T > 16);
 
   for (int32_t t0 = 0; t0 < total_T; t0 += max_chunk_T) {
     const int32_t T = std::min(max_chunk_T, total_T - t0);
@@ -1657,7 +2234,7 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
     auto st = rmsnorm_bf16(hc_in_slice, hc.hc_norm, h_norm, eps, /*gemma_plus_one=*/true, H, cuda_stream);
     if (!st) return st;
 
-    st = quant_linear_bf16(h_norm, hc.input_mix_down, down, /*use_fp16_acc=*/false, rem_ws, rem_bytes, cuda_stream);
+    st = quant_linear_bf16(h_norm, hc.input_mix_down, down, prefill_fp16, rem_ws, rem_bytes, cuda_stream);
     if (!st) return st;
     {
       int64_t n = static_cast<int64_t>(T) * lowrank;
@@ -1667,7 +2244,7 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
       if (!st) return st;
     }
 
-    st = quant_linear_bf16(down, hc.input_mix_up, up, /*use_fp16_acc=*/false, rem_ws, rem_bytes, cuda_stream);
+    st = quant_linear_bf16(down, hc.input_mix_up, up, prefill_fp16, rem_ws, rem_bytes, cuda_stream);
     if (!st) return st;
     {
       int64_t total = static_cast<int64_t>(T) * H;

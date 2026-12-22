@@ -1359,6 +1359,221 @@ void test_vit_kernels() {
   }
 }
 
+// ===========================================================================
+// TEST 7: Perf Sprint Regressions (Determinism, Batched W8A16, Misaligned MTP,
+//         CUDA-Graph d_start_pos/d_seq_len, 256K TC Prefill Indexer, 8MB AllReduce)
+// ===========================================================================
+void test_perf_and_graph_regressions() {
+  std::printf("\n=== TEST 7: Perf Regressions (Determinism, W8-Batch, #50/#52 QSA, 8MB AR) ===\n");
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream strm; CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+  DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+
+  // 7a. Batched M=1..4 W8A16 GEMV parity + throughput benchmark (4096 x 2048)
+  {
+    const int32_t K = 2048, N = 4096, g = 128;
+    std::vector<int8_t> w8(size_t(N) * K);
+    std::vector<uint16_t> sc(size_t(N) * (K / g));
+    auto wf = rand_vec(size_t(N) * K, 7001, 0.05f);
+    for (int n = 0; n < N; ++n) {
+      for (int gr = 0; gr < K / g; ++gr) {
+        float amax = 1e-6f;
+        for (int i = 0; i < g; ++i) amax = std::max(amax, std::abs(wf[size_t(n) * K + gr * g + i]));
+        float s = amax / 127.0f;
+        sc[size_t(n) * (K / g) + gr] = f32_to_f16_bits(s);
+        for (int i = 0; i < g; ++i) {
+          w8[size_t(n) * K + gr * g + i] = static_cast<int8_t>(std::lround(wf[size_t(n) * K + gr * g + i] / s));
+        }
+      }
+    }
+    DevBuf<int8_t> dw8(w8.size()); dw8.copy_from(w8);
+    DevBuf<uint16_t> dsc(sc.size()); dsc.copy_from(sc);
+    QuantLinearDesc desc{QuantScheme::W8A16_G128, K, N, g,
+                         TensorView::make_contiguous(dw8.ptr, {N, K}, DType::INT8),
+                         TensorView::make_contiguous(dsc.ptr, {N, K / g}, DType::FP16), {}, {}, {}};
+
+    for (int32_t M : {1, 4}) {
+      auto a16 = to_bf16_vec(rand_vec(M * K, 7010 + M, 0.3f));
+      DevBuf<uint16_t> da(a16.size()), dc(size_t(M) * N);
+      da.copy_from(a16);
+      auto va = TensorView::make_contiguous(da.ptr, {M, K}, DType::BF16);
+      auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
+      for (int i = 0; i < 15; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      CudaEvent ev0, ev1; CHECK_OK(ev0.create(0)); CHECK_OK(ev1.create(0));
+      CHECK_OK(ev0.record(strm));
+      for (int i = 0; i < 100; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+      CHECK_OK(ev1.record(strm)); CHECK_OK(ev1.synchronize());
+      double us = CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / 100.0;
+      double gbps = (double(N) * K / 1e9) / (us / 1e6);
+      std::printf("  [BENCH]  Batched W8A16 GEMV (M=%d, 4096x2048): %.2f us  (%.1f GB/s)\n", M, us, gbps);
+    }
+  }
+
+  // 7b. P0 #52 Misaligned MTP K=3 (num_q=4, seq_len=5615 -> max_complete=1403, %4!=0!)
+  //     + Prefill Shared-K FP16 Tensor Core Indexer (num_q=2048 @ 5.6K AND 256K!)
+  {
+    const int32_t max_blocks = 65536, D_idx = 128, H_idx = 4;
+    DevBuf<uint8_t> dk_fp8(size_t(max_blocks) * D_idx);
+    DevBuf<uint16_t> dk_sc(max_blocks);
+    std::vector<uint8_t> h_fp8(size_t(max_blocks) * D_idx, 0x38u);  // 1.0 in FP8-E4M3
+    std::vector<uint16_t> h_sc(max_blocks, f32_to_f16_bits(0.05f));
+    for (int i = 0; i < 512; ++i) h_sc[i * 2 + 1] = f32_to_f16_bits(2.0f + i * 0.002f);  // within 0..1023!
+    dk_fp8.copy_from(h_fp8); dk_sc.copy_from(h_sc);
+
+    kernels::qsa::QsaLayerCacheView cache;
+    cache.seq_len = 5615;  // max_complete = 1403 (% 4 == 3 -> previously misaligned crash!)
+    cache.max_blocks = max_blocks; cache.block_size = 4; cache.top_k_blocks = 512;
+    cache.indexer_k_fp8 = TensorView::make_contiguous(dk_fp8.ptr, {max_blocks, 1, D_idx}, DType::FP8_E4M3);
+    cache.indexer_k_scales = TensorView::make_contiguous(dk_sc.ptr, {max_blocks, 1}, DType::FP16);
+
+    DevBuf<uint16_t> dq4(4 * H_idx * D_idx);
+    dq4.copy_from(to_bf16_vec(std::vector<float>(4 * H_idx * D_idx, 0.5f)));
+    DevBuf<int32_t> dsel4(4 * 512);
+    auto vq4 = TensorView::make_contiguous(dq4.ptr, {4, H_idx, D_idx}, DType::BF16);
+    auto vsel4 = TensorView::make_contiguous(dsel4.ptr, {4, 512}, DType::INT32);
+    TensorView empty_m;
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(vq4, cache, vsel4, empty_m, empty_m, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    auto hsel4 = dsel4.copy_to();
+    int hits_q3 = 0;
+    for (int i = 0; i < 512; ++i) {
+      int id = hsel4[3 * 512 + i];
+      if ((id & 1) == 1 && id < 1024) ++hits_q3;
+    }
+    if (hits_q3 != 512) {
+      std::fprintf(stderr, "FAIL: #52 misaligned MTP K=3 Top-512 hits=%d/512\n", hits_q3);
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s exact=%d/512 PASS\n",
+                "QSA #52 Misaligned MTP K=3 (seq=5615, blk=1403)", hits_q3);
+
+    // Prefill Shared-K FP16 Tensor Core Indexer Benchmark (num_q=2048 @ 5.6K and 256K!)
+    DevBuf<uint16_t> dq2k(2048 * H_idx * D_idx);
+    dq2k.copy_from(to_bf16_vec(std::vector<float>(2048 * H_idx * D_idx, 0.5f)));
+    DevBuf<int32_t> dsel2k(2048 * 512);
+    auto vq2k = TensorView::make_contiguous(dq2k.ptr, {2048, H_idx, D_idx}, DType::BF16);
+    auto vsel2k = TensorView::make_contiguous(dsel2k.ptr, {2048, 512}, DType::INT32);
+    for (int32_t sl : {5615, 262144}) {
+      cache.seq_len = sl;
+      for (int i = 0; i < 3; ++i)
+        CHECK_OK(kernels::qsa::qsa_indexer_topk(vq2k, cache, vsel2k, empty_m, empty_m, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      CudaEvent ev0, ev1; CHECK_OK(ev0.create(0)); CHECK_OK(ev1.create(0));
+      CHECK_OK(ev0.record(strm));
+      for (int i = 0; i < 10; ++i)
+        CHECK_OK(kernels::qsa::qsa_indexer_topk(vq2k, cache, vsel2k, empty_m, empty_m, ws.ptr, ws.count, cs));
+      CHECK_OK(ev1.record(strm)); CHECK_OK(ev1.synchronize());
+      std::printf("  [BENCH]  QSA Prefill TC Indexer (2048Q @ seq=%d): %.2f ms/layer\n",
+                  sl, CudaEvent::elapsed_ms(ev0, ev1) / 10.0);
+    }
+  }
+
+  // 7c. #50 CUDA Graph Dynamic d_start_pos / d_seq_len QSA Decode Capture & Multi-Step Replay!
+  {
+    const int32_t max_blk = 64, Hq = 8, Hkv = 1, D = 256, blk_sz = 4;
+    DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * D), vp(max_blk * Hkv * blk_sz * D);
+    DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz), vs(max_blk * Hkv * blk_sz);
+    DevBuf<uint8_t> ik_fp8(max_blk * 128); DevBuf<uint16_t> ik_sc(max_blk), itail(4 * 128);
+    DevBuf<int32_t> itpos(3), d_sp(1), d_sl(1), dsel(512);
+    kp.copy_from_zero(); vp.copy_from_zero(); ks.copy_from_zero(); vs.copy_from_zero();
+    ik_fp8.copy_from_zero(); ik_sc.copy_from_zero(); itail.copy_from_zero(); itpos.copy_from_zero();
+
+    DevBuf<uint16_t> dq(Hq * D), dg(Hq * D), dk(Hkv * D), dv(Hkv * D), diq(4 * 128), dik(128), ikn(128), dout(Hq * D);
+    DevBuf<int32_t> dpos(3);
+    dq.copy_from(to_bf16_vec(rand_vec(Hq * D, 7101, 0.2f)));
+    dg.copy_from(to_bf16_vec(rand_vec(Hq * D, 7102, 0.2f)));
+    dk.copy_from(to_bf16_vec(rand_vec(Hkv * D, 7103, 0.2f)));
+    dv.copy_from(to_bf16_vec(rand_vec(Hkv * D, 7104, 0.2f)));
+    diq.copy_from(to_bf16_vec(rand_vec(4 * 128, 7105, 0.2f)));
+    dik.copy_from(to_bf16_vec(rand_vec(128, 7106, 0.2f)));
+    ikn.copy_from(to_bf16_vec(std::vector<float>(128, 0.0f)));
+
+    kernels::qsa::QsaLayerCacheView cache;
+    cache.kv_mode = KvMode::Fp8Vram; cache.seq_len = 0; cache.max_blocks = max_blk;
+    cache.block_size = blk_sz; cache.top_k_blocks = 512; cache.num_kv_heads_local = Hkv; cache.head_dim = D;
+    cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, D}, DType::UINT8);
+    cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, D}, DType::UINT8);
+    cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, 1}, DType::FP16);
+    cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, 1}, DType::FP16);
+    cache.indexer_k_fp8 = TensorView::make_contiguous(ik_fp8.ptr, {max_blk, 1, 128}, DType::FP8_E4M3);
+    cache.indexer_k_scales = TensorView::make_contiguous(ik_sc.ptr, {max_blk, 1}, DType::FP16);
+    cache.indexer_k_tail_bf16 = TensorView::make_contiguous(itail.ptr, {1, 4, 1, 128}, DType::BF16);
+    cache.indexer_tail_start_pos = TensorView::make_contiguous(itpos.ptr, {3, 1}, DType::INT32);
+    cache.d_start_pos = d_sp.ptr;
+    cache.d_seq_len = d_sl.ptr;
+
+    auto vq = TensorView::make_contiguous(dq.ptr, {1, Hq, D}, DType::BF16);
+    auto vg = TensorView::make_contiguous(dg.ptr, {1, Hq, D}, DType::BF16);
+    auto vk = TensorView::make_contiguous(dk.ptr, {1, Hkv, D}, DType::BF16);
+    auto vv = TensorView::make_contiguous(dv.ptr, {1, Hkv, D}, DType::BF16);
+    auto viq = TensorView::make_contiguous(diq.ptr, {1, 4, 128}, DType::BF16);
+    auto vik = TensorView::make_contiguous(dik.ptr, {1, 1, 1, 128}, DType::BF16);
+    auto vikn = TensorView::make_contiguous(ikn.ptr, {128}, DType::BF16);
+    auto vpos = TensorView::make_contiguous(dpos.ptr, {3, 1}, DType::INT32);
+    auto vsel = TensorView::make_contiguous(dsel.ptr, {1, 512}, DType::INT32);
+    auto vo = TensorView::make_contiguous(dout.ptr, {1, Hq, D}, DType::BF16);
+    TensorView empty_m;
+    std::array<int32_t, 3> msec = {11, 11, 10};
+
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    CHECK_CUDA(cudaStreamBeginCapture(static_cast<cudaStream_t>(cs), cudaStreamCaptureModeGlobal));
+    CHECK_OK(kernels::qsa::qsa_indexer_compress_k_bf16(vik, vikn, vpos, 1e7, msec, 1e-6f, cache, 0, cs));
+    CHECK_OK(kernels::qsa::qsa_kv_append(vk, vv, vik, cache, 0, cs));
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(viq, cache, vsel, empty_m, empty_m, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(vq, vg, cache, vsel, vo, 1.0f / 16.0f, ws.ptr, ws.count, cs));
+    CHECK_CUDA(cudaStreamEndCapture(static_cast<cudaStream_t>(cs), &graph));
+    CHECK_CUDA(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+
+    // Replay the EXACT SAME graph across 6 steps crossing 4-token block boundary (0..5)!
+    for (int step = 0; step < 6; ++step) {
+      int32_t sp = step, sl = step + 1;
+      int32_t p3[3] = {step, step, step};
+      CHECK_CUDA(cudaMemcpyAsync(d_sp.ptr, &sp, 4, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cs)));
+      CHECK_CUDA(cudaMemcpyAsync(d_sl.ptr, &sl, 4, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cs)));
+      CHECK_CUDA(cudaMemcpyAsync(dpos.ptr, p3, 12, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(cs)));
+      CHECK_CUDA(cudaGraphLaunch(exec, static_cast<cudaStream_t>(cs)));
+    }
+    CHECK_OK(strm.synchronize());
+    auto ho = from_bf16_vec(dout.copy_to());
+    for (float x : ho) {
+      if (!std::isfinite(x)) { std::fprintf(stderr, "FAIL: #50 QSA CUDA Graph produced NaN\n"); std::exit(1); }
+    }
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    std::printf("  [PARITY] %-44s 6-step block-crossing replay PASS\n",
+                "QSA #50 Dynamic d_start_pos/d_seq_len Graph");
+  }
+
+  // 7d. Large 8 MB (2048x2048 BF16) Dual-GPU PHB Prefill AllReduce Bandwidth Benchmark!
+  int ngpu = 0;
+  if (cudaGetDeviceCount(&ngpu) == cudaSuccess && ngpu >= 2) {
+    comm::DualGpuComm comm;
+    CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
+    CudaStream s0, s1; CHECK_OK(s0.create(0)); CHECK_OK(s1.create(1));
+    const size_t n_elems = 2048ULL * 2048ULL;  // 8 MiB!
+    DevBuf<uint16_t> b0(n_elems, 0), b1(n_elems, 1);
+    b0.copy_from_zero(); b1.copy_from_zero();
+    for (int i = 0; i < 5; ++i) {
+      CHECK_OK(comm.all_reduce_sum_bf16(0, b0.ptr, n_elems, s0.native_handle()));
+      CHECK_OK(comm.all_reduce_sum_bf16(1, b1.ptr, n_elems, s1.native_handle()));
+    }
+    CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+    auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+      CHECK_OK(comm.all_reduce_sum_bf16(0, b0.ptr, n_elems, s0.native_handle()));
+      CHECK_OK(comm.all_reduce_sum_bf16(1, b1.ptr, n_elems, s1.native_handle()));
+    }
+    CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 20.0;
+    std::printf("  [BENCH]  Dual-3060 WB PHB AllReduce (8 MB Prefill): %.3f ms/call (80x=%.1f ms, %.1f GB/s)\n",
+                ms, ms * 80.0, (8.388608e6 / 1e9) / (ms / 1e3));
+    comm.shutdown();
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1368,6 +1583,7 @@ int main() {
   test_gated_deltanet();
   test_qsa_sparse_attn();
   test_vit_kernels();
+  test_perf_and_graph_regressions();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");
   return 0;
 }

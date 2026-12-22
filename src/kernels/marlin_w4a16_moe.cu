@@ -157,16 +157,16 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
     }
 
     const int32_t k0 = tk << 4;
-    float2 a0[kM], a1[kM];
+    __half2 a0[kM], a1[kM];
     #pragma unroll
     for (int m = 0; m < kM; ++m) {
       const __nv_bfloat16* ar = A + static_cast<int64_t>(m) * K + k0;
-      a0[m] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t));
-      a1[m] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8));
+      a0[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+      a1[m] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
     }
 
-    const uint4 qw = *reinterpret_cast<const uint4*>(
-        B_qweight + static_cast<int64_t>(tk) * q_row_stride + tn * 128 + lane * 4);
+    const uint4 qw = __ldg(reinterpret_cast<const uint4*>(
+        B_qweight + static_cast<int64_t>(tk) * q_row_stride + tn * 128 + lane * 4));
     const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
 
     #pragma unroll
@@ -174,14 +174,16 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
       const uint32_t w = words[j];
       const __half2 sc0 = __half2half2(s_reg[2 * j]);
       const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
-      float2 b00 = __half22float2(dequant_u4x2_to_f16x2(w, sc0));
-      float2 b01 = __half22float2(dequant_u4x2_to_f16x2(w >> 4, sc0));
-      float2 b10 = __half22float2(dequant_u4x2_to_f16x2(w >> 8, sc1));
-      float2 b11 = __half22float2(dequant_u4x2_to_f16x2(w >> 12, sc1));
+      const __half2 b00 = dequant_u4x2_to_f16x2(w, sc0);
+      const __half2 b01 = dequant_u4x2_to_f16x2(w >> 4, sc0);
+      const __half2 b10 = dequant_u4x2_to_f16x2(w >> 8, sc1);
+      const __half2 b11 = dequant_u4x2_to_f16x2(w >> 12, sc1);
       #pragma unroll
       for (int m = 0; m < kM; ++m) {
-        acc[m][2 * j]     += a0[m].x * b00.x + a0[m].y * b00.y + a1[m].x * b01.x + a1[m].y * b01.y;
-        acc[m][2 * j + 1] += a0[m].x * b10.x + a0[m].y * b10.y + a1[m].x * b11.x + a1[m].y * b11.y;
+        float2 p0 = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
+        float2 p1 = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
+        acc[m][2 * j]     += p0.x + p0.y;
+        acc[m][2 * j + 1] += p1.x + p1.y;
       }
     }
   }
@@ -211,7 +213,8 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
       if (bias) sum += bf16_to_f32(bias[gn]);
       C[static_cast<int64_t>(m) * N + gn] = f32_to_bf16(sum);
     } else {
-      atomicAdd(&split_k_buf[static_cast<int64_t>(m) * N + gn], sum);
+      // Deterministic per-slice write (ZERO atomicAdd, ZERO cudaMemsetAsync!)
+      split_k_buf[(static_cast<int64_t>(sk_id) * kM + m) * N + gn] = sum;
     }
   }
 }
@@ -342,9 +345,33 @@ __global__ void marlin_w4a16_small_m_kernel(
       if (bias) sum += bf16_to_f32(bias[gn]);
       C[static_cast<int64_t>(m) * N + gn] = f32_to_bf16(sum);
     } else {
-      atomicAdd(&split_k_buf[static_cast<int64_t>(m) * N + gn], sum);
+      split_k_buf[(static_cast<int64_t>(sk_id) * M + m) * N + gn] = sum;
     }
   }
+}
+
+template <bool kScaleSilu>
+__global__ void finalize_splitk_deterministic_kernel(
+    const float* __restrict__ src_f32,          // [split_k, M, N]
+    const __nv_bfloat16* __restrict__ bias,
+    __nv_bfloat16* __restrict__ dst_bf16,
+    int32_t split_k,
+    int32_t M,
+    int32_t N,
+    float inv_scale) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t mn = static_cast<int64_t>(M) * N;
+  if (idx >= mn) return;
+  float v = 0.0f;
+  for (int32_t s = 0; s < split_k; ++s) {
+    v += src_f32[static_cast<int64_t>(s) * mn + idx];
+  }
+  if (bias) v += bf16_to_f32(bias[idx % N]);
+  if constexpr (kScaleSilu) {
+    float bf = bf16_to_f32(f32_to_bf16(v)) * inv_scale;
+    v = silu_f32(bf);
+  }
+  dst_bf16[idx] = f32_to_bf16(v);
 }
 
 __global__ void finalize_splitk_f32_to_bf16_kernel(
@@ -359,6 +386,129 @@ __global__ void finalize_splitk_f32_to_bf16_kernel(
   float v = src_f32[idx];
   if (bias) v += bf16_to_f32(bias[idx % N]);
   dst_bf16[idx] = f32_to_bf16(v);
+}
+
+// Fused HC-4 W4A16 Up Projection + Sigmoid*H_norm + Stream Mean (M = 1..4, ZERO HBM up[8192] buf!)
+template <int kM, int kWarps = 8>
+__global__ void hc_w4a16_up_mix_reduce_kernel(
+    const __nv_bfloat16* __restrict__ down_bf16,   // [kM, K] (K=256)
+    const uint32_t* __restrict__ B_qweight,        // [K/16, (hc_count*H)*2]
+    const void* __restrict__ B_scales,             // [K/g, hc_count*H]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ h_norm,      // [kM, hc_count*H]
+    __nv_bfloat16* __restrict__ blk_out,           // [kM, H]
+    int32_t hc_count,
+    int32_t H,
+    int32_t K,
+    int32_t group_size) {
+  const int32_t tn = blockIdx.x;                   // 0 .. H/64 - 1 (32 CTAs for H=2048)
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
+
+  const int32_t N_total = hc_count * H;
+  const int32_t num_k_tiles = K >> 4;
+  const int32_t k_tiles_per_group = group_size >> 4;
+  const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
+  const int32_t h_tiles = H >> 6;
+
+  // Cache down_bf16 [kM, K] in SMEM as FP16 once per CTA (<= 2 KiB for kM<=4, K=256!)
+  __shared__ __half s_down[kM][512];
+  const int32_t down_elems = kM * K;
+  for (int32_t i = threadIdx.x; i < down_elems; i += blockDim.x) {
+    int32_t m = i / K;
+    int32_t k = i % K;
+    s_down[m][k] = __float2half(bf16_to_f32(down_bf16[i]));
+  }
+  __shared__ float s_out[kWarps][kM][64];
+  __shared__ float s_mix[kM][64];
+  for (int32_t i = threadIdx.x; i < kM * 64; i += blockDim.x) {
+    s_mix[i >> 6][i & 63] = 0.0f;
+  }
+  __syncthreads();
+
+  for (int32_t s = 0; s < hc_count; ++s) {
+    const int32_t tn_s = s * h_tiles + tn;
+    float acc[kM][8];
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) acc[m][i] = 0.0f;
+    }
+
+    int32_t cached_g = -1;
+    __half s_reg[8];
+    for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
+                               static_cast<int64_t>(g) * N_total * s_elem_bytes;
+        load_marlin_scales_8(s_row, scale_dtype, tn_s, col, s_reg);
+      }
+      const int32_t k0 = tk << 4;
+      __half2 a0[kM], a1[kM];
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        a0[m] = *reinterpret_cast<const __half2*>(&s_down[m][k0 + 2 * t]);
+        a1[m] = *reinterpret_cast<const __half2*>(&s_down[m][k0 + 2 * t + 8]);
+      }
+
+      const uint4 qw = __ldg(reinterpret_cast<const uint4*>(
+          B_qweight + static_cast<int64_t>(tk) * (N_total * 2) + tn_s * 128 + lane * 4));
+      const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t w = words[j];
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+        const __half2 b00 = dequant_u4x2_to_f16x2(w, sc0);
+        const __half2 b01 = dequant_u4x2_to_f16x2(w >> 4, sc0);
+        const __half2 b10 = dequant_u4x2_to_f16x2(w >> 8, sc1);
+        const __half2 b11 = dequant_u4x2_to_f16x2(w >> 12, sc1);
+        #pragma unroll
+        for (int m = 0; m < kM; ++m) {
+          float2 p0 = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
+          float2 p1 = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
+          acc[m][2 * j]     += p0.x + p0.y;
+          acc[m][2 * j + 1] += p1.x + p1.y;
+        }
+      }
+    }
+
+    #pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      #pragma unroll
+      for (int m8 = 0; m8 < 8; ++m8) {
+        float v = acc[m][m8];
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        if (t == 0) s_out[wid][m][col + 8 * m8] = v;
+      }
+    }
+    __syncthreads();
+
+    for (int32_t idx = threadIdx.x; idx < kM * 64; idx += blockDim.x) {
+      const int32_t m = idx >> 6;
+      const int32_t ln = idx & 63;
+      float up_sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) up_sum += s_out[w][m][ln];
+      // Exact BF16 rounding match with unfused quant_linear -> hc_mix_reduce!
+      float gate = sigmoid_f32(bf16_to_f32(f32_to_bf16(up_sum)));
+      float hn = bf16_to_f32(h_norm[static_cast<int64_t>(m) * N_total + s * H + tn * 64 + ln]);
+      s_mix[m][ln] += gate * hn;
+    }
+    __syncthreads();
+  }
+
+  const float inv_hc = 1.0f / static_cast<float>(hc_count);
+  for (int32_t idx = threadIdx.x; idx < kM * 64; idx += blockDim.x) {
+    const int32_t m = idx >> 6;
+    const int32_t ln = idx & 63;
+    blk_out[static_cast<int64_t>(m) * H + tn * 64 + ln] = f32_to_bf16(s_mix[m][ln] * inv_hc);
+  }
 }
 
 // ===========================================================================
@@ -649,17 +799,20 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
 }
 
 // ===========================================================================
-// 3. Fused MoE Decode Kernels (M <= 8, EP=2, L2-resident intermediate)
-//    Stage 1: Fused Gate + Up + SiLU*Mul (reads 1 Gate N-tile + 1 Up N-tile simultaneously!)
-//    Stage 2: Down projection + weighted accumulate into FP32 output -> BF16
+// 3. Ultra-Fast, 100% Deterministic Fused MoE Decode Kernels (M <= 8, EP=2)
+//    Stage 1: Fused Gate+Up + SiLU*Mul (8 warps, __hfma2, optional deterministic Split-K=2 for M=1)
+//    Stage 2: Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (1 launch for W4 or W8!)
+//    Stage 3: 100% Deterministic Down + Shared Expert Reduce (ZERO atomicAdd, ZERO memset, ZERO finalize!)
 // ===========================================================================
+template <int kWarps = 8>
 __global__ void marlin_moe_decode_gate_up_silu_kernel(
     const __nv_bfloat16* __restrict__ hidden,         // [M, H]
     const uint32_t* __restrict__ gate_up_qweight,     // [E_local, H/16, (2*I)*2]
     const void* __restrict__ gate_up_scales,          // [E_local, H/g, 2*I]
     DType scale_dtype,
     const int32_t* __restrict__ topk_ids,             // [M, top_k]
-    __nv_bfloat16* __restrict__ inter_buf,            // [M * top_k, I] (tiny L2-hot!)
+    __nv_bfloat16* __restrict__ inter_buf,            // [M * top_k, I] (used when split_k == 1)
+    float* __restrict__ gu_split_buf,                 // [split_k, M * top_k, 2 * I] (used when split_k > 1)
     int32_t M,
     int32_t top_k,
     int32_t expert_start,
@@ -667,9 +820,11 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
     int32_t H,
     int32_t I,
     int32_t group_size) {
-  // Grid: (I / 64, M * top_k), Block: 128 threads (4 warps splitting K=H)
-  const int32_t tn = blockIdx.x;            // 0 .. I/64 - 1 (computes BOTH gate tn AND up tn + I/64!)
-  const int32_t pair = blockIdx.y;          // 0 .. M*top_k - 1
+  // Grid: (I / 64, M * top_k, split_k), Block: kWarps * 32 (256 threads)
+  const int32_t tn = blockIdx.x;
+  const int32_t pair = blockIdx.y;
+  const int32_t sk_id = blockIdx.z;
+  const int32_t sk_cnt = gridDim.z;
   const int32_t m = pair / top_k;
   const int32_t global_eid = topk_ids[pair];
   const int32_t local_e = global_eid - expert_start;
@@ -677,11 +832,15 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
 
   const int32_t wid = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
-  const int32_t col = lane >> 2;            // 0..7
-  const int32_t t = lane & 3;               // 0..3
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
 
   const int32_t N_gu = 2 * I;
   const int32_t num_k_tiles = H >> 4;
+  const int32_t tiles_per_sk = (num_k_tiles + sk_cnt - 1) / sk_cnt;
+  const int32_t tk_start = sk_id * tiles_per_sk;
+  const int32_t tk_end = min(tk_start + tiles_per_sk, num_k_tiles);
+
   const int32_t num_groups = H / group_size;
   const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t tn_up = tn + (I >> 6);
@@ -695,16 +854,13 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
                           static_cast<int64_t>(local_e) * s_expert_stride * s_elem_bytes;
   const __nv_bfloat16* a_row = hidden + static_cast<int64_t>(m) * H;
 
-  // Direct register dot-product for single token m (even faster than m16n8k16 for M=1: zero wasted 15 rows!)
-  // Lane `col` accumulates 8 columns: `col + 8*0 .. col + 8*7` across 4 k-elements per K-tile:
-  // k = 2t, 2t+1, 2t+8, 2t+9! Then 4 lanes sharing `col` reduce across `t=0..3` via warp shuffle!
   float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
   float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
 
   int32_t cached_g = -1;
   __half sg[8], su[8];
 
-  for (int32_t tk = wid; tk < num_k_tiles; tk += 4) {
+  for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
     const int32_t g = tk / k_tiles_per_group;
     if (g != cached_g) {
       cached_g = g;
@@ -714,43 +870,40 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
     }
 
     const int32_t k0 = tk << 4;
-    const __nv_bfloat162 a0_b2 = *reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t);
-    const __nv_bfloat162 a1_b2 = *reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8);
-    const float2 a0 = __bfloat1622float2(a0_b2);
-    const float2 a1 = __bfloat1622float2(a1_b2);
+    const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t)));
+    const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8)));
 
-    const uint4 qg = *reinterpret_cast<const uint4*>(
-        q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4);
-    const uint4 qu = *reinterpret_cast<const uint4*>(
-        q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4);
+    const uint4 qg = __ldg(reinterpret_cast<const uint4*>(
+        q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4));
+    const uint4 qu = __ldg(reinterpret_cast<const uint4*>(
+        q_base + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4));
     const uint32_t wg[4] = {qg.x, qg.y, qg.z, qg.w};
     const uint32_t wu[4] = {qu.x, qu.y, qu.z, qu.w};
 
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      // Gate block 0 & block 1
-      float2 g00 = __half22float2(dequant_u4x2_to_f16x2(wg[j], __half2half2(sg[2 * j])));
-      float2 g01 = __half22float2(dequant_u4x2_to_f16x2(wg[j] >> 4, __half2half2(sg[2 * j])));
-      acc_g[2 * j] += a0.x * g00.x + a0.y * g00.y + a1.x * g01.x + a1.y * g01.y;
+      const __half2 sg0 = __half2half2(sg[2 * j]);
+      const __half2 sg1 = __half2half2(sg[2 * j + 1]);
+      float2 pg0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j], sg0),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 4, sg0))));
+      acc_g[2 * j] += pg0.x + pg0.y;
+      float2 pg1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j] >> 8, sg1),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 12, sg1))));
+      acc_g[2 * j + 1] += pg1.x + pg1.y;
 
-      float2 g10 = __half22float2(dequant_u4x2_to_f16x2(wg[j] >> 8, __half2half2(sg[2 * j + 1])));
-      float2 g11 = __half22float2(dequant_u4x2_to_f16x2(wg[j] >> 12, __half2half2(sg[2 * j + 1])));
-      acc_g[2 * j + 1] += a0.x * g10.x + a0.y * g10.y + a1.x * g11.x + a1.y * g11.y;
-
-      // Up block 0 & block 1
-      float2 u00 = __half22float2(dequant_u4x2_to_f16x2(wu[j], __half2half2(su[2 * j])));
-      float2 u01 = __half22float2(dequant_u4x2_to_f16x2(wu[j] >> 4, __half2half2(su[2 * j])));
-      acc_u[2 * j] += a0.x * u00.x + a0.y * u00.y + a1.x * u01.x + a1.y * u01.y;
-
-      float2 u10 = __half22float2(dequant_u4x2_to_f16x2(wu[j] >> 8, __half2half2(su[2 * j + 1])));
-      float2 u11 = __half22float2(dequant_u4x2_to_f16x2(wu[j] >> 12, __half2half2(su[2 * j + 1])));
-      acc_u[2 * j + 1] += a0.x * u10.x + a0.y * u10.y + a1.x * u11.x + a1.y * u11.y;
+      const __half2 su0 = __half2half2(su[2 * j]);
+      const __half2 su1 = __half2half2(su[2 * j + 1]);
+      float2 pu0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j], su0),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 4, su0))));
+      acc_u[2 * j] += pu0.x + pu0.y;
+      float2 pu1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j] >> 8, su1),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 12, su1))));
+      acc_u[2 * j + 1] += pu1.x + pu1.y;
     }
   }
 
-  // Reduce across the 4 t-lanes (offset 1, 2) within each group of 4 lanes
-  __shared__ float s_gate[4][64];
-  __shared__ float s_up[4][64];
+  __shared__ float s_gate[kWarps][64];
+  __shared__ float s_up[kWarps][64];
   #pragma unroll
   for (int m8 = 0; m8 < 8; ++m8) {
     float vg = acc_g[m8];
@@ -769,23 +922,281 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
 
   if (threadIdx.x < 64) {
     const int32_t ln = threadIdx.x;
-    float g_sum = s_gate[0][ln] + s_gate[1][ln] + s_gate[2][ln] + s_gate[3][ln];
-    float u_sum = s_up[0][ln] + s_up[1][ln] + s_up[2][ln] + s_up[3][ln];
-    // Match HF BF16 chunk(2) -> silu(gate) * up
-    float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
-    float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
-    inter_buf[static_cast<int64_t>(pair) * I + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    float g_sum = 0.0f, u_sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      g_sum += s_gate[w][ln];
+      u_sum += s_up[w][ln];
+    }
+    if (sk_cnt == 1) {
+      float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+      float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+      inter_buf[static_cast<int64_t>(pair) * I + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+    } else {
+      const int64_t pair_stride = static_cast<int64_t>(M * top_k) * (2 * I);
+      float* dst = gu_split_buf + static_cast<int64_t>(sk_id) * pair_stride +
+                   static_cast<int64_t>(pair) * (2 * I);
+      dst[tn * 64 + ln] = g_sum;
+      dst[I + tn * 64 + ln] = u_sum;
+    }
   }
 }
 
-__global__ void marlin_moe_decode_down_accum_kernel(
+__global__ void moe_gu_splitk_silu_kernel(
+    const float* __restrict__ gu_split_buf,   // [split_k, M * top_k, 2 * I]
+    const int32_t* __restrict__ topk_ids,
+    __nv_bfloat16* __restrict__ inter_buf,    // [M * top_k, I]
+    int32_t split_k,
+    int32_t num_pairs,
+    int32_t expert_start,
+    int32_t num_local_experts,
+    int32_t I) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(num_pairs) * I;
+  if (idx >= total) return;
+  const int32_t pair = static_cast<int32_t>(idx / I);
+  const int32_t col = static_cast<int32_t>(idx % I);
+  const int32_t le = topk_ids[pair] - expert_start;
+  if (le < 0 || le >= num_local_experts) return;
+
+  const int64_t sk_stride = static_cast<int64_t>(num_pairs) * (2 * I);
+  float g_sum = 0.0f, u_sum = 0.0f;
+  for (int32_t s = 0; s < split_k; ++s) {
+    const float* base = gu_split_buf + static_cast<int64_t>(s) * sk_stride +
+                        static_cast<int64_t>(pair) * (2 * I);
+    g_sum += base[col];
+    u_sum += base[I + col];
+  }
+  float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+  float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+  inter_buf[idx] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+}
+
+// Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (1 SINGLE LAUNCH for W4A16 speed profile!)
+template <int kWarps = 8>
+__global__ void shared_expert_w4_gu_silu_and_gate_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [M, H]
+    const uint32_t* __restrict__ gu_qweight,          // [H/16, (2*I_sh)*2]
+    const void* __restrict__ gu_scales,               // [H/g, 2*I_sh]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ sh_gate_w,      // optional [H]
+    __nv_bfloat16* __restrict__ sh_act_out,           // [M, I_sh]
+    float* __restrict__ sh_gate_scalar_out,           // [M]
+    int32_t M,
+    int32_t H,
+    int32_t I_sh,
+    int32_t group_size) {
+  const int32_t tn = blockIdx.x;
+  const int32_t m = blockIdx.y;
+  if (m >= M) return;
+  const __nv_bfloat16* a_row = hidden + static_cast<int64_t>(m) * H;
+
+  // Dedicated CTA computes sigmoid(dot(hidden[m], shared_gate_w)) in parallel with Gate+Up!
+  const int32_t n_tiles = I_sh >> 6;
+  if (tn == n_tiles) {
+    float gval = 1.0f;
+    if (sh_gate_w != nullptr) {
+      float dot = 0.0f;
+      for (int32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        dot += bf16_to_f32(a_row[d]) * bf16_to_f32(sh_gate_w[d]);
+      }
+      dot = block_reduce_sum<kWarps * 32>(dot);
+      gval = sigmoid_f32(dot);
+    }
+    if (threadIdx.x == 0) sh_gate_scalar_out[m] = gval;
+    return;
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t col = lane >> 2;
+  const int32_t t = lane & 3;
+  const int32_t N_gu = 2 * I_sh;
+  const int32_t num_k_tiles = H >> 4;
+  const int32_t k_tiles_per_group = group_size >> 4;
+  const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
+  const int32_t tn_up = tn + n_tiles;
+
+  float acc_g[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  float acc_u[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  int32_t cached_g = -1;
+  __half sg[8], su[8];
+
+  for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+    const int32_t g = tk / k_tiles_per_group;
+    if (g != cached_g) {
+      cached_g = g;
+      const uint8_t* s_row = reinterpret_cast<const uint8_t*>(gu_scales) +
+                             static_cast<int64_t>(g) * N_gu * s_elem_bytes;
+      load_marlin_scales_8(s_row, scale_dtype, tn, col, sg);
+      load_marlin_scales_8(s_row, scale_dtype, tn_up, col, su);
+    }
+    const int32_t k0 = tk << 4;
+    const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t)));
+    const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8)));
+
+    const uint4 qg = __ldg(reinterpret_cast<const uint4*>(
+        gu_qweight + static_cast<int64_t>(tk) * (N_gu * 2) + tn * 128 + lane * 4));
+    const uint4 qu = __ldg(reinterpret_cast<const uint4*>(
+        gu_qweight + static_cast<int64_t>(tk) * (N_gu * 2) + tn_up * 128 + lane * 4));
+    const uint32_t wg[4] = {qg.x, qg.y, qg.z, qg.w};
+    const uint32_t wu[4] = {qu.x, qu.y, qu.z, qu.w};
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const __half2 sg0 = __half2half2(sg[2 * j]);
+      const __half2 sg1 = __half2half2(sg[2 * j + 1]);
+      float2 pg0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j], sg0),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 4, sg0))));
+      acc_g[2 * j] += pg0.x + pg0.y;
+      float2 pg1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wg[j] >> 8, sg1),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wg[j] >> 12, sg1))));
+      acc_g[2 * j + 1] += pg1.x + pg1.y;
+
+      const __half2 su0 = __half2half2(su[2 * j]);
+      const __half2 su1 = __half2half2(su[2 * j + 1]);
+      float2 pu0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j], su0),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 4, su0))));
+      acc_u[2 * j] += pu0.x + pu0.y;
+      float2 pu1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wu[j] >> 8, su1),
+                                          __hmul2(a1, dequant_u4x2_to_f16x2(wu[j] >> 12, su1))));
+      acc_u[2 * j + 1] += pu1.x + pu1.y;
+    }
+  }
+
+  __shared__ float s_gate[kWarps][64];
+  __shared__ float s_up[kWarps][64];
+  #pragma unroll
+  for (int m8 = 0; m8 < 8; ++m8) {
+    float vg = acc_g[m8];
+    vg += __shfl_xor_sync(0xffffffffu, vg, 1);
+    vg += __shfl_xor_sync(0xffffffffu, vg, 2);
+    float vu = acc_u[m8];
+    vu += __shfl_xor_sync(0xffffffffu, vu, 1);
+    vu += __shfl_xor_sync(0xffffffffu, vu, 2);
+    if (t == 0) {
+      int32_t ln = col + 8 * m8;
+      s_gate[wid][ln] = vg;
+      s_up[wid][ln] = vu;
+    }
+  }
+  __syncthreads();
+
+  if (threadIdx.x < 64) {
+    const int32_t ln = threadIdx.x;
+    float g_sum = 0.0f, u_sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      g_sum += s_gate[w][ln];
+      u_sum += s_up[w][ln];
+    }
+    float g_bf = bf16_to_f32(f32_to_bf16(g_sum));
+    float u_bf = bf16_to_f32(f32_to_bf16(u_sum));
+    sh_act_out[static_cast<int64_t>(m) * I_sh + tn * 64 + ln] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+  }
+}
+
+// Fused Shared Expert W8A16 Gate+Up+SiLU + Sigmoid Gate Scalar (1 SINGLE LAUNCH for fidelity profile!)
+__global__ void shared_expert_w8_gu_silu_and_gate_kernel(
+    const __nv_bfloat16* __restrict__ hidden,         // [M, H]
+    const int8_t* __restrict__ gu_w8,                 // [2*I_sh, H] INT8
+    const void* __restrict__ gu_scales,               // [2*I_sh, H/g]
+    DType scale_dtype,
+    const __nv_bfloat16* __restrict__ sh_gate_w,      // optional [H]
+    __nv_bfloat16* __restrict__ sh_act_out,           // [M, I_sh]
+    float* __restrict__ sh_gate_scalar_out,           // [M]
+    int32_t M,
+    int32_t H,
+    int32_t I_sh,
+    int32_t group_size) {
+  const int32_t m = blockIdx.y;
+  if (m >= M) return;
+  const __nv_bfloat16* a_row = hidden + static_cast<int64_t>(m) * H;
+
+  const int32_t n_blocks = (I_sh + 7) >> 3;
+  if (blockIdx.x == n_blocks) {
+    float gval = 1.0f;
+    if (sh_gate_w != nullptr) {
+      float dot = 0.0f;
+      for (int32_t d = threadIdx.x; d < H; d += blockDim.x) {
+        dot += bf16_to_f32(a_row[d]) * bf16_to_f32(sh_gate_w[d]);
+      }
+      dot = block_reduce_sum<256>(dot);
+      gval = sigmoid_f32(dot);
+    }
+    if (threadIdx.x == 0) sh_gate_scalar_out[m] = gval;
+    return;
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t i_out = blockIdx.x * 8 + wid;
+  if (i_out >= I_sh) return;
+
+  const bool per_ch = (group_size <= 0 || group_size >= H);
+  const int32_t num_groups = per_ch ? 1 : (H / group_size);
+  const int8_t* wg_row = gu_w8 + static_cast<int64_t>(i_out) * H;
+  const int8_t* wu_row = gu_w8 + static_cast<int64_t>(I_sh + i_out) * H;
+
+  float acc_g = 0.0f, acc_u = 0.0f;
+  const int32_t vec16_h = H >> 4;
+  const uint4* a_vec = reinterpret_cast<const uint4*>(a_row);
+  const uint4* wg_vec = reinterpret_cast<const uint4*>(wg_row);
+  const uint4* wu_vec = reinterpret_cast<const uint4*>(wu_row);
+
+  for (int32_t v = lane; v < vec16_h; v += 32) {
+    const uint4 av0 = a_vec[2 * v];
+    const uint4 av1 = a_vec[2 * v + 1];
+    const uint4 gv = __ldg(&wg_vec[v]);
+    const uint4 uv = __ldg(&wu_vec[v]);
+    const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+    const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+    const int8_t* gb = reinterpret_cast<const int8_t*>(&gv);
+    const int8_t* ub = reinterpret_cast<const int8_t*>(&uv);
+    const int32_t grp = per_ch ? 0 : ((v << 4) / group_size);
+    const float sg = load_scale_f32(gu_scales, static_cast<int64_t>(i_out) * num_groups + grp, scale_dtype);
+    const float su = load_scale_f32(gu_scales, static_cast<int64_t>(I_sh + i_out) * num_groups + grp, scale_dtype);
+    float lg = 0.0f, lu = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+      float2 fa0 = __bfloat1622float2(ab0[p]);
+      float2 fa1 = __bfloat1622float2(ab1[p]);
+      lg += fa0.x * float(gb[2 * p]) + fa0.y * float(gb[2 * p + 1]) +
+            fa1.x * float(gb[8 + 2 * p]) + fa1.y * float(gb[8 + 2 * p + 1]);
+      lu += fa0.x * float(ub[2 * p]) + fa0.y * float(ub[2 * p + 1]) +
+            fa1.x * float(ub[8 + 2 * p]) + fa1.y * float(ub[8 + 2 * p + 1]);
+    }
+    acc_g += lg * sg;
+    acc_u += lu * su;
+  }
+  acc_g = warp_reduce_sum(acc_g);
+  acc_u = warp_reduce_sum(acc_u);
+  if (lane == 0) {
+    float g_bf = bf16_to_f32(f32_to_bf16(acc_g));
+    float u_bf = bf16_to_f32(f32_to_bf16(acc_u));
+    sh_act_out[static_cast<int64_t>(m) * I_sh + i_out] = f32_to_bf16(silu_f32(g_bf) * u_bf);
+  }
+}
+
+// Stage 3: 100% DETERMINISTIC Down Projection + Optional Shared Expert Down Add!
+// ZERO atomicAdd, ZERO cudaMemsetAsync, ZERO finalize_splitk kernel!
+// shared_mode: 0 = none, 1 = Marlin W4A16, 2 = INT8 W8A16
+template <int kWarps = 8, int kSharedMode = 0>
+__global__ void marlin_moe_decode_down_and_shared_reduce_kernel(
     const __nv_bfloat16* __restrict__ inter_buf,      // [M * top_k, I]
     const uint32_t* __restrict__ down_qweight,        // [E_local, I/16, H*2]
     const void* __restrict__ down_scales,             // [E_local, I/g, H]
     DType scale_dtype,
     const int32_t* __restrict__ topk_ids,             // [M, top_k]
     const float* __restrict__ topk_weights,           // [M, top_k]
-    float* __restrict__ out_f32,                      // [M, H] (zero-initialized!)
+    const __nv_bfloat16* __restrict__ sh_act,         // [M, I_sh] (optional)
+    const float* __restrict__ sh_gate_scalar,         // [M] (optional)
+    const void* __restrict__ sh_down_qweight,         // optional W4 or INT8 W8
+    const void* __restrict__ sh_down_scales,          // optional scales
+    DType sh_scale_dtype,
+    int32_t I_sh,
+    int32_t sh_group_size,
+    __nv_bfloat16* __restrict__ out_partial_bf16,     // [M, H]
     int32_t M,
     int32_t top_k,
     int32_t expert_start,
@@ -793,15 +1204,33 @@ __global__ void marlin_moe_decode_down_accum_kernel(
     int32_t H,
     int32_t I,
     int32_t group_size) {
-  // Grid: (H / 64, M * top_k), Block: 128 threads (4 warps splitting K=I)
-  const int32_t tn = blockIdx.x;            // 0 .. H/64 - 1
-  const int32_t pair = blockIdx.y;          // 0 .. M*top_k - 1
-  const int32_t m = pair / top_k;
-  const int32_t global_eid = topk_ids[pair];
-  const int32_t local_e = global_eid - expert_start;
-  if (local_e < 0 || local_e >= num_local_experts) return;
+  // Grid: (H / 64, M), Block: 256 threads (8 warps)
+  const int32_t tn = blockIdx.x;
+  const int32_t m = blockIdx.y;
+  if (m >= M) return;
 
-  const float route_w = topk_weights[pair];
+  __shared__ int32_t s_local_e[32];
+  __shared__ int32_t s_pair[32];
+  __shared__ float s_rw[32];
+  __shared__ int32_t s_n_local;
+
+  if (threadIdx.x == 0) {
+    int32_t cnt = 0;
+    for (int32_t s = 0; s < top_k; ++s) {
+      int32_t pair = m * top_k + s;
+      int32_t le = topk_ids[pair] - expert_start;
+      if (le >= 0 && le < num_local_experts) {
+        s_local_e[cnt] = le;
+        s_pair[cnt] = pair;
+        s_rw[cnt] = topk_weights[pair];
+        ++cnt;
+      }
+    }
+    s_n_local = cnt;
+  }
+  __syncthreads();
+
+  const int32_t n_local = s_n_local;
   const int32_t wid = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
   const int32_t col = lane >> 2;
@@ -811,46 +1240,101 @@ __global__ void marlin_moe_decode_down_accum_kernel(
   const int32_t num_groups = I / group_size;
   const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
-
   const int64_t q_expert_stride = static_cast<int64_t>(num_k_tiles) * H * 2;
   const int64_t s_expert_stride = static_cast<int64_t>(num_groups) * H;
-  const uint32_t* q_base = down_qweight + static_cast<int64_t>(local_e) * q_expert_stride;
-  const uint8_t* s_base = reinterpret_cast<const uint8_t*>(down_scales) +
-                          static_cast<int64_t>(local_e) * s_expert_stride * s_elem_bytes;
-  const __nv_bfloat16* a_row = inter_buf + static_cast<int64_t>(pair) * I;
 
   float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-  int32_t cached_g = -1;
-  __half s_reg[8];
 
-  for (int32_t tk = wid; tk < num_k_tiles; tk += 4) {
-    const int32_t g = tk / k_tiles_per_group;
-    if (g != cached_g) {
-      cached_g = g;
-      const uint8_t* s_row = s_base + static_cast<int64_t>(g) * H * s_elem_bytes;
-      load_marlin_scales_8(s_row, scale_dtype, tn, col, s_reg);
+  // Deterministic loop over local experts in fixed top-k slot order!
+  for (int32_t li = 0; li < n_local; ++li) {
+    const int32_t local_e = s_local_e[li];
+    const int32_t pair = s_pair[li];
+    const float rw = s_rw[li];
+
+    const uint32_t* q_base = down_qweight + static_cast<int64_t>(local_e) * q_expert_stride;
+    const uint8_t* s_base = reinterpret_cast<const uint8_t*>(down_scales) +
+                            static_cast<int64_t>(local_e) * s_expert_stride * s_elem_bytes;
+    const __nv_bfloat16* a_row = inter_buf + static_cast<int64_t>(pair) * I;
+
+    float e_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t cached_g = -1;
+    __half s_reg[8];
+
+    for (int32_t tk = wid; tk < num_k_tiles; tk += kWarps) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(s_base + static_cast<int64_t>(g) * H * s_elem_bytes,
+                             scale_dtype, tn, col, s_reg);
+      }
+      const int32_t k0 = tk << 4;
+      const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t)));
+      const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8)));
+
+      const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
+          q_base + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
+      const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
+
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+        float2 p0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j], sc0),
+                                           __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 4, sc0))));
+        e_acc[2 * j] += p0.x + p0.y;
+        float2 p1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j] >> 8, sc1),
+                                           __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 12, sc1))));
+        e_acc[2 * j + 1] += p1.x + p1.y;
+      }
     }
-    const int32_t k0 = tk << 4;
-    const float2 a0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t));
-    const float2 a1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_row + k0 + 2 * t + 8));
-
-    const uint4 qd = *reinterpret_cast<const uint4*>(
-        q_base + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4);
-    const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
-
     #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      float2 d00 = __half22float2(dequant_u4x2_to_f16x2(wd[j], __half2half2(s_reg[2 * j])));
-      float2 d01 = __half22float2(dequant_u4x2_to_f16x2(wd[j] >> 4, __half2half2(s_reg[2 * j])));
-      acc[2 * j] += a0.x * d00.x + a0.y * d00.y + a1.x * d01.x + a1.y * d01.y;
-
-      float2 d10 = __half22float2(dequant_u4x2_to_f16x2(wd[j] >> 8, __half2half2(s_reg[2 * j + 1])));
-      float2 d11 = __half22float2(dequant_u4x2_to_f16x2(wd[j] >> 12, __half2half2(s_reg[2 * j + 1])));
-      acc[2 * j + 1] += a0.x * d10.x + a0.y * d10.y + a1.x * d11.x + a1.y * d11.y;
-    }
+    for (int m8 = 0; m8 < 8; ++m8) acc[m8] += rw * e_acc[m8];
   }
 
-  __shared__ float s_out[4][64];
+  // Fold W4A16 Shared Expert Down directly into the same accumulators!
+  if constexpr (kSharedMode == 1) {
+    const float sh_g = sh_gate_scalar[m];
+    const uint32_t* q_sh = reinterpret_cast<const uint32_t*>(sh_down_qweight);
+    const int32_t sh_s_bytes = (sh_scale_dtype == DType::FP32) ? 4 : 2;
+    const int32_t sh_k_tiles = I_sh >> 4;
+    const int32_t sh_kt_per_g = sh_group_size >> 4;
+    const __nv_bfloat16* a_sh = sh_act + static_cast<int64_t>(m) * I_sh;
+
+    float sh_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int32_t cached_g = -1;
+    __half s_reg[8];
+    for (int32_t tk = wid; tk < sh_k_tiles; tk += kWarps) {
+      const int32_t g = tk / sh_kt_per_g;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(
+            reinterpret_cast<const uint8_t*>(sh_down_scales) + static_cast<int64_t>(g) * H * sh_s_bytes,
+            sh_scale_dtype, tn, col, s_reg);
+      }
+      const int32_t k0 = tk << 4;
+      const __half2 a0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_sh + k0 + 2 * t)));
+      const __half2 a1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(a_sh + k0 + 2 * t + 8)));
+
+      const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
+          q_sh + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
+      const uint32_t wd[4] = {qd.x, qd.y, qd.z, qd.w};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
+        float2 p0 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j], sc0),
+                                           __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 4, sc0))));
+        sh_acc[2 * j] += p0.x + p0.y;
+        float2 p1 = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j] >> 8, sc1),
+                                           __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 12, sc1))));
+        sh_acc[2 * j + 1] += p1.x + p1.y;
+      }
+    }
+    #pragma unroll
+    for (int m8 = 0; m8 < 8; ++m8) acc[m8] += sh_g * sh_acc[m8];
+  }
+
+  __shared__ float s_out[kWarps][64];
   #pragma unroll
   for (int m8 = 0; m8 < 8; ++m8) {
     float v = acc[m8];
@@ -860,10 +1344,54 @@ __global__ void marlin_moe_decode_down_accum_kernel(
   }
   __syncthreads();
 
-  if (threadIdx.x < 64) {
-    const int32_t ln = threadIdx.x;
-    float sum = s_out[0][ln] + s_out[1][ln] + s_out[2][ln] + s_out[3][ln];
-    atomicAdd(&out_f32[static_cast<int64_t>(m) * H + tn * 64 + ln], sum * route_w);
+  if constexpr (kSharedMode == 2) {
+    // Fold W8A16 Shared Expert Down directly! 256 threads = 64 cols x 4 sub-lanes per col!
+    const int32_t ln = threadIdx.x >> 2;  // 0..63
+    const int32_t sub = threadIdx.x & 3;  // 0..3
+    const int32_t gn = tn * 64 + ln;
+    const __nv_bfloat16* a_sh = sh_act + static_cast<int64_t>(m) * I_sh;
+    const int8_t* w_row = reinterpret_cast<const int8_t*>(sh_down_qweight) + static_cast<int64_t>(gn) * I_sh;
+    const bool per_ch = (sh_group_size <= 0 || sh_group_size >= I_sh);
+    const int32_t n_grp = per_ch ? 1 : (I_sh / sh_group_size);
+    const uint4* a_vec = reinterpret_cast<const uint4*>(a_sh);
+    const uint4* w_vec = reinterpret_cast<const uint4*>(w_row);
+    const int32_t vec16_i = I_sh >> 4;
+    float sh_dot = 0.0f;
+    for (int32_t v = sub; v < vec16_i; v += 4) {
+      const uint4 av0 = a_vec[2 * v];
+      const uint4 av1 = a_vec[2 * v + 1];
+      const uint4 wv = __ldg(&w_vec[v]);
+      const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+      const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+      const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+      const int32_t grp = per_ch ? 0 : ((v << 4) / sh_group_size);
+      const float sc = load_scale_f32(sh_down_scales, static_cast<int64_t>(gn) * n_grp + grp, sh_scale_dtype);
+      float loc = 0.0f;
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        float2 fa0 = __bfloat1622float2(ab0[p]);
+        float2 fa1 = __bfloat1622float2(ab1[p]);
+        loc += fa0.x * float(wb[2 * p]) + fa0.y * float(wb[2 * p + 1]) +
+               fa1.x * float(wb[8 + 2 * p]) + fa1.y * float(wb[8 + 2 * p + 1]);
+      }
+      sh_dot += loc * sc;
+    }
+    sh_dot += __shfl_xor_sync(0xffffffffu, sh_dot, 1);
+    sh_dot += __shfl_xor_sync(0xffffffffu, sh_dot, 2);
+    if (sub == 0) {
+      float routed = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) routed += s_out[w][ln];
+      out_partial_bf16[static_cast<int64_t>(m) * H + gn] = f32_to_bf16(routed + sh_gate_scalar[m] * sh_dot);
+    }
+  } else {
+    if (threadIdx.x < 64) {
+      const int32_t ln = threadIdx.x;
+      float sum = 0.0f;
+      #pragma unroll
+      for (int w = 0; w < kWarps; ++w) sum += s_out[w][ln];
+      out_partial_bf16[static_cast<int64_t>(m) * H + tn * 64 + ln] = f32_to_bf16(sum);
+    }
   }
 }
 
@@ -991,85 +1519,111 @@ __global__ void marlin_moe_grouped_gemm_kernel(
   const uint8_t* s_base = reinterpret_cast<const uint8_t*>(W_scales) +
                           static_cast<int64_t>(local_e) * num_groups * N * s_elem_bytes;
 
-  float acc_f32[8][4];
-  #pragma unroll
-  for (int nb = 0; nb < 8; ++nb) {
-    acc_f32[nb][0] = 0.0f;
-    acc_f32[nb][1] = 0.0f;
-    acc_f32[nb][2] = 0.0f;
-    acc_f32[nb][3] = 0.0f;
-  }
+  __shared__ float s_out[4][16][64];
+  const int32_t r0 = group_id;
+  const int32_t r1 = group_id + 8;
 
   int32_t cached_g = -1;
   __half s_reg[8];
 
-  for (int32_t tk = wid; tk < num_k_tiles; tk += 4) {
-    const int32_t g = tk / k_tiles_per_group;
-    if (g != cached_g) {
-      cached_g = g;
-      load_marlin_scales_8(s_base + static_cast<int64_t>(g) * N * s_elem_bytes,
-                           scale_dtype, tn, group_id, s_reg);
-    }
+  if constexpr (kFp16Acc) {
+    // Pure FP16 Tensor Core accumulators across the ENTIRE K-loop (16 regs/thread, 2x throughput!)
+    uint32_t acc_f16[8][2];
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) { acc_f16[nb][0] = 0u; acc_f16[nb][1] = 0u; }
 
-    const int32_t k_base = tk << 4;
-    uint32_t frag_a[4] = {0u, 0u, 0u, 0u};
-    const int32_t r0 = group_id;
-    const int32_t r1 = group_id + 8;
-    if (r0 < row_count) {
-      const __nv_bfloat16* ar0 = A_sorted + static_cast<int64_t>(row_start + r0) * K + k_base;
-      if constexpr (kFp16Acc) {
+    for (int32_t tk = wid; tk < num_k_tiles; tk += 4) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(s_base + static_cast<int64_t>(g) * N * s_elem_bytes,
+                             scale_dtype, tn, group_id, s_reg);
+      }
+      const int32_t k_base = tk << 4;
+      uint32_t frag_a[4] = {0u, 0u, 0u, 0u};
+      if (r0 < row_count) {
+        const __nv_bfloat16* ar0 = A_sorted + static_cast<int64_t>(row_start + r0) * K + k_base;
         __half2 h0 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar0 + 2 * t)));
         __half2 h2 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar0 + 2 * t + 8)));
         frag_a[0] = *reinterpret_cast<uint32_t*>(&h0);
         frag_a[2] = *reinterpret_cast<uint32_t*>(&h2);
-      } else {
-        frag_a[0] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t);
-        frag_a[2] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t + 8);
       }
-    }
-    if (r1 < row_count) {
-      const __nv_bfloat16* ar1 = A_sorted + static_cast<int64_t>(row_start + r1) * K + k_base;
-      if constexpr (kFp16Acc) {
+      if (r1 < row_count) {
+        const __nv_bfloat16* ar1 = A_sorted + static_cast<int64_t>(row_start + r1) * K + k_base;
         __half2 h1 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar1 + 2 * t)));
         __half2 h3 = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar1 + 2 * t + 8)));
         frag_a[1] = *reinterpret_cast<uint32_t*>(&h1);
         frag_a[3] = *reinterpret_cast<uint32_t*>(&h3);
-      } else {
-        frag_a[1] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t);
-        frag_a[3] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t + 8);
       }
-    }
 
-    const uint4 qw = *reinterpret_cast<const uint4*>(
-        q_base + static_cast<int64_t>(tk) * (N * 2) + tn * 128 + lane * 4);
-    const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
+      const uint4 qw = __ldg(reinterpret_cast<const uint4*>(
+          q_base + static_cast<int64_t>(tk) * (N * 2) + tn * 128 + lane * 4));
+      const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
 
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const uint32_t w = words[j];
-      const __half2 sc0 = __half2half2(s_reg[2 * j]);
-      const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
-      if constexpr (kFp16Acc) {
-        uint32_t acc16_0[2] = {0u, 0u};
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t w = words[j];
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
         __half2 h00 = dequant_u4x2_to_f16x2(w, sc0);
         __half2 h01 = dequant_u4x2_to_f16x2(w >> 4, sc0);
         uint32_t fb0[2] = {*reinterpret_cast<uint32_t*>(&h00), *reinterpret_cast<uint32_t*>(&h01)};
-        mma_m16n8k16_f16_f16(acc16_0, frag_a, fb0);
-        float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc16_0[0]));
-        float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc16_0[1]));
-        acc_f32[2 * j][0] += f0.x; acc_f32[2 * j][1] += f0.y;
-        acc_f32[2 * j][2] += f1.x; acc_f32[2 * j][3] += f1.y;
+        mma_m16n8k16_f16_f16(acc_f16[2 * j], frag_a, fb0);
 
-        uint32_t acc16_1[2] = {0u, 0u};
         __half2 h10 = dequant_u4x2_to_f16x2(w >> 8, sc1);
         __half2 h11 = dequant_u4x2_to_f16x2(w >> 12, sc1);
         uint32_t fb1[2] = {*reinterpret_cast<uint32_t*>(&h10), *reinterpret_cast<uint32_t*>(&h11)};
-        mma_m16n8k16_f16_f16(acc16_1, frag_a, fb1);
-        float2 g0 = __half22float2(*reinterpret_cast<const __half2*>(&acc16_1[0]));
-        float2 g1 = __half22float2(*reinterpret_cast<const __half2*>(&acc16_1[1]));
-        acc_f32[2 * j + 1][0] += g0.x; acc_f32[2 * j + 1][1] += g0.y;
-        acc_f32[2 * j + 1][2] += g1.x; acc_f32[2 * j + 1][3] += g1.y;
-      } else {
+        mma_m16n8k16_f16_f16(acc_f16[2 * j + 1], frag_a, fb1);
+      }
+    }
+
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int32_t c0 = nb * 8 + 2 * t;
+      float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&acc_f16[nb][0]));
+      float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&acc_f16[nb][1]));
+      s_out[wid][r0][c0] = f0.x;
+      s_out[wid][r0][c0 + 1] = f0.y;
+      s_out[wid][r1][c0] = f1.x;
+      s_out[wid][r1][c0 + 1] = f1.y;
+    }
+  } else {
+    float acc_f32[8][4];
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      acc_f32[nb][0] = 0.0f; acc_f32[nb][1] = 0.0f;
+      acc_f32[nb][2] = 0.0f; acc_f32[nb][3] = 0.0f;
+    }
+
+    for (int32_t tk = wid; tk < num_k_tiles; tk += 4) {
+      const int32_t g = tk / k_tiles_per_group;
+      if (g != cached_g) {
+        cached_g = g;
+        load_marlin_scales_8(s_base + static_cast<int64_t>(g) * N * s_elem_bytes,
+                             scale_dtype, tn, group_id, s_reg);
+      }
+      const int32_t k_base = tk << 4;
+      uint32_t frag_a[4] = {0u, 0u, 0u, 0u};
+      if (r0 < row_count) {
+        const __nv_bfloat16* ar0 = A_sorted + static_cast<int64_t>(row_start + r0) * K + k_base;
+        frag_a[0] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t);
+        frag_a[2] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t + 8);
+      }
+      if (r1 < row_count) {
+        const __nv_bfloat16* ar1 = A_sorted + static_cast<int64_t>(row_start + r1) * K + k_base;
+        frag_a[1] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t);
+        frag_a[3] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t + 8);
+      }
+
+      const uint4 qw = __ldg(reinterpret_cast<const uint4*>(
+          q_base + static_cast<int64_t>(tk) * (N * 2) + tn * 128 + lane * 4));
+      const uint32_t words[4] = {qw.x, qw.y, qw.z, qw.w};
+
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const uint32_t w = words[j];
+        const __half2 sc0 = __half2half2(s_reg[2 * j]);
+        const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
         uint32_t fb0[2];
         fb0[0] = f16x2_to_bf16x2_u32(dequant_u4x2_to_f16x2(w, sc0));
         fb0[1] = f16x2_to_bf16x2_u32(dequant_u4x2_to_f16x2(w >> 4, sc0));
@@ -1081,18 +1635,15 @@ __global__ void marlin_moe_grouped_gemm_kernel(
         mma_m16n8k16_bf16_f32(acc_f32[2 * j + 1], frag_a, fb1);
       }
     }
-  }
 
-  __shared__ float s_out[4][16][64];
-  const int32_t r0 = group_id;
-  const int32_t r1 = group_id + 8;
-  #pragma unroll
-  for (int nb = 0; nb < 8; ++nb) {
-    const int32_t c0 = nb * 8 + 2 * t;
-    s_out[wid][r0][c0] = acc_f32[nb][0];
-    s_out[wid][r0][c0 + 1] = acc_f32[nb][1];
-    s_out[wid][r1][c0] = acc_f32[nb][2];
-    s_out[wid][r1][c0 + 1] = acc_f32[nb][3];
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int32_t c0 = nb * 8 + 2 * t;
+      s_out[wid][r0][c0] = acc_f32[nb][0];
+      s_out[wid][r0][c0 + 1] = acc_f32[nb][1];
+      s_out[wid][r1][c0] = acc_f32[nb][2];
+      s_out[wid][r1][c0 + 1] = acc_f32[nb][3];
+    }
   }
   __syncthreads();
 
@@ -1255,21 +1806,18 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
 
   const int32_t num_n_tiles = N / 64;
 
-  // Small-M path (M <= 16: Decode & MTP): bandwidth-bound, auto Split-K across SMs when N is small!
+  // Small-M path (M <= 16: Decode & MTP): bandwidth-bound, deterministic Split-K (ZERO memset/atomic!)
   if (M <= 16) {
     int32_t split_k = 1;
-    const size_t f32_bytes = static_cast<size_t>(M) * N * sizeof(float);
-    if (workspace != nullptr && workspace_bytes >= f32_bytes && num_n_tiles < 56 && K >= 512) {
+    const size_t slice_bytes = static_cast<size_t>(M) * N * sizeof(float);
+    if (workspace != nullptr && num_n_tiles < 56 && K >= 512) {
       int32_t target = (56 + num_n_tiles - 1) / num_n_tiles;
-      split_k = std::min(std::min(target, 8), K / std::max(group_size, 128));
+      int32_t max_sk_ws = (slice_bytes > 0) ? static_cast<int32_t>(workspace_bytes / slice_bytes) : 1;
+      split_k = std::min(std::min(target, std::min(8, max_sk_ws)), K / std::max(group_size, 128));
       if (split_k < 1) split_k = 1;
     }
 
-    float* sk_buf = nullptr;
-    if (split_k > 1) {
-      sk_buf = reinterpret_cast<float*>(workspace);
-      AIT_CUDA_CHECK(cudaMemsetAsync(sk_buf, 0, f32_bytes, stream));
-    }
+    float* sk_buf = (split_k > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
 
     dim3 grid(num_n_tiles, split_k);
     if (M == 1) {
@@ -1293,9 +1841,9 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
 
     if (split_k > 1) {
       int64_t total = static_cast<int64_t>(M) * N;
-      finalize_splitk_f32_to_bf16_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
-          sk_buf, bias, C, M, N);
-      return cuda_status(cudaGetLastError(), "finalize_splitk_f32_to_bf16_kernel");
+      finalize_splitk_deterministic_kernel<false><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+          sk_buf, bias, C, split_k, M, N, 1.0f);
+      return cuda_status(cudaGetLastError(), "finalize_splitk_deterministic_kernel");
     }
     return Status::ok();
   }
@@ -1347,56 +1895,136 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   cudaStream_t stream = as_stream(cuda_stream);
 
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  const int32_t split_k_gu = (M == 1 && H >= 1024 && (H % 256) == 0) ? 2 : 1;
+  const bool has_sh = (!weights.shared_gate_up.qweight.empty() && !weights.shared_down.qweight.empty());
+  const int32_t I_sh = has_sh ? (weights.shared_gate_up.out_features / 2) : 0;
+  const bool sh_is_w4 = has_sh &&
+      (weights.shared_gate_up.scheme == QuantScheme::MarlinW4A16_G64 ||
+       weights.shared_gate_up.scheme == QuantScheme::MarlinW4A16_G128) &&
+      (weights.shared_down.scheme == QuantScheme::MarlinW4A16_G64 ||
+       weights.shared_down.scheme == QuantScheme::MarlinW4A16_G128) &&
+      (I_sh % 64 == 0) && (H % 64 == 0);
+  const bool sh_is_w8 = has_sh &&
+      (weights.shared_gate_up.scheme == QuantScheme::W8A16_G128 ||
+       weights.shared_gate_up.scheme == QuantScheme::W8A16_PerChannel) &&
+      (weights.shared_down.scheme == QuantScheme::W8A16_G128 ||
+       weights.shared_down.scheme == QuantScheme::W8A16_PerChannel) &&
+      weights.shared_gate_up.qweight.dtype == DType::INT8 &&
+      weights.shared_down.qweight.dtype == DType::INT8 &&
+      (H % 16 == 0) && (I_sh % 16 == 0);
+
   const size_t inter_bytes = align256(static_cast<size_t>(M) * top_k * I * sizeof(__nv_bfloat16));
-  const size_t f32_out_bytes = align256(static_cast<size_t>(M) * H * sizeof(float));
-  if (workspace == nullptr || workspace_bytes < inter_bytes + f32_out_bytes) {
+  const size_t gu_split_bytes = (split_k_gu > 1)
+      ? align256(static_cast<size_t>(split_k_gu) * M * top_k * (2 * I) * sizeof(float)) : 0ULL;
+  const size_t sh_act_bytes = has_sh ? align256(static_cast<size_t>(M) * I_sh * sizeof(__nv_bfloat16)) : 0ULL;
+  const size_t sh_gate_bytes = has_sh ? align256(static_cast<size_t>(M) * sizeof(float)) : 0ULL;
+
+  if (workspace == nullptr || workspace_bytes < inter_bytes + gu_split_bytes + sh_act_bytes + sh_gate_bytes) {
     return Status::error("moe::marlin_moe_decode_fused: insufficient workspace");
   }
 
   uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
   __nv_bfloat16* inter_buf = reinterpret_cast<__nv_bfloat16*>(ws);
-  float* out_f32 = reinterpret_cast<float*>(ws + inter_bytes);
+  float* gu_split_buf = (split_k_gu > 1) ? reinterpret_cast<float*>(ws + inter_bytes) : nullptr;
+  __nv_bfloat16* sh_act_buf = has_sh ? reinterpret_cast<__nv_bfloat16*>(ws + inter_bytes + gu_split_bytes) : nullptr;
+  float* sh_gate_buf = has_sh ? reinterpret_cast<float*>(ws + inter_bytes + gu_split_bytes + sh_act_bytes) : nullptr;
 
-  AIT_CUDA_CHECK(cudaMemsetAsync(out_f32, 0, static_cast<size_t>(M) * H * sizeof(float), stream));
-
-  // Stage 1: Fused Gate+Up + SiLU*Mul into L2-hot inter_buf
+  // Stage 1: Fused Routed Gate+Up + SiLU*Mul (8 warps, __hfma2, deterministic Split-K=2 for M=1!)
   {
-    dim3 grid(I / 64, M * top_k);
-    marlin_moe_decode_gate_up_silu_kernel<<<grid, 128, 0, stream>>>(
+    dim3 grid(I / 64, M * top_k, split_k_gu);
+    marlin_moe_decode_gate_up_silu_kernel<8><<<grid, 256, 0, stream>>>(
         hidden_bf16.as<__nv_bfloat16>(),
         weights.gate_up_qweight.as<uint32_t>(),
         weights.gate_up_scales.data, weights.gate_up_scales.dtype,
-        topk_ids.as<int32_t>(), inter_buf,
+        topk_ids.as<int32_t>(), inter_buf, gu_split_buf,
         M, top_k, weights.expert_start, weights.num_local_experts, H, I, gu_gsize);
     auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_gate_up_silu_kernel");
     if (!st) return st;
+    if (split_k_gu > 1) {
+      int64_t total = static_cast<int64_t>(M) * top_k * I;
+      moe_gu_splitk_silu_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+          gu_split_buf, topk_ids.as<int32_t>(), inter_buf,
+          split_k_gu, M * top_k, weights.expert_start, weights.num_local_experts, I);
+      st = cuda_status(cudaGetLastError(), "moe_gu_splitk_silu_kernel");
+      if (!st) return st;
+    }
   }
 
-  // Stage 2: Down projection + weighted accumulate into FP32 output
-  {
-    dim3 grid(H / 64, M * top_k);
-    marlin_moe_decode_down_accum_kernel<<<grid, 128, 0, stream>>>(
-        inter_buf,
-        weights.down_qweight.as<uint32_t>(),
-        weights.down_scales.data, weights.down_scales.dtype,
-        topk_ids.as<int32_t>(), topk_weights.as<float>(),
-        out_f32, M, top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
-    auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_accum_kernel");
+  // Stage 2: Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (1 launch for W4 or W8!)
+  const __nv_bfloat16* sgw =
+      weights.shared_gate_weight.empty() ? nullptr : weights.shared_gate_weight.as<__nv_bfloat16>();
+  if (sh_is_w4) {
+    const int32_t sh_gu_g = (weights.shared_gate_up.group_size > 0)
+                                ? weights.shared_gate_up.group_size
+                                : ((weights.shared_gate_up.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+    dim3 sgrid(I_sh / 64 + 1, M);
+    shared_expert_w4_gu_silu_and_gate_kernel<8><<<sgrid, 256, 0, stream>>>(
+        hidden_bf16.as<__nv_bfloat16>(),
+        weights.shared_gate_up.qweight.as<uint32_t>(),
+        weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+        sgw, sh_act_buf, sh_gate_buf, M, H, I_sh, sh_gu_g);
+    auto st = cuda_status(cudaGetLastError(), "shared_expert_w4_gu_silu_and_gate_kernel");
+    if (!st) return st;
+  } else if (sh_is_w8) {
+    const int32_t sh_gu_g = (weights.shared_gate_up.scheme == QuantScheme::W8A16_PerChannel)
+                                ? -1 : weights.shared_gate_up.group_size;
+    dim3 sgrid((I_sh + 7) / 8 + 1, M);
+    shared_expert_w8_gu_silu_and_gate_kernel<<<sgrid, 256, 0, stream>>>(
+        hidden_bf16.as<__nv_bfloat16>(),
+        weights.shared_gate_up.qweight.as<int8_t>(),
+        weights.shared_gate_up.scales.data, weights.shared_gate_up.scales.dtype,
+        sgw, sh_act_buf, sh_gate_buf, M, H, I_sh, sh_gu_g);
+    auto st = cuda_status(cudaGetLastError(), "shared_expert_w8_gu_silu_and_gate_kernel");
     if (!st) return st;
   }
 
-  // Convert routed FP32 partial -> BF16
+  // Stage 3: 100% DETERMINISTIC Down + Shared Expert Reduce (ZERO atomicAdd, ZERO memset, ZERO finalize!)
   {
-    int64_t total = static_cast<int64_t>(M) * H;
-    finalize_splitk_f32_to_bf16_kernel<<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
-        out_f32, nullptr, out_partial_bf16.as<__nv_bfloat16>(), M, H);
-    auto st = cuda_status(cudaGetLastError(), "finalize_splitk_f32_to_bf16_kernel");
-    if (!st) return st;
+    dim3 dgrid(H / 64, M);
+    if (sh_is_w4) {
+      const int32_t sh_dn_g = (weights.shared_down.group_size > 0)
+                                  ? weights.shared_down.group_size
+                                  : ((weights.shared_down.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+      marlin_moe_decode_down_and_shared_reduce_kernel<8, 1><<<dgrid, 256, 0, stream>>>(
+          inter_buf, weights.down_qweight.as<uint32_t>(),
+          weights.down_scales.data, weights.down_scales.dtype,
+          topk_ids.as<int32_t>(), topk_weights.as<float>(),
+          sh_act_buf, sh_gate_buf,
+          weights.shared_down.qweight.data, weights.shared_down.scales.data,
+          weights.shared_down.scales.dtype, I_sh, sh_dn_g,
+          out_partial_bf16.as<__nv_bfloat16>(),
+          M, top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+      return cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_w4");
+    } else if (sh_is_w8) {
+      const int32_t sh_dn_g = (weights.shared_down.scheme == QuantScheme::W8A16_PerChannel)
+                                  ? -1 : weights.shared_down.group_size;
+      marlin_moe_decode_down_and_shared_reduce_kernel<8, 2><<<dgrid, 256, 0, stream>>>(
+          inter_buf, weights.down_qweight.as<uint32_t>(),
+          weights.down_scales.data, weights.down_scales.dtype,
+          topk_ids.as<int32_t>(), topk_weights.as<float>(),
+          sh_act_buf, sh_gate_buf,
+          weights.shared_down.qweight.data, weights.shared_down.scales.data,
+          weights.shared_down.scales.dtype, I_sh, sh_dn_g,
+          out_partial_bf16.as<__nv_bfloat16>(),
+          M, top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+      return cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_w8");
+    } else {
+      marlin_moe_decode_down_and_shared_reduce_kernel<8, 0><<<dgrid, 256, 0, stream>>>(
+          inter_buf, weights.down_qweight.as<uint32_t>(),
+          weights.down_scales.data, weights.down_scales.dtype,
+          topk_ids.as<int32_t>(), topk_weights.as<float>(),
+          nullptr, nullptr, nullptr, nullptr, DType::FP16, 0, 128,
+          out_partial_bf16.as<__nv_bfloat16>(),
+          M, top_k, weights.expert_start, weights.num_local_experts, H, I, down_gsize);
+      auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_down_and_shared_reduce_none");
+      if (!st) return st;
+      if (has_sh) {
+        return run_shared_expert_add(hidden_bf16, weights, out_partial_bf16,
+                                     /*use_fp16_acc=*/false, workspace, workspace_bytes, stream);
+      }
+      return Status::ok();
+    }
   }
-
-  // Stage 3: Sigmoid-gated TP=2 Shared Expert (reuses workspace!)
-  return run_shared_expert_add(hidden_bf16, weights, out_partial_bf16,
-                               /*use_fp16_acc=*/false, workspace, workspace_bytes, stream);
 }
 
 Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
@@ -1575,3 +2203,103 @@ size_t marlin_moe_workspace_bytes(int32_t max_tokens,
 }
 
 }  // namespace ait::kernels::moe
+
+namespace ait::kernels::internal {
+
+Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
+                          const QuantLinearDesc& w_down,
+                          TensorView& down_silu_out,
+                          float inv_hc_count,
+                          void* workspace,
+                          size_t workspace_bytes,
+                          void* cuda_stream) {
+  const int32_t M = static_cast<int32_t>(detail::tensor_rows(h_norm_bf16));
+  const int32_t K = w_down.in_features;
+  const int32_t N = w_down.out_features;
+  const int32_t group_size = (w_down.group_size > 0)
+                                 ? w_down.group_size
+                                 : ((w_down.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+  if (M <= 0 || M > 4 || (K % 16) != 0 || (N % 64) != 0 || (K % group_size) != 0) {
+    return Status::error("internal::hc_w4a16_down_silu: unsupported shape");
+  }
+  const int32_t num_n_tiles = N / 64;
+  const size_t slice_bytes = static_cast<size_t>(M) * N * sizeof(float);
+  int32_t max_sk_ws = (workspace && slice_bytes > 0) ? static_cast<int32_t>(workspace_bytes / slice_bytes) : 1;
+  // Target 56 CTAs (exact 2 waves on 28 SMs) for small N=256 (num_n_tiles=4 -> split_k=14!)
+  int32_t target = (56 + num_n_tiles - 1) / num_n_tiles;
+  int32_t split_k = std::min(std::min(target, std::min(16, max_sk_ws)), K / std::max(group_size, 128));
+  if (split_k < 2) split_k = (max_sk_ws >= 2 && K >= 256) ? 2 : 1;
+
+  cudaStream_t stream = detail::as_stream(cuda_stream);
+  const __nv_bfloat16* A = h_norm_bf16.as<__nv_bfloat16>();
+  const uint32_t* Bq = w_down.qweight.as<uint32_t>();
+  const __nv_bfloat16* bias = w_down.bias.empty() ? nullptr : w_down.bias.as<__nv_bfloat16>();
+  __nv_bfloat16* C = down_silu_out.as<__nv_bfloat16>();
+  float* sk_buf = (split_k > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
+
+  dim3 grid(num_n_tiles, split_k);
+  if (M == 1) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<1, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else if (M == 2) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<2, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else if (M == 3) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<3, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<4, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  }
+  auto st = detail::cuda_status(cudaGetLastError(), "hc_w4a16_down_silu_gemv");
+  if (!st) return st;
+
+  int64_t total = static_cast<int64_t>(M) * N;
+  if (split_k > 1) {
+    moe::finalize_splitk_deterministic_kernel<true><<<static_cast<int>((total + 255) / 256), 256, 0, stream>>>(
+        sk_buf, bias, C, split_k, M, N, inv_hc_count);
+    return detail::cuda_status(cudaGetLastError(), "hc_w4a16_down_silu_finalize");
+  }
+  return Status::error("internal::hc_w4a16_down_silu: requires split_k >= 2");
+}
+
+Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
+                              const QuantLinearDesc& w_up,
+                              const TensorView& h_norm_bf16,
+                              TensorView& block_input_out,
+                              int32_t hc_count,
+                              int32_t hidden_size,
+                              void* cuda_stream) {
+  const int32_t M = static_cast<int32_t>(detail::tensor_rows(down_bf16));
+  const int32_t K = w_up.in_features;
+  const int32_t group_size = (w_up.group_size > 0)
+                                 ? w_up.group_size
+                                 : ((w_up.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+  if (M <= 0 || M > 4 || K > 512 || (K % 16) != 0 || (hidden_size % 64) != 0 ||
+      (K % group_size) != 0 || w_up.out_features != hc_count * hidden_size) {
+    return Status::error("internal::hc_w4a16_up_mix_reduce: unsupported shape");
+  }
+  cudaStream_t stream = detail::as_stream(cuda_stream);
+  const int32_t h_tiles = hidden_size / 64;
+  const __nv_bfloat16* down_ptr = down_bf16.as<__nv_bfloat16>();
+  const uint32_t* Bq = w_up.qweight.as<uint32_t>();
+  const __nv_bfloat16* hn_ptr = h_norm_bf16.as<__nv_bfloat16>();
+  __nv_bfloat16* out_ptr = block_input_out.as<__nv_bfloat16>();
+
+  if (M == 1) {
+    moe::hc_w4a16_up_mix_reduce_kernel<1, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else if (M == 2) {
+    moe::hc_w4a16_up_mix_reduce_kernel<2, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else if (M == 3) {
+    moe::hc_w4a16_up_mix_reduce_kernel<3, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else {
+    moe::hc_w4a16_up_mix_reduce_kernel<4, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  }
+  return detail::cuda_status(cudaGetLastError(), "hc_w4a16_up_mix_reduce_kernel");
+}
+
+}  // namespace ait::kernels::internal

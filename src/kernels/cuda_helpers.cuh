@@ -247,3 +247,26 @@ inline int64_t tensor_last_dim(const TensorView& v) {
 }
 
 }  // namespace ait::kernels::detail
+
+// Internal cross-TU kernel fusion hooks (compiled inside libait_kernels.a, zero public header changes)
+namespace ait::kernels::internal {
+
+// Fused HC-4 W4A16 down projection + (1/hc_count) scale + SiLU for M <= 4 (deterministic Split-K, 0 memset!)
+Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
+                          const QuantLinearDesc& w_down,
+                          TensorView& down_silu_out,
+                          float inv_hc_count,
+                          void* workspace,
+                          size_t workspace_bytes,
+                          void* cuda_stream);
+
+// Fused HC-4 W4A16 up projection + sigmoid(up)*h_norm + mean over hc_count streams for M <= 4 (0 HBM up buf!)
+Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
+                              const QuantLinearDesc& w_up,
+                              const TensorView& h_norm_bf16,
+                              TensorView& block_input_out,
+                              int32_t hc_count,
+                              int32_t hidden_size,
+                              void* cuda_stream);
+
+}  // namespace ait::kernels::internal
