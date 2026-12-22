@@ -1,4 +1,1182 @@
-// Scaffold placeholder for @runtime-host (Qwen4 tiktoken.model / tokenizer.json + reasoning/tool-call parser).
+#include "tokenizer.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <sstream>
+
 namespace ait::host {
-void tokenizer_scaffold_anchor() {}
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Base64 Decoder
+// ---------------------------------------------------------------------------
+int b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+' || c == '-') return 62;
+  if (c == '/' || c == '_') return 63;
+  return -1;
+}
+
+// ---------------------------------------------------------------------------
+// Minimal UTF-8 Codepoint Decoding & Unicode Category Classification
+// Matches Qwen4 tiktoken pat_str:
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)
+//   |[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+//   |\p{N}
+//   | ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+//   |\s*[\r\n]+
+//   |\s+(?!\S)
+//   |\s+
+// ---------------------------------------------------------------------------
+struct Utf8Char {
+  uint32_t cp = 0;
+  size_t len = 1;
+};
+
+Utf8Char decode_utf8_at(const std::string& s, size_t pos) {
+  const unsigned char c0 = static_cast<unsigned char>(s[pos]);
+  if (c0 < 0x80) return {c0, 1};
+  if ((c0 & 0xE0) == 0xC0 && pos + 1 < s.size()) {
+    const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    if ((c1 & 0xC0) == 0x80) {
+      return {((static_cast<uint32_t>(c0 & 0x1F) << 6) | (c1 & 0x3F)), 2};
+    }
+  } else if ((c0 & 0xF0) == 0xE0 && pos + 2 < s.size()) {
+    const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+      return {((static_cast<uint32_t>(c0 & 0x0F) << 12) |
+               (static_cast<uint32_t>(c1 & 0x3F) << 6) | (c2 & 0x3F)),
+              3};
+    }
+  } else if ((c0 & 0xF8) == 0xF0 && pos + 3 < s.size()) {
+    const unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+    const unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+    const unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+    if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+      return {((static_cast<uint32_t>(c0 & 0x07) << 18) |
+               (static_cast<uint32_t>(c1 & 0x3F) << 12) |
+               (static_cast<uint32_t>(c2 & 0x3F) << 6) | (c3 & 0x3F)),
+              4};
+    }
+  }
+  return {c0, 1};
+}
+
+bool is_unicode_space(uint32_t cp) {
+  if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\v' || cp == '\f' || cp == '\r') return true;
+  if (cp == 0x0085 || cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
+      cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) {
+    return true;
+  }
+  return false;
+}
+
+bool is_unicode_number(uint32_t cp) {
+  if (cp >= '0' && cp <= '9') return true;
+  if (cp == 0x00B2 || cp == 0x00B3 || cp == 0x00B9 || (cp >= 0x00BC && cp <= 0x00BE)) return true;
+  if (cp >= 0xFF10 && cp <= 0xFF19) return true;  // Fullwidth digits
+  if (cp >= 0x0660 && cp <= 0x0669) return true;  // Arabic-Indic digits
+  if (cp >= 0x0966 && cp <= 0x096F) return true;  // Devanagari digits
+  return false;
+}
+
+bool is_unicode_mark(uint32_t cp) {
+  return (cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
+         (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
+         (cp >= 0xFE20 && cp <= 0xFE2F);
+}
+
+bool is_unicode_letter(uint32_t cp) {
+  if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return true;
+  if (cp < 0x80) return false;
+  if (cp == 0x00AA || cp == 0x00B5 || cp == 0x00BA) return true;
+  if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) ||
+      (cp >= 0x00F8 && cp <= 0x02FF)) {
+    return true;
+  }
+  if ((cp >= 0x0370 && cp <= 0x1FFF) && !is_unicode_mark(cp) && !is_unicode_space(cp) &&
+      !is_unicode_number(cp)) {
+    return true;
+  }
+  // Hiragana, Katakana, Bopomofo, Hangul, CJK Unified Ideographs & Extensions
+  if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30A1 && cp <= 0x30FA) ||
+      (cp >= 0x3105 && cp <= 0x312F) || (cp >= 0x3400 && cp <= 0x4DBF) ||
+      (cp >= 0x4E00 && cp <= 0x9FFF) || (cp >= 0xAC00 && cp <= 0xD7A3) ||
+      (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF21 && cp <= 0xFF3A) ||
+      (cp >= 0xFF41 && cp <= 0xFF5A) || (cp >= 0x20000 && cp <= 0x2FA1F)) {
+    return true;
+  }
+  return false;
+}
+
+bool is_letter_or_mark(uint32_t cp) { return is_unicode_letter(cp) || is_unicode_mark(cp); }
+
+// Match Qwen4 pat_str at byte position `pos`, returning byte length >= 1.
+size_t match_qwen4_pretoken(const std::string& s, size_t pos) {
+  const size_t n = s.size();
+  if (pos >= n) return 0;
+
+  // Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+  if (s[pos] == '\'' && pos + 1 < n) {
+    const char c1 = static_cast<char>(std::tolower(static_cast<unsigned char>(s[pos + 1])));
+    if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
+    if (pos + 2 < n) {
+      const char c2 = static_cast<char>(std::tolower(static_cast<unsigned char>(s[pos + 2])));
+      if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
+        return 3;
+      }
+    }
+  }
+
+  const Utf8Char ch0 = decode_utf8_at(s, pos);
+
+  // Branch 2: [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+
+  {
+    size_t p = pos;
+    bool ok = false;
+    if (is_letter_or_mark(ch0.cp)) {
+      p += ch0.len;
+      ok = true;
+    } else if (ch0.cp != '\r' && ch0.cp != '\n' && !is_unicode_letter(ch0.cp) &&
+               !is_unicode_number(ch0.cp) && pos + ch0.len < n) {
+      const Utf8Char ch1 = decode_utf8_at(s, pos + ch0.len);
+      if (is_letter_or_mark(ch1.cp)) {
+        p = pos + ch0.len + ch1.len;
+        ok = true;
+      }
+    }
+    if (ok) {
+      while (p < n) {
+        const Utf8Char c = decode_utf8_at(s, p);
+        if (!is_letter_or_mark(c.cp)) break;
+        p += c.len;
+      }
+      return p - pos;
+    }
+  }
+
+  // Branch 3: \p{N} (single digit)
+  if (is_unicode_number(ch0.cp)) {
+    return ch0.len;
+  }
+
+  // Branch 4:  ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*
+  {
+    size_t p = pos;
+    if (ch0.cp == ' ') p += 1;
+    if (p < n) {
+      const Utf8Char first = decode_utf8_at(s, p);
+      if (!is_unicode_space(first.cp) && !is_letter_or_mark(first.cp) &&
+          !is_unicode_number(first.cp)) {
+        p += first.len;
+        while (p < n) {
+          const Utf8Char c = decode_utf8_at(s, p);
+          if (is_unicode_space(c.cp) || is_letter_or_mark(c.cp) || is_unicode_number(c.cp)) break;
+          p += c.len;
+        }
+        while (p < n && (s[p] == '\r' || s[p] == '\n')) ++p;
+        return p - pos;
+      }
+    }
+  }
+
+  // Branch 5: \s*[\r\n]+
+  if (is_unicode_space(ch0.cp)) {
+    size_t p = pos;
+    size_t last_newline_end = 0;
+    while (p < n) {
+      const Utf8Char c = decode_utf8_at(s, p);
+      if (!is_unicode_space(c.cp)) break;
+      p += c.len;
+      if (c.cp == '\r' || c.cp == '\n') last_newline_end = p;
+    }
+    if (last_newline_end > pos) {
+      // Advance over any contiguous trailing \r\n already covered by last_newline_end
+      return last_newline_end - pos;
+    }
+
+    // Branch 6: \s+(?!\S)
+    // p is end of whitespace run. If p == n, all whitespace matches.
+    // Otherwise back off 1 whitespace character if there are >= 2 whitespace chars.
+    if (p == n) return p - pos;
+    // Find start of last whitespace char before p
+    size_t scan = pos;
+    size_t prev_end = pos;
+    while (scan < p) {
+      const Utf8Char c = decode_utf8_at(s, scan);
+      if (scan + c.len == p) {
+        prev_end = scan;
+        break;
+      }
+      scan += c.len;
+    }
+    if (prev_end > pos) return prev_end - pos;
+
+    // Branch 7: \s+
+    return p - pos;
+  }
+
+  return ch0.len;
+}
+
+// GPT-2 bytes_to_unicode reverse table for tokenizer-compat/tokenizer.json loading.
+std::unordered_map<uint32_t, uint8_t> build_gpt2_unicode_to_byte() {
+  std::vector<int> bs;
+  for (int b = '!'; b <= '~'; ++b) bs.push_back(b);
+  for (int b = 0xA1; b <= 0xAC; ++b) bs.push_back(b);
+  for (int b = 0xAE; b <= 0xFF; ++b) bs.push_back(b);
+  std::vector<int> cs = bs;
+  int n = 0;
+  for (int b = 0; b < 256; ++b) {
+    if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+      bs.push_back(b);
+      cs.push_back(256 + n);
+      ++n;
+    }
+  }
+  std::unordered_map<uint32_t, uint8_t> map;
+  for (size_t i = 0; i < bs.size(); ++i) {
+    map[static_cast<uint32_t>(cs[i])] = static_cast<uint8_t>(bs[i]);
+  }
+  return map;
+}
+
+std::string gpt2_token_to_raw_bytes(const std::string& token_utf8,
+                                    const std::unordered_map<uint32_t, uint8_t>& u2b) {
+  std::string out;
+  size_t pos = 0;
+  while (pos < token_utf8.size()) {
+    const Utf8Char ch = decode_utf8_at(token_utf8, pos);
+    auto it = u2b.find(ch.cp);
+    if (it != u2b.end()) {
+      out.push_back(static_cast<char>(it->second));
+    } else {
+      out.append(token_utf8.data() + pos, ch.len);
+    }
+    pos += ch.len;
+  }
+  return out;
+}
+
+std::string trim_whitespace(const std::string& s) {
+  size_t b = 0;
+  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  size_t e = s.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return s.substr(b, e - b);
+}
+
+std::string ltrim_whitespace(const std::string& s) {
+  size_t b = 0;
+  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) ++b;
+  return s.substr(b);
+}
+
+std::string rtrim_whitespace(const std::string& s) {
+  size_t e = s.size();
+  while (e > 0 && std::isspace(static_cast<unsigned char>(s[e - 1]))) --e;
+  return s.substr(0, e);
+}
+
+}  // namespace
+
+bool base64_decode(const std::string& input, std::vector<uint8_t>& out) {
+  out.clear();
+  out.reserve((input.size() * 3) / 4);
+  uint32_t buf = 0;
+  int bits = 0;
+  for (unsigned char c : input) {
+    if (c == '=' || c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
+    int v = b64_val(c);
+    if (v < 0) return false;
+    buf = (buf << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out.push_back(static_cast<uint8_t>((buf >> bits) & 0xFFU));
+    }
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4Tokenizer
+// ---------------------------------------------------------------------------
+
+void Qwen4Tokenizer::register_default_special_tokens() {
+  static const std::pair<int32_t, const char*> kDefaults[] = {
+      {248044, "<|endoftext|>"},         {248045, "<|im_start|>"},
+      {248046, "<|im_end|>"},            {248047, "<|object_ref_start|>"},
+      {248048, "<|object_ref_end|>"},    {248049, "<|box_start|>"},
+      {248050, "<|box_end|>"},           {248051, "<|quad_start|>"},
+      {248052, "<|quad_end|>"},          {248053, "<|vision_start|>"},
+      {248054, "<|vision_end|>"},        {248055, "<|vision_pad|>"},
+      {248056, "<|image_pad|>"},         {248057, "<|video_pad|>"},
+      {248058, "<tool_call>"},           {248059, "</tool_call>"},
+      {248060, "<|fim_prefix|>"},        {248061, "<|fim_middle|>"},
+      {248062, "<|fim_suffix|>"},        {248063, "<|fim_pad|>"},
+      {248064, "<|repo_name|>"},         {248065, "<|file_sep|>"},
+      {248066, "<tool_response>"},       {248067, "</tool_response>"},
+      {248068, "<think>"},               {248069, "</think>"},
+      {248070, "<|audio_start|>"},       {248071, "<|audio_end|>"},
+      {248072, "<tts_pad>"},             {248073, "<tts_text_bos>"},
+      {248074, "<tts_text_eod>"},        {248075, "<tts_text_bos_single>"},
+      {248076, "<|audio_pad|>"},
+  };
+
+  if (id_to_bytes_.size() < static_cast<size_t>(kVocabSize)) {
+    id_to_bytes_.resize(static_cast<size_t>(kVocabSize));
+  }
+  for (const auto& [id, str] : kDefaults) {
+    if (id_to_special_.find(id) == id_to_special_.end()) {
+      id_to_special_[id] = str;
+      special_to_id_[str] = id;
+      id_to_bytes_[static_cast<size_t>(id)] = str;
+    }
+  }
+  for (int32_t id = 248044; id < kVocabSize; ++id) {
+    if (id_to_special_.find(id) == id_to_special_.end()) {
+      const std::string res = "<|reserved_token_" + std::to_string(id) + "|>";
+      id_to_special_[id] = res;
+      special_to_id_[res] = id;
+      id_to_bytes_[static_cast<size_t>(id)] = res;
+    }
+  }
+
+  specials_sorted_desc_.clear();
+  specials_sorted_desc_.reserve(special_to_id_.size());
+  for (const auto& [s, id] : special_to_id_) {
+    specials_sorted_desc_.emplace_back(s, id);
+  }
+  std::sort(specials_sorted_desc_.begin(), specials_sorted_desc_.end(),
+            [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+}
+
+void Qwen4Tokenizer::init_minimal_fallback() {
+  id_to_bytes_.assign(static_cast<size_t>(kVocabSize), "");
+  bytes_to_id_.clear();
+  special_to_id_.clear();
+  id_to_special_.clear();
+  for (int b = 0; b < 256; ++b) {
+    std::string s(1, static_cast<char>(b));
+    id_to_bytes_[static_cast<size_t>(b)] = s;
+    bytes_to_id_[s] = b;
+  }
+  register_default_special_tokens();
+  loaded_ = true;
+}
+
+Status Qwen4Tokenizer::load_tiktoken_file(const std::string& tiktoken_path,
+                                          const std::string& tokenizer_config_path) {
+  std::ifstream ifs(tiktoken_path);
+  if (!ifs) {
+    return Status::error("Failed to open tiktoken.model: " + tiktoken_path);
+  }
+
+  id_to_bytes_.assign(static_cast<size_t>(kVocabSize), "");
+  bytes_to_id_.clear();
+  bytes_to_id_.reserve(260000);
+  special_to_id_.clear();
+  id_to_special_.clear();
+
+  std::string line;
+  std::vector<uint8_t> decoded;
+  int32_t max_rank = -1;
+  while (std::getline(ifs, line)) {
+    if (line.empty()) continue;
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+    const size_t sp = line.find(' ');
+    if (sp == std::string::npos) continue;
+    const std::string b64 = line.substr(0, sp);
+    const int32_t rank = std::atoi(line.c_str() + sp + 1);
+    if (rank < 0) continue;
+    if (!base64_decode(b64, decoded)) continue;
+    if (static_cast<size_t>(rank) >= id_to_bytes_.size()) {
+      id_to_bytes_.resize(static_cast<size_t>(rank) + 1);
+    }
+    std::string raw(reinterpret_cast<const char*>(decoded.data()), decoded.size());
+    id_to_bytes_[static_cast<size_t>(rank)] = raw;
+    bytes_to_id_[raw] = rank;
+    if (rank > max_rank) max_rank = rank;
+  }
+
+  if (max_rank < 0) {
+    return Status::error("No tokens parsed from tiktoken.model: " + tiktoken_path);
+  }
+
+  // Load added_tokens_decoder from tokenizer_config.json if available.
+  if (!tokenizer_config_path.empty() && std::filesystem::exists(tokenizer_config_path)) {
+    JsonValue cfg;
+    std::string err;
+    if (parse_json_file(tokenizer_config_path, cfg, err) && cfg.is_object()) {
+      if (const auto* atd = cfg.find("added_tokens_decoder"); atd && atd->is_object()) {
+        for (const auto& [id_str, val] : atd->as_object()) {
+          const int32_t id = std::atoi(id_str.c_str());
+          if (id < 0 || !val.is_object()) continue;
+          const auto* c = val.find("content");
+          if (!c || !c->is_string()) continue;
+          const std::string& content = c->as_string();
+          if (static_cast<size_t>(id) >= id_to_bytes_.size()) {
+            id_to_bytes_.resize(static_cast<size_t>(id) + 1);
+          }
+          id_to_bytes_[static_cast<size_t>(id)] = content;
+          id_to_special_[id] = content;
+          special_to_id_[content] = id;
+        }
+      }
+    }
+  }
+
+  register_default_special_tokens();
+  loaded_ = true;
+  return Status::ok();
+}
+
+Status Qwen4Tokenizer::load_hf_tokenizer_json(const std::string& json_path) {
+  JsonValue root;
+  std::string err;
+  if (!parse_json_file(json_path, root, err) || !root.is_object()) {
+    return Status::error("Failed to parse tokenizer.json: " + err);
+  }
+
+  id_to_bytes_.assign(static_cast<size_t>(kVocabSize), "");
+  bytes_to_id_.clear();
+  special_to_id_.clear();
+  id_to_special_.clear();
+
+  const auto u2b = build_gpt2_unicode_to_byte();
+  if (const auto* model = root.find("model"); model && model->is_object()) {
+    if (const auto* vocab = model->find("vocab"); vocab && vocab->is_object()) {
+      bytes_to_id_.reserve(vocab->as_object().size());
+      for (const auto& [tok, id_val] : vocab->as_object()) {
+        const int32_t id = static_cast<int32_t>(id_val.as_int(-1));
+        if (id < 0) continue;
+        if (static_cast<size_t>(id) >= id_to_bytes_.size()) {
+          id_to_bytes_.resize(static_cast<size_t>(id) + 1);
+        }
+        const std::string raw = gpt2_token_to_raw_bytes(tok, u2b);
+        id_to_bytes_[static_cast<size_t>(id)] = raw;
+        bytes_to_id_[raw] = id;
+      }
+    }
+  }
+
+  if (const auto* added = root.find("added_tokens"); added && added->is_array()) {
+    for (const auto& item : added->as_array()) {
+      if (!item.is_object()) continue;
+      const auto* id_v = item.find("id");
+      const auto* content_v = item.find("content");
+      if (!id_v || !content_v || !content_v->is_string()) continue;
+      const int32_t id = static_cast<int32_t>(id_v->as_int(-1));
+      if (id < 0) continue;
+      if (static_cast<size_t>(id) >= id_to_bytes_.size()) {
+        id_to_bytes_.resize(static_cast<size_t>(id) + 1);
+      }
+      id_to_bytes_[static_cast<size_t>(id)] = content_v->as_string();
+      id_to_special_[id] = content_v->as_string();
+      special_to_id_[content_v->as_string()] = id;
+    }
+  }
+
+  register_default_special_tokens();
+  loaded_ = true;
+  return Status::ok();
+}
+
+Status Qwen4Tokenizer::load(const std::string& path) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  if (path.empty() || !fs::exists(path, ec)) {
+    return Status::error("Tokenizer path does not exist: " + path);
+  }
+
+  if (fs::is_directory(path, ec)) {
+    const fs::path dir(path);
+    const fs::path tt = dir / "tiktoken.model";
+    const fs::path tc = dir / "tokenizer_config.json";
+    if (fs::exists(tt, ec)) {
+      return load_tiktoken_file(tt.string(), tc.string());
+    }
+    const fs::path tj = dir / "tokenizer.json";
+    if (fs::exists(tj, ec)) {
+      return load_hf_tokenizer_json(tj.string());
+    }
+    const fs::path compat_tj = dir / "tokenizer-compat" / "tokenizer.json";
+    if (fs::exists(compat_tj, ec)) {
+      return load_hf_tokenizer_json(compat_tj.string());
+    }
+    return Status::error("No tiktoken.model or tokenizer.json found in: " + path);
+  }
+
+  const fs::path p(path);
+  if (p.extension() == ".json") {
+    return load_hf_tokenizer_json(path);
+  }
+  const fs::path tc = p.parent_path() / "tokenizer_config.json";
+  return load_tiktoken_file(path, tc.string());
+}
+
+void Qwen4Tokenizer::byte_pair_encode(const std::string& piece, std::vector<int32_t>& out) const {
+  if (piece.empty()) return;
+  auto whole = bytes_to_id_.find(piece);
+  if (whole != bytes_to_id_.end()) {
+    out.push_back(whole->second);
+    return;
+  }
+  if (piece.size() == 1) {
+    // Fallback if minimal vocab missing byte
+    out.push_back(static_cast<unsigned char>(piece[0]));
+    return;
+  }
+
+  constexpr int32_t kNoRank = std::numeric_limits<int32_t>::max();
+  // Exact tiktoken byte_pair_merge: parts holds boundary offsets [0, 1, ..., n]
+  // and pair_ranks[i] = rank(piece[parts[i] .. parts[i+2]]).
+  std::vector<size_t> parts(piece.size() + 1);
+  for (size_t i = 0; i <= piece.size(); ++i) parts[i] = i;
+
+  auto get_rank = [&](size_t idx) -> int32_t {
+    if (idx + 2 >= parts.size()) return kNoRank;
+    auto it = bytes_to_id_.find(piece.substr(parts[idx], parts[idx + 2] - parts[idx]));
+    return (it != bytes_to_id_.end()) ? it->second : kNoRank;
+  };
+
+  std::vector<int32_t> ranks(piece.size(), kNoRank);
+  for (size_t i = 0; i + 2 < parts.size(); ++i) {
+    ranks[i] = get_rank(i);
+  }
+
+  while (parts.size() > 2) {
+    int32_t min_rank = kNoRank;
+    size_t min_idx = 0;
+    for (size_t i = 0; i + 2 < parts.size(); ++i) {
+      if (ranks[i] < min_rank) {
+        min_rank = ranks[i];
+        min_idx = i;
+      }
+    }
+    if (min_rank == kNoRank) break;
+
+    parts.erase(parts.begin() + static_cast<ptrdiff_t>(min_idx + 1));
+    ranks.erase(ranks.begin() + static_cast<ptrdiff_t>(min_idx));
+    if (min_idx > 0) ranks[min_idx - 1] = get_rank(min_idx - 1);
+    if (min_idx + 2 < parts.size()) ranks[min_idx] = get_rank(min_idx);
+    else if (min_idx < ranks.size()) ranks[min_idx] = kNoRank;
+  }
+
+  for (size_t i = 0; i + 1 < parts.size(); ++i) {
+    const std::string sub = piece.substr(parts[i], parts[i + 1] - parts[i]);
+    auto it = bytes_to_id_.find(sub);
+    if (it != bytes_to_id_.end()) {
+      out.push_back(it->second);
+    } else {
+      for (unsigned char b : sub) {
+        std::string one(1, static_cast<char>(b));
+        auto bit = bytes_to_id_.find(one);
+        out.push_back(bit != bytes_to_id_.end() ? bit->second : static_cast<int32_t>(b));
+      }
+    }
+  }
+}
+
+void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_t>& out) const {
+  size_t pos = 0;
+  while (pos < text.size()) {
+    const size_t len = match_qwen4_pretoken(text, pos);
+    if (len == 0) break;
+    byte_pair_encode(text.substr(pos, len), out);
+    pos += len;
+  }
+}
+
+std::vector<int32_t> Qwen4Tokenizer::tokenize_segment(const std::string& text,
+                                                      bool allow_special) const {
+  std::vector<int32_t> out;
+  if (text.empty()) return out;
+  if (!allow_special) {
+    encode_ordinary(text, out);
+    return out;
+  }
+
+  // Scan text for exact control-token substrings (all Qwen4 special tokens begin with '<').
+  size_t pos = 0;
+  size_t plain_start = 0;
+  while (pos < text.size()) {
+    if (text[pos] == '<') {
+      int32_t matched_id = -1;
+      size_t matched_len = 0;
+      for (const auto& [sp, id] : specials_sorted_desc_) {
+        if (pos + sp.size() <= text.size() &&
+            std::memcmp(text.data() + pos, sp.data(), sp.size()) == 0) {
+          matched_id = id;
+          matched_len = sp.size();
+          break;
+        }
+      }
+      if (matched_id >= 0) {
+        if (pos > plain_start) {
+          encode_ordinary(text.substr(plain_start, pos - plain_start), out);
+        }
+        out.push_back(matched_id);
+        pos += matched_len;
+        plain_start = pos;
+        continue;
+      }
+    }
+    ++pos;
+  }
+  if (plain_start < text.size()) {
+    encode_ordinary(text.substr(plain_start), out);
+  }
+  return out;
+}
+
+std::string Qwen4Tokenizer::decode_token_bytes(int32_t token_id) const {
+  if (token_id < 0 || static_cast<size_t>(token_id) >= id_to_bytes_.size()) return "";
+  return id_to_bytes_[static_cast<size_t>(token_id)];
+}
+
+bool Qwen4Tokenizer::is_special_token_id(int32_t token_id) const {
+  return id_to_special_.find(token_id) != id_to_special_.end();
+}
+
+std::string Qwen4Tokenizer::decode(const std::vector<int32_t>& token_ids,
+                                   bool skip_special_tokens) const {
+  std::string out;
+  for (int32_t id : token_ids) {
+    if (skip_special_tokens && is_special_token_id(id)) continue;
+    out.append(decode_token_bytes(id));
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4ChatEncoder (100% faithful to encoding_qwen4.py & processing_qwen4.py)
+// ---------------------------------------------------------------------------
+Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
+                                   const JsonValue* tools,
+                                   const ChatEncodingOptions& opts,
+                                   const VisionExpansionInfo* vision,
+                                   std::vector<int32_t>& out_ids,
+                                   bool& out_prefilled_think_open) const {
+  out_ids.clear();
+  out_prefilled_think_open = false;
+  if (!messages.is_array()) {
+    return Status::error("Chat messages must be a JSON array");
+  }
+
+  // Normalize thinking controls matching Qwen4ChatEncoder.THINKING_MAPPING
+  std::string effort = opts.reasoning_effort;
+  if (opts.has_enable_thinking) {
+    if (!opts.enable_thinking) {
+      if (!effort.empty() && effort != "off") {
+        return Status::error("Conflicting enable_thinking=false and reasoning_effort=" + effort);
+      }
+      effort = "off";
+    } else {
+      if (effort == "off") {
+        return Status::error("Conflicting enable_thinking=true and reasoning_effort=off");
+      }
+      if (effort.empty()) effort = "high";
+    }
+  } else if (effort.empty()) {
+    effort = "high";
+  }
+  if (effort != "xhigh" && effort != "high" && effort != "low" && effort != "off") {
+    return Status::error("Unsupported reasoning_effort: " + effort);
+  }
+  const bool thinking_off = (effort == "off");
+
+  struct Segment {
+    std::string text;
+    bool allow_special = false;
+  };
+  std::vector<Segment> segs;
+  auto sp = [&](const std::string& s) {
+    if (!s.empty()) segs.push_back({s, true});
+  };
+  auto dt = [&](const std::string& s) {
+    if (!s.empty()) segs.push_back({s, false});
+  };
+
+  // Copy & normalize messages (developer -> system, preserve_thinking filtering).
+  std::vector<JsonValue> msgs = messages.as_array();
+  int last_user_idx = -1;
+  for (size_t i = 0; i < msgs.size(); ++i) {
+    if (!msgs[i].is_object()) continue;
+    auto& obj = msgs[i].as_object_mut();
+    auto rit = obj.find("role");
+    if (rit != obj.end() && rit->second.is_string()) {
+      if (rit->second.as_string() == "developer") rit->second = std::string("system");
+      if (rit->second.as_string() == "user") last_user_idx = static_cast<int>(i);
+    }
+  }
+  if (!opts.preserve_thinking && last_user_idx >= 0) {
+    for (int i = 0; i < last_user_idx; ++i) {
+      auto& obj = msgs[static_cast<size_t>(i)].as_object_mut();
+      if (obj.count("role") && obj["role"].as_string_or("") == "assistant") {
+        obj.erase("reasoning_content");
+        obj.erase("reasoning");
+      }
+    }
+  }
+
+  // Prepend reasoning effort system instruction matching encoding_qwen4.py!
+  {
+    JsonValue eff_msg = JsonValue::object();
+    eff_msg["role"] = "system";
+    eff_msg["content"] = "Reasoning effort is set to " + effort + ".";
+    msgs.insert(msgs.begin(), std::move(eff_msg));
+  }
+
+  // Normalize tools list
+  std::vector<JsonValue> tools_norm;
+  if (tools && tools->is_array()) {
+    for (const auto& t : tools->as_array()) {
+      if (!t.is_object()) continue;
+      if (t.contains("function")) {
+        JsonValue norm = t;
+        norm["type"] = "function";
+        tools_norm.push_back(std::move(norm));
+      } else {
+        JsonValue norm = JsonValue::object();
+        norm["type"] = "function";
+        norm["function"] = t;
+        tools_norm.push_back(std::move(norm));
+      }
+    }
+  }
+
+  auto render_content = [&](std::vector<Segment>& dst, const JsonValue* content) {
+    if (!content || content->is_null()) return;
+    if (content->is_string()) {
+      if (!content->as_string().empty()) dst.push_back({content->as_string(), false});
+      return;
+    }
+    if (content->is_array()) {
+      for (const auto& part : content->as_array()) {
+        if (part.is_string()) {
+          if (!part.as_string().empty()) dst.push_back({part.as_string(), false});
+          continue;
+        }
+        if (!part.is_object()) continue;
+        const std::string ptype = part.find("type") ? part.find("type")->as_string_or("") : "";
+        if (ptype == "text") {
+          const std::string txt = part.find("text") ? part.find("text")->as_string_or("") : "";
+          if (!txt.empty()) dst.push_back({txt, false});
+        } else if (ptype == "image" || ptype == "image_url") {
+          dst.push_back({"<|vision_start|><|image_pad|><|vision_end|>", true});
+        } else if (ptype == "video" || ptype == "video_url") {
+          dst.push_back({"<|vision_start|><|video_pad|><|vision_end|>", true});
+        } else if (ptype == "audio" || ptype == "audio_url") {
+          dst.push_back({"<|audio_start|><|audio_pad|><|audio_end|>", true});
+        }
+      }
+      return;
+    }
+    dst.push_back({content->dump(), false});
+  };
+
+  auto render_tools_block = [&]() {
+    sp("# Tools\n\n"
+       "You may call one or more functions to assist with the user query.\n\n"
+       "You are provided with function signatures within <tools></tools> XML tags:\n"
+       "<tools>\n");
+    for (const auto& t : tools_norm) {
+      dt(t.dump());
+      sp("\n");
+    }
+    sp("</tools>\n\nIf you choose to call a function, use exactly this format:\n");
+    sp("<tool_call>\n");
+    dt("<function={function-name}>\n"
+       "<parameter={parameter-name}>\n"
+       "{parameter-value}\n"
+       "</parameter>\n"
+       "</function>\n");
+    sp("</tool_call>");
+  };
+
+  for (size_t i = 0; i < msgs.size(); ++i) {
+    const auto& m = msgs[i];
+    if (!m.is_object()) continue;
+    const std::string role = m.find("role") ? m.find("role")->as_string_or("") : "";
+    const JsonValue* content = m.find("content");
+
+    if (role == "system") {
+      sp("<|im_start|>system\n");
+      std::vector<Segment> csegs;
+      render_content(csegs, content);
+      bool has_text = false;
+      for (const auto& s : csegs) {
+        if (!s.text.empty()) has_text = true;
+        segs.push_back(s);
+      }
+      if (i == 0 && !tools_norm.empty()) {
+        if (has_text) sp("\n\n");
+        render_tools_block();
+      }
+      sp("<|im_end|>\n");
+    } else if (role == "user") {
+      sp("<|im_start|>user\n");
+      render_content(segs, content);
+      sp("<|im_end|>\n");
+    } else if (role == "tool") {
+      sp("<|im_start|>tool\n");
+      render_content(segs, content);
+      sp("\n<|im_end|>\n");
+    } else if (role == "assistant") {
+      sp("<|im_start|>assistant\n");
+      std::vector<Segment> cblock;
+      render_content(cblock, content);
+      for (auto& s : cblock) {
+        if (s.text.empty()) continue;
+        if (s.allow_special) break;
+        s.text = ltrim_whitespace(s.text);
+        if (!s.text.empty()) break;
+      }
+      for (auto it = cblock.rbegin(); it != cblock.rend(); ++it) {
+        if (it->text.empty()) continue;
+        if (it->allow_special) break;
+        it->text = rtrim_whitespace(it->text);
+        if (!it->text.empty()) break;
+      }
+
+      std::string reasoning;
+      if (const auto* rc = m.find("reasoning_content"); rc && rc->is_string()) {
+        reasoning = trim_whitespace(rc->as_string());
+      } else if (const auto* r = m.find("reasoning"); r && r->is_string()) {
+        reasoning = trim_whitespace(r->as_string());
+      }
+      sp("<think>");
+      dt(reasoning);
+      sp("</think>");
+      for (const auto& s : cblock) {
+        if (!s.text.empty()) segs.push_back(s);
+      }
+      if (const auto* tcs = m.find("tool_calls"); tcs && tcs->is_array()) {
+        for (const auto& tc : tcs->as_array()) {
+          if (!tc.is_object()) continue;
+          const JsonValue* fn = tc.find("function");
+          const std::string name =
+              (fn && fn->is_object() && fn->find("name"))
+                  ? fn->find("name")->as_string_or("")
+                  : (tc.find("name") ? tc.find("name")->as_string_or("") : "");
+          const JsonValue* args =
+              (fn && fn->is_object()) ? fn->find("arguments") : tc.find("arguments");
+          JsonValue parsed_args;
+          if (args && args->is_string()) {
+            std::string perr;
+            parse_json(args->as_string(), parsed_args, perr);
+          } else if (args && args->is_object()) {
+            parsed_args = *args;
+          }
+          std::string body = "<function=" + name + ">\n";
+          if (parsed_args.is_object()) {
+            for (const auto& [k, v] : parsed_args.as_object()) {
+              body += "<parameter=" + k + ">\n";
+              body += v.is_string() ? v.as_string() : v.dump();
+              body += "\n</parameter>\n";
+            }
+          }
+          body += "</function>\n";
+          sp("<tool_call>\n");
+          dt(body);
+          sp("</tool_call>");
+        }
+      }
+      sp("<|im_end|>\n");
+    }
+  }
+
+  if (opts.add_generation_prompt) {
+    sp("<|im_start|>assistant\n");
+    sp("<think>");
+    if (thinking_off) {
+      sp("</think>");
+      out_prefilled_think_open = false;
+    } else {
+      out_prefilled_think_open = true;
+    }
+  }
+
+  // Convert segments into token IDs (preserving anti-injection boundaries).
+  std::vector<int32_t> raw_ids;
+  for (const auto& s : segs) {
+    auto tids = tokenize_segment(s.text, s.allow_special);
+    raw_ids.insert(raw_ids.end(), tids.begin(), tids.end());
+  }
+
+  // If no vision grids provided, return unexpanded IDs directly.
+  if (!vision || (vision->image_grids.empty() && vision->video_grids.empty())) {
+    out_ids = std::move(raw_ids);
+    return Status::ok();
+  }
+
+  // Expand single <|image_pad|> / <|video_pad|> placeholders in token space
+  // matching processing_qwen4.py::_expand_pad_ids verbatim!
+  const int32_t merge_area =
+      std::max<int32_t>(1, vision->spatial_merge_size * vision->spatial_merge_size);
+  size_t img_idx = 0;
+  size_t vid_idx = 0;
+  out_ids.reserve(raw_ids.size() + 2048);
+
+  for (size_t i = 0; i < raw_ids.size(); ++i) {
+    const int32_t tid = raw_ids[i];
+    if (tid == kImagePad && img_idx < vision->image_grids.size()) {
+      const auto g = vision->image_grids[img_idx++];
+      const int32_t n_tok = std::max<int32_t>(1, (g[0] * g[1] * g[2]) / merge_area);
+      out_ids.insert(out_ids.end(), static_cast<size_t>(n_tok), kImagePad);
+    } else if (tid == kVideoPad && vid_idx < vision->video_grids.size()) {
+      // Remove surrounding single <|vision_start|> / <|vision_end|> if we emit per-frame pairs
+      // matching processing_qwen4.py::replace_video_token:
+      //   <t.d seconds><|vision_start|><|video_pad|>...<|vision_end|>
+      const bool had_vs = (!out_ids.empty() && out_ids.back() == kVisionStart);
+      if (had_vs) out_ids.pop_back();
+      const bool has_ve = (i + 1 < raw_ids.size() && raw_ids[i + 1] == kVisionEnd);
+      if (has_ve) ++i;
+
+      const auto g = vision->video_grids[vid_idx];
+      const int32_t num_frames = std::max<int32_t>(1, g[0]);
+      const int32_t frame_seqlen = std::max<int32_t>(1, (g[1] * g[2]) / merge_area);
+      const bool has_ts =
+          (vid_idx < vision->video_timestamps.size() &&
+           static_cast<int32_t>(vision->video_timestamps[vid_idx].size()) >= num_frames);
+      for (int32_t f = 0; f < num_frames; ++f) {
+        const double sec = has_ts ? vision->video_timestamps[vid_idx][static_cast<size_t>(f)]
+                                  : (static_cast<double>(f) + 0.5);
+        char ts_buf[64];
+        std::snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", sec);
+        auto ts_ids = tokenize_segment(ts_buf, true);
+        out_ids.insert(out_ids.end(), ts_ids.begin(), ts_ids.end());
+        out_ids.push_back(kVisionStart);
+        out_ids.insert(out_ids.end(), static_cast<size_t>(frame_seqlen), kVideoPad);
+        out_ids.push_back(kVisionEnd);
+      }
+      ++vid_idx;
+    } else {
+      out_ids.push_back(tid);
+    }
+  }
+  return Status::ok();
+}
+
+// ---------------------------------------------------------------------------
+// Qwen4StreamParser (Token-ID-level Reasoning + Tool-Call Streaming Parser)
+// ---------------------------------------------------------------------------
+
+Qwen4StreamParser::Qwen4StreamParser(const Qwen4Tokenizer& tok,
+                                     bool prefilled_think_open,
+                                     const JsonValue* tools_schema)
+    : tok_(tok),
+      tools_schema_(tools_schema),
+      state_(prefilled_think_open ? State::InReasoning : State::InContent) {}
+
+std::string Qwen4StreamParser::flush_utf8_complete(std::string& pending, bool force_all) {
+  if (pending.empty()) return "";
+  if (force_all) {
+    std::string r = std::move(pending);
+    pending.clear();
+    return r;
+  }
+  // Check trailing incomplete UTF-8 multi-byte sequence (up to 3 bytes).
+  size_t valid_end = pending.size();
+  for (size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
+    const unsigned char c = static_cast<unsigned char>(pending[pending.size() - back]);
+    if (c < 0x80) break;  // Complete ASCII at end
+    if ((c & 0xC0) == 0xC0) {
+      size_t expected = 1;
+      if ((c & 0xE0) == 0xC0) expected = 2;
+      else if ((c & 0xF0) == 0xE0) expected = 3;
+      else if ((c & 0xF8) == 0xF0) expected = 4;
+      if (back < expected) {
+        valid_end = pending.size() - back;
+      }
+      break;
+    }
+  }
+  if (valid_end == 0) return "";
+  std::string out = pending.substr(0, valid_end);
+  pending.erase(0, valid_end);
+  return out;
+}
+
+const JsonValue* Qwen4StreamParser::find_param_schema(const std::string& fn_name,
+                                                      const std::string& param_key) const {
+  if (!tools_schema_ || !tools_schema_->is_array()) return nullptr;
+  for (const auto& t : tools_schema_->as_array()) {
+    if (!t.is_object()) continue;
+    const JsonValue* fn = t.find("function") ? t.find("function") : &t;
+    if (!fn || !fn->is_object()) continue;
+    if (fn->find("name") && fn->find("name")->as_string_or("") == fn_name) {
+      const JsonValue* params = fn->find("parameters");
+      if (params && params->is_object()) {
+        const JsonValue* props = params->find("properties");
+        if (props && props->is_object()) {
+          return props->find(param_key);
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+bool Qwen4StreamParser::parse_tool_call_body(const std::string& body, ParsedToolCall& out) {
+  const std::string fn_open = "<function=";
+  const size_t fn_pos = body.find(fn_open);
+  if (fn_pos == std::string::npos) return false;
+  const size_t name_start = fn_pos + fn_open.size();
+  const size_t name_end = body.find('>', name_start);
+  if (name_end == std::string::npos) return false;
+
+  const std::string fn_name = trim_whitespace(body.substr(name_start, name_end - name_start));
+  const size_t fn_close = body.find("</function>", name_end);
+  const std::string inner =
+      (fn_close == std::string::npos) ? body.substr(name_end + 1)
+                                      : body.substr(name_end + 1, fn_close - (name_end + 1));
+
+  JsonValue args_obj = JsonValue::object();
+  size_t pos = 0;
+  const std::string p_open = "<parameter=";
+  const std::string p_close = "</parameter>";
+  while (true) {
+    const size_t po = inner.find(p_open, pos);
+    if (po == std::string::npos) break;
+    const size_t ks = po + p_open.size();
+    const size_t ke = inner.find('>', ks);
+    if (ke == std::string::npos) break;
+    const std::string key = inner.substr(ks, ke - ks);
+    size_t vs = ke + 1;
+    if (vs < inner.size() && inner[vs] == '\r') ++vs;
+    if (vs < inner.size() && inner[vs] == '\n') ++vs;
+
+    const size_t pc = inner.find(p_close, vs);
+    if (pc == std::string::npos) break;
+    size_t ve = pc;
+    if (ve > vs && inner[ve - 1] == '\n') --ve;
+    if (ve > vs && inner[ve - 1] == '\r') --ve;
+
+    const std::string raw_val = inner.substr(vs, ve - vs);
+    const JsonValue* pschema = find_param_schema(fn_name, key);
+    const std::string expected_type =
+        (pschema && pschema->is_object() && pschema->find("type"))
+            ? pschema->find("type")->as_string_or("")
+            : "";
+
+    if (expected_type == "string") {
+      args_obj[key] = raw_val;
+    } else {
+      JsonValue parsed;
+      std::string perr;
+      if (parse_json(raw_val, parsed, perr)) {
+        args_obj[key] = std::move(parsed);
+      } else {
+        args_obj[key] = raw_val;
+      }
+    }
+    pos = pc + p_close.size();
+  }
+
+  out.index = next_tool_index_++;
+  out.id = "call_q4_" + std::to_string(out.index);
+  out.name = fn_name;
+  out.arguments_json = args_obj.dump();
+  return !out.name.empty();
+}
+
+StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
+  StreamDelta delta;
+
+  // Stop / EOS control tokens
+  if (token_id == Qwen4Tokenizer::kImEnd || token_id == Qwen4Tokenizer::kEosEndoftext) {
+    return finish();
+  }
+
+  // Control token state transitions (ID-level, immune to literal text in content!)
+  if (token_id == Qwen4Tokenizer::kThinkOpen) {
+    state_ = State::InReasoning;
+    return delta;
+  }
+  if (token_id == Qwen4Tokenizer::kThinkClose) {
+    if (state_ == State::InReasoning) {
+      delta.reasoning_delta = flush_utf8_complete(utf8_buf_, true);
+      full_reasoning_ += delta.reasoning_delta;
+    }
+    state_ = State::InContent;
+    return delta;
+  }
+  if (token_id == Qwen4Tokenizer::kToolCallOpen) {
+    if (state_ == State::InContent) {
+      delta.content_delta = flush_utf8_complete(utf8_buf_, true);
+      full_content_ += delta.content_delta;
+    } else if (state_ == State::InReasoning) {
+      delta.reasoning_delta = flush_utf8_complete(utf8_buf_, true);
+      full_reasoning_ += delta.reasoning_delta;
+    }
+    tool_buf_.clear();
+    state_ = State::InToolCall;
+    return delta;
+  }
+  if (token_id == Qwen4Tokenizer::kToolCallClose) {
+    if (state_ == State::InToolCall) {
+      ParsedToolCall tc;
+      if (parse_tool_call_body(tool_buf_, tc)) {
+        all_tool_calls_.push_back(tc);
+        delta.tool_calls.push_back(std::move(tc));
+      }
+      tool_buf_.clear();
+      state_ = State::InContent;
+    }
+    return delta;
+  }
+
+  // Skip other non-printable special tokens
+  if (tok_.is_special_token_id(token_id)) return delta;
+
+  const std::string piece = tok_.decode_token_bytes(token_id);
+  if (piece.empty()) return delta;
+
+  if (state_ == State::InToolCall) {
+    tool_buf_ += piece;
+    return delta;
+  }
+
+  utf8_buf_ += piece;
+  std::string ready = flush_utf8_complete(utf8_buf_, false);
+  if (!ready.empty()) {
+    if (state_ == State::InReasoning) {
+      full_reasoning_ += ready;
+      delta.reasoning_delta = std::move(ready);
+    } else {
+      full_content_ += ready;
+      delta.content_delta = std::move(ready);
+    }
+  }
+  return delta;
+}
+
+StreamDelta Qwen4StreamParser::finish() {
+  StreamDelta delta;
+  if (!utf8_buf_.empty()) {
+    std::string tail = flush_utf8_complete(utf8_buf_, true);
+    if (state_ == State::InReasoning) {
+      full_reasoning_ += tail;
+      delta.reasoning_delta = std::move(tail);
+    } else if (state_ == State::InContent) {
+      full_content_ += tail;
+      delta.content_delta = std::move(tail);
+    }
+  }
+  return delta;
+}
+
 }  // namespace ait::host

@@ -1,22 +1,710 @@
 #include "ait/host.h"
+#include "mrope_utils.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <csetjmp>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/imgutils.h>
+#include <libswscale/swscale.h>
+}
+#if __has_include(<jpeglib.h>)
+#include <jpeglib.h>
+#define AIT_HAS_LIBJPEG 1
+#endif
+#if __has_include(<png.h>)
+#include <png.h>
+#define AIT_HAS_LIBPNG 1
+#endif
+#endif
 
 namespace ait::host {
 
-// Scaffold stub for @runtime-host (JPEG/PNG + FFmpeg 2fps video VisionPreprocessor).
-struct VisionPreprocessor::Impl {};
+namespace {
+
+struct RgbImage {
+  int32_t width = 0;
+  int32_t height = 0;
+  std::vector<uint8_t> rgb;  // H * W * 3 (RGB8)
+};
+
+inline uint16_t float_to_bf16(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7F800000U) == 0x7F800000U) {
+    if ((u & 0x007FFFFFU) != 0) u |= 0x00400000U;
+    return static_cast<uint16_t>(u >> 16);
+  }
+  const uint32_t rounding_bias = 0x00007FFFU + ((u >> 16) & 1U);
+  return static_cast<uint16_t>((u + rounding_bias) >> 16);
+}
+
+bool read_file_bytes(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+  std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+  if (!ifs) {
+    err = "Failed to open media file: " + path;
+    return false;
+  }
+  const auto sz = ifs.tellg();
+  if (sz <= 0) {
+    err = "Empty media file: " + path;
+    return false;
+  }
+  out.resize(static_cast<size_t>(sz));
+  ifs.seekg(0, std::ios::beg);
+  if (!ifs.read(reinterpret_cast<char*>(out.data()), sz)) {
+    err = "Failed to read media file: " + path;
+    return false;
+  }
+  return true;
+}
+
+// Built-in PPM (P6) & 24/32-bit uncompressed BMP decoder for zero-dependency tests & fallback.
+bool decode_ppm(const uint8_t* data, size_t len, RgbImage& out) {
+  if (len < 11 || data[0] != 'P' || data[1] != '6') return false;
+  size_t pos = 2;
+  auto next_token = [&]() -> std::string {
+    while (pos < len) {
+      if (data[pos] == '#') {
+        while (pos < len && data[pos] != '\n') ++pos;
+      } else if (data[pos] == ' ' || data[pos] == '\t' || data[pos] == '\r' || data[pos] == '\n') {
+        ++pos;
+      } else {
+        break;
+      }
+    }
+    size_t start = pos;
+    while (pos < len && data[pos] > ' ') ++pos;
+    return std::string(reinterpret_cast<const char*>(data + start), pos - start);
+  };
+  const std::string ws = next_token();
+  const std::string hs = next_token();
+  const std::string ms = next_token();
+  if (ws.empty() || hs.empty() || ms.empty() || pos >= len) return false;
+  ++pos;  // Single whitespace after maxval
+  const int32_t w = std::atoi(ws.c_str());
+  const int32_t h = std::atoi(hs.c_str());
+  const int32_t mv = std::atoi(ms.c_str());
+  if (w <= 0 || h <= 0 || mv != 255) return false;
+  const size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL;
+  if (pos + need > len) return false;
+  out.width = w;
+  out.height = h;
+  out.rgb.assign(data + pos, data + pos + need);
+  return true;
+}
+
+#if defined(AIT_HAS_LIBJPEG) && AIT_HAS_LIBJPEG
+struct JpegErrMgr {
+  jpeg_error_mgr pub;
+  jmp_buf setjmp_buf;
+};
+
+void jpeg_err_exit(j_common_ptr cinfo) {
+  auto* mgr = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+  longjmp(mgr->setjmp_buf, 1);
+}
+
+bool decode_jpeg_mem(const uint8_t* data, size_t len, RgbImage& out, std::string& err) {
+  jpeg_decompress_struct cinfo{};
+  JpegErrMgr jerr{};
+  cinfo.err = jpeg_std_error(&jerr.pub);
+  jerr.pub.error_exit = jpeg_err_exit;
+  if (setjmp(jerr.setjmp_buf)) {
+    jpeg_destroy_decompress(&cinfo);
+    err = "libjpeg failed to decode JPEG payload";
+    return false;
+  }
+  jpeg_create_decompress(&cinfo);
+  jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+  if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
+    jpeg_destroy_decompress(&cinfo);
+    err = "Invalid JPEG header";
+    return false;
+  }
+  cinfo.out_color_space = JCS_RGB;
+  jpeg_start_decompress(&cinfo);
+
+  out.width = static_cast<int32_t>(cinfo.output_width);
+  out.height = static_cast<int32_t>(cinfo.output_height);
+  const size_t row_stride = static_cast<size_t>(out.width) * 3ULL;
+  out.rgb.resize(row_stride * static_cast<size_t>(out.height));
+
+  while (cinfo.output_scanline < cinfo.output_height) {
+    uint8_t* row_ptr = out.rgb.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
+    jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+  }
+  jpeg_finish_decompress(&cinfo);
+  jpeg_destroy_decompress(&cinfo);
+  return true;
+}
+#endif
+
+#if defined(AIT_HAS_LIBPNG) && AIT_HAS_LIBPNG
+struct PngMemReader {
+  const uint8_t* data = nullptr;
+  size_t len = 0;
+  size_t pos = 0;
+};
+
+void png_read_from_mem(png_structp png_ptr, png_bytep dst, png_size_t count) {
+  auto* r = static_cast<PngMemReader*>(png_get_io_ptr(png_ptr));
+  if (!r || r->pos + count > r->len) {
+    png_error(png_ptr, "PNG buffer underrun");
+    return;
+  }
+  std::memcpy(dst, r->data + r->pos, count);
+  r->pos += count;
+}
+
+bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string& err) {
+  if (len < 8 || png_sig_cmp(data, 0, 8) != 0) {
+    err = "Invalid PNG signature";
+    return false;
+  }
+  png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  if (!png_ptr) {
+    err = "png_create_read_struct failed";
+    return false;
+  }
+  png_infop info_ptr = png_create_info_struct(png_ptr);
+  if (!info_ptr) {
+    png_destroy_read_struct(&png_ptr, nullptr, nullptr);
+    err = "png_create_info_struct failed";
+    return false;
+  }
+  if (setjmp(png_jmpbuf(png_ptr))) {
+    png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+    err = "libpng decode error";
+    return false;
+  }
+
+  PngMemReader reader{data, len, 0};
+  png_set_read_fn(png_ptr, &reader, png_read_from_mem);
+  png_read_info(png_ptr, info_ptr);
+
+  const png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
+  const png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+  const int color_type = png_get_color_type(png_ptr, info_ptr);
+  const int bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+
+  if (bit_depth == 16) png_set_strip_16(png_ptr);
+  if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
+  if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
+  if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png_ptr);
+  if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
+    png_set_gray_to_rgb(png_ptr);
+  }
+  if (color_type & PNG_COLOR_MASK_ALPHA) {
+    png_set_strip_alpha(png_ptr);
+  }
+  png_read_update_info(png_ptr, info_ptr);
+
+  out.width = static_cast<int32_t>(w);
+  out.height = static_cast<int32_t>(h);
+  const size_t row_bytes = static_cast<size_t>(w) * 3ULL;
+  out.rgb.resize(row_bytes * static_cast<size_t>(h));
+  std::vector<png_bytep> rows(h);
+  for (png_uint_32 y = 0; y < h; ++y) {
+    rows[y] = out.rgb.data() + static_cast<size_t>(y) * row_bytes;
+  }
+  png_read_image(png_ptr, rows.data());
+  png_read_end(png_ptr, nullptr);
+  png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+  return true;
+}
+#endif
+
+bool decode_image_bytes(const std::vector<uint8_t>& bytes, RgbImage& out, std::string& err) {
+  if (bytes.size() < 4) {
+    err = "Image payload too small";
+    return false;
+  }
+  // PPM (P6)
+  if (bytes[0] == 'P' && bytes[1] == '6') {
+    if (decode_ppm(bytes.data(), bytes.size(), out)) return true;
+    err = "Failed to decode PPM image";
+    return false;
+  }
+  // JPEG
+  if (bytes[0] == 0xFF && bytes[1] == 0xD8) {
+#if defined(AIT_HAS_LIBJPEG) && AIT_HAS_LIBJPEG
+    return decode_jpeg_mem(bytes.data(), bytes.size(), out, err);
+#else
+    err = "JPEG decoding unavailable (built without libjpeg)";
+    return false;
+#endif
+  }
+  // PNG
+  if (bytes.size() >= 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' &&
+      bytes[3] == 'G') {
+#if defined(AIT_HAS_LIBPNG) && AIT_HAS_LIBPNG
+    return decode_png_mem(bytes.data(), bytes.size(), out, err);
+#else
+    err = "PNG decoding unavailable (built without libpng)";
+    return false;
+#endif
+  }
+  err = "Unsupported image format signature";
+  return false;
+}
+
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+struct AvMemContext {
+  const uint8_t* data = nullptr;
+  size_t size = 0;
+  size_t pos = 0;
+};
+
+int av_mem_read_packet(void* opaque, uint8_t* buf, int buf_size) {
+  auto* ctx = static_cast<AvMemContext*>(opaque);
+  if (!ctx || ctx->pos >= ctx->size) return AVERROR_EOF;
+  const size_t avail = ctx->size - ctx->pos;
+  const size_t to_read = std::min<size_t>(avail, static_cast<size_t>(buf_size));
+  std::memcpy(buf, ctx->data + ctx->pos, to_read);
+  ctx->pos += to_read;
+  return static_cast<int>(to_read);
+}
+
+int64_t av_mem_seek(void* opaque, int64_t offset, int whence) {
+  auto* ctx = static_cast<AvMemContext*>(opaque);
+  if (!ctx) return -1;
+  if (whence == AVSEEK_SIZE) return static_cast<int64_t>(ctx->size);
+  int64_t new_pos = 0;
+  if (whence == SEEK_SET) new_pos = offset;
+  else if (whence == SEEK_CUR) new_pos = static_cast<int64_t>(ctx->pos) + offset;
+  else if (whence == SEEK_END) new_pos = static_cast<int64_t>(ctx->size) + offset;
+  else return -1;
+  if (new_pos < 0 || static_cast<size_t>(new_pos) > ctx->size) return -1;
+  ctx->pos = static_cast<size_t>(new_pos);
+  return new_pos;
+}
+
+bool decode_video_ffmpeg(const MediaInput& input,
+                         std::vector<RgbImage>& frames_out,
+                         std::string& err) {
+  AVFormatContext* fmt_ctx = nullptr;
+  AVIOContext* avio_ctx = nullptr;
+  AvMemContext mem_ctx{};
+
+  if (input.kind == MediaInput::Kind::VideoFile) {
+    if (avformat_open_input(&fmt_ctx, input.path_or_mime.c_str(), nullptr, nullptr) < 0) {
+      err = "FFmpeg failed to open video file: " + input.path_or_mime;
+      return false;
+    }
+  } else {
+    if (input.raw_bytes.empty()) {
+      err = "Empty video byte payload";
+      return false;
+    }
+    mem_ctx.data = input.raw_bytes.data();
+    mem_ctx.size = input.raw_bytes.size();
+    mem_ctx.pos = 0;
+    constexpr size_t kAvioBufSize = 32768;
+    auto* avio_buf = static_cast<uint8_t*>(av_malloc(kAvioBufSize));
+    if (!avio_buf) {
+      err = "av_malloc failed for AVIOContext";
+      return false;
+    }
+    avio_ctx = avio_alloc_context(avio_buf, static_cast<int>(kAvioBufSize), 0, &mem_ctx,
+                                  av_mem_read_packet, nullptr, av_mem_seek);
+    if (!avio_ctx) {
+      av_free(avio_buf);
+      err = "avio_alloc_context failed";
+      return false;
+    }
+    fmt_ctx = avformat_alloc_context();
+    fmt_ctx->pb = avio_ctx;
+    fmt_ctx->flags |= AVFMT_FLAG_CUSTOM_IO;
+    if (avformat_open_input(&fmt_ctx, nullptr, nullptr, nullptr) < 0) {
+      av_freep(&avio_ctx->buffer);
+      avio_context_free(&avio_ctx);
+      err = "FFmpeg failed to open in-memory video stream";
+      return false;
+    }
+  }
+
+  auto cleanup = [&]() {
+    if (fmt_ctx) avformat_close_input(&fmt_ctx);
+    if (avio_ctx) {
+      av_freep(&avio_ctx->buffer);
+      avio_context_free(&avio_ctx);
+    }
+  };
+
+  if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
+    cleanup();
+    err = "FFmpeg failed to find stream info";
+    return false;
+  }
+
+  int video_stream_idx = -1;
+  for (unsigned int i = 0; i < fmt_ctx->nb_streams; ++i) {
+    if (fmt_ctx->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_VIDEO) {
+      video_stream_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (video_stream_idx < 0) {
+    cleanup();
+    err = "No video stream found in media";
+    return false;
+  }
+
+  AVStream* stream = fmt_ctx->streams[video_stream_idx];
+  const AVCodec* decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+  if (!decoder) {
+    cleanup();
+    err = "Unsupported video codec";
+    return false;
+  }
+  AVCodecContext* codec_ctx = avcodec_alloc_context3(decoder);
+  if (!codec_ctx || avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0 ||
+      avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
+    if (codec_ctx) avcodec_free_context(&codec_ctx);
+    cleanup();
+    err = "Failed to open FFmpeg video decoder";
+    return false;
+  }
+
+  const double target_fps = (input.video_fps > 0.0f) ? static_cast<double>(input.video_fps) : 2.0;
+  const int32_t max_frames = (input.max_frames > 0) ? input.max_frames : 64;
+  AVRational avg_fr = av_guess_frame_rate(fmt_ctx, stream, nullptr);
+  double native_fps = (avg_fr.num > 0 && avg_fr.den > 0) ? av_q2d(avg_fr) : 24.0;
+  if (native_fps <= 0.0) native_fps = 24.0;
+  const double sample_interval_sec = 1.0 / target_fps;
+
+  SwsContext* sws = nullptr;
+  AVPacket* pkt = av_packet_alloc();
+  AVFrame* frame = av_frame_alloc();
+
+  double next_sample_sec = 0.0;
+  int64_t decoded_count = 0;
+  const double time_base = av_q2d(stream->time_base);
+
+  auto process_decoded_frame = [&]() {
+    if (static_cast<int32_t>(frames_out.size()) >= max_frames) return;
+    double ts_sec = (frame->best_effort_timestamp != AV_NOPTS_VALUE)
+                        ? static_cast<double>(frame->best_effort_timestamp) * time_base
+                        : static_cast<double>(decoded_count) / native_fps;
+    ++decoded_count;
+    if (!frames_out.empty() && ts_sec + 1e-4 < next_sample_sec) return;
+    next_sample_sec = ts_sec + sample_interval_sec;
+
+    const int32_t w = frame->width;
+    const int32_t h = frame->height;
+    if (w <= 0 || h <= 0) return;
+
+    sws = sws_getCachedContext(sws, w, h, static_cast<AVPixelFormat>(frame->format), w, h,
+                               AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws) return;
+
+    RgbImage img;
+    img.width = w;
+    img.height = h;
+    img.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
+    uint8_t* dst_data[4] = {img.rgb.data(), nullptr, nullptr, nullptr};
+    int dst_linesize[4] = {w * 3, 0, 0, 0};
+    sws_scale(sws, frame->data, frame->linesize, 0, h, dst_data, dst_linesize);
+    frames_out.push_back(std::move(img));
+  };
+
+  while (av_read_frame(fmt_ctx, pkt) >= 0 &&
+         static_cast<int32_t>(frames_out.size()) < max_frames) {
+    if (pkt->stream_index == video_stream_idx) {
+      if (avcodec_send_packet(codec_ctx, pkt) >= 0) {
+        while (avcodec_receive_frame(codec_ctx, frame) >= 0) {
+          process_decoded_frame();
+          av_frame_unref(frame);
+        }
+      }
+    }
+    av_packet_unref(pkt);
+  }
+  // Flush decoder
+  if (static_cast<int32_t>(frames_out.size()) < max_frames) {
+    avcodec_send_packet(codec_ctx, nullptr);
+    while (avcodec_receive_frame(codec_ctx, frame) >= 0) {
+      process_decoded_frame();
+      av_frame_unref(frame);
+    }
+  }
+
+  if (sws) sws_freeContext(sws);
+  av_frame_free(&frame);
+  av_packet_free(&pkt);
+  avcodec_free_context(&codec_ctx);
+  cleanup();
+
+  if (frames_out.empty()) {
+    err = "FFmpeg decoded 0 video frames";
+    return false;
+  }
+  return true;
+}
+#endif
+
+// High-quality bilinear resize (exact center-aligned coordinates matching PyTorch/PIL).
+RgbImage resize_rgb_bilinear(const RgbImage& src, int32_t dst_w, int32_t dst_h) {
+  if (src.width == dst_w && src.height == dst_h) return src;
+  RgbImage dst;
+  dst.width = dst_w;
+  dst.height = dst_h;
+  dst.rgb.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3ULL);
+
+  const float scale_y = static_cast<float>(src.height) / static_cast<float>(dst_h);
+  const float scale_x = static_cast<float>(src.width) / static_cast<float>(dst_w);
+
+  for (int32_t y = 0; y < dst_h; ++y) {
+    const float sy = std::clamp((static_cast<float>(y) + 0.5f) * scale_y - 0.5f, 0.0f,
+                                static_cast<float>(src.height - 1));
+    const int32_t y0 = static_cast<int32_t>(std::floor(sy));
+    const int32_t y1 = std::min<int32_t>(y0 + 1, src.height - 1);
+    const float wy = sy - static_cast<float>(y0);
+
+    for (int32_t x = 0; x < dst_w; ++x) {
+      const float sx = std::clamp((static_cast<float>(x) + 0.5f) * scale_x - 0.5f, 0.0f,
+                                  static_cast<float>(src.width - 1));
+      const int32_t x0 = static_cast<int32_t>(std::floor(sx));
+      const int32_t x1 = std::min<int32_t>(x0 + 1, src.width - 1);
+      const float wx = sx - static_cast<float>(x0);
+
+      const uint8_t* p00 = &src.rgb[(static_cast<size_t>(y0) * static_cast<size_t>(src.width) +
+                                     static_cast<size_t>(x0)) * 3ULL];
+      const uint8_t* p01 = &src.rgb[(static_cast<size_t>(y0) * static_cast<size_t>(src.width) +
+                                     static_cast<size_t>(x1)) * 3ULL];
+      const uint8_t* p10 = &src.rgb[(static_cast<size_t>(y1) * static_cast<size_t>(src.width) +
+                                     static_cast<size_t>(x0)) * 3ULL];
+      const uint8_t* p11 = &src.rgb[(static_cast<size_t>(y1) * static_cast<size_t>(src.width) +
+                                     static_cast<size_t>(x1)) * 3ULL];
+
+      uint8_t* out_p = &dst.rgb[(static_cast<size_t>(y) * static_cast<size_t>(dst_w) +
+                                 static_cast<size_t>(x)) * 3ULL];
+      for (int c = 0; c < 3; ++c) {
+        const float top = static_cast<float>(p00[c]) * (1.0f - wx) + static_cast<float>(p01[c]) * wx;
+        const float bot = static_cast<float>(p10[c]) * (1.0f - wx) + static_cast<float>(p11[c]) * wx;
+        const float val = top * (1.0f - wy) + bot * wy;
+        out_p[c] = static_cast<uint8_t>(std::clamp(std::lround(val), 0L, 255L));
+      }
+    }
+  }
+  return dst;
+}
+
+// Convert resized temporal frames [num_frames, H, W, 3] into Qwen4 spatial-merge-ordered BF16
+// patches: [grid_t * grid_h * grid_w, C * temporal_patch * patch * patch].
+void patchify_frames_bf16(const std::vector<RgbImage>& frames,
+                          const VisionConfig& cfg,
+                          std::vector<uint16_t>& out_patches,
+                          int32_t& out_grid_t,
+                          int32_t& out_grid_h,
+                          int32_t& out_grid_w) {
+  const int32_t tp = std::max<int32_t>(1, cfg.temporal_patch_size);
+  const int32_t ps = std::max<int32_t>(1, cfg.patch_size);
+  const int32_t ms = std::max<int32_t>(1, cfg.spatial_merge_size);
+  const int32_t H = frames[0].height;
+  const int32_t W = frames[0].width;
+
+  const int32_t num_frames = static_cast<int32_t>(frames.size());
+  out_grid_t = (num_frames + tp - 1) / tp;
+  out_grid_h = H / ps;
+  out_grid_w = W / ps;
+
+  const int32_t mh = out_grid_h / ms;
+  const int32_t mw = out_grid_w / ms;
+  const size_t patch_dim = static_cast<size_t>(cfg.in_channels) * static_cast<size_t>(tp) *
+                           static_cast<size_t>(ps) * static_cast<size_t>(ps);
+  const size_t num_patches =
+      static_cast<size_t>(out_grid_t) * static_cast<size_t>(out_grid_h) * static_cast<size_t>(out_grid_w);
+
+  const size_t old_size = out_patches.size();
+  out_patches.resize(old_size + num_patches * patch_dim);
+  uint16_t* dst = out_patches.data() + old_size;
+
+  const float inv255 = 1.0f / 255.0f;
+  const float inv_std[3] = {1.0f / cfg.norm_std[0], 1.0f / cfg.norm_std[1], 1.0f / cfg.norm_std[2]};
+
+  // Exact Qwen2VL/Qwen3VL/Qwen4VL spatial-merge patch ordering:
+  // (grid_t, grid_h/ms, grid_w/ms, ms, ms, C, tp, ps, ps)
+  size_t patch_idx = 0;
+  for (int32_t gt = 0; gt < out_grid_t; ++gt) {
+    for (int32_t bh = 0; bh < mh; ++bh) {
+      for (int32_t bw = 0; bw < mw; ++bw) {
+        for (int32_t sh = 0; sh < ms; ++sh) {
+          for (int32_t sw = 0; sw < ms; ++sw) {
+            const int32_t y_base = (bh * ms + sh) * ps;
+            const int32_t x_base = (bw * ms + sw) * ps;
+            uint16_t* p_out = dst + patch_idx * patch_dim;
+            size_t k = 0;
+            for (int32_t c = 0; c < 3; ++c) {
+              const float mean_c = cfg.norm_mean[static_cast<size_t>(c)];
+              const float istd_c = inv_std[static_cast<size_t>(c)];
+              for (int32_t dt = 0; dt < tp; ++dt) {
+                const int32_t f_idx = std::min<int32_t>(gt * tp + dt, num_frames - 1);
+                const auto& rgb = frames[static_cast<size_t>(f_idx)].rgb;
+                for (int32_t py = 0; py < ps; ++py) {
+                  const size_t row_off =
+                      static_cast<size_t>(y_base + py) * static_cast<size_t>(W);
+                  for (int32_t px = 0; px < ps; ++px) {
+                    const uint8_t pix = rgb[(row_off + static_cast<size_t>(x_base + px)) * 3ULL +
+                                            static_cast<size_t>(c)];
+                    const float norm = (static_cast<float>(pix) * inv255 - mean_c) * istd_c;
+                    p_out[k++] = float_to_bf16(norm);
+                  }
+                }
+              }
+            }
+            ++patch_idx;
+          }
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
+
+struct VisionPreprocessor::Impl {
+  VisionConfig cfg;
+  PinnedHostPool* pinned_pool = nullptr;
+  PinnedHostPool::Allocation last_patch_alloc;
+
+  void release_buffer() {
+    if (pinned_pool && last_patch_alloc.host_ptr) {
+      pinned_pool->free(last_patch_alloc.host_ptr);
+      last_patch_alloc = {};
+    }
+  }
+};
 
 VisionPreprocessor::VisionPreprocessor() = default;
 VisionPreprocessor::~VisionPreprocessor() { shutdown(); }
 
-Status VisionPreprocessor::init(const VisionConfig&, PinnedHostPool&) {
+Status VisionPreprocessor::init(const VisionConfig& vision_cfg, PinnedHostPool& pinned_pool) {
+  shutdown();
   impl_ = std::make_unique<Impl>();
+  impl_->cfg = vision_cfg;
+  impl_->pinned_pool = &pinned_pool;
   return Status::ok();
 }
 
-void VisionPreprocessor::shutdown() { impl_.reset(); }
+void VisionPreprocessor::shutdown() {
+  if (impl_) {
+    impl_->release_buffer();
+    impl_.reset();
+  }
+}
 
-Status VisionPreprocessor::preprocess(const std::vector<MediaInput>&, PreparedVisionBatch&) {
-  return Status::error("VisionPreprocessor not yet implemented (owned by @runtime-host)");
+Status VisionPreprocessor::preprocess(const std::vector<MediaInput>& inputs,
+                                      PreparedVisionBatch& out) {
+  if (!impl_) return Status::error("VisionPreprocessor not initialized");
+  const auto t0 = std::chrono::steady_clock::now();
+
+  out = PreparedVisionBatch{};
+  out.cu_seqlens.push_back(0);
+  if (inputs.empty()) return Status::ok();
+
+  const auto& cfg = impl_->cfg;
+  const int32_t factor = cfg.patch_size * cfg.spatial_merge_size;  // 32
+  const int32_t merge_area = cfg.spatial_merge_size * cfg.spatial_merge_size;  // 4
+  const int32_t patch_dim =
+      cfg.in_channels * cfg.temporal_patch_size * cfg.patch_size * cfg.patch_size;  // 1536
+
+  std::vector<uint16_t> all_patches;
+  int32_t running_patches = 0;
+
+  for (const auto& item : inputs) {
+    std::vector<RgbImage> frames;
+    std::string err;
+
+    if (item.kind == MediaInput::Kind::ImageBytes || item.kind == MediaInput::Kind::ImageFile) {
+      std::vector<uint8_t> file_buf;
+      const std::vector<uint8_t>* payload = &item.raw_bytes;
+      if (item.kind == MediaInput::Kind::ImageFile) {
+        if (!read_file_bytes(item.path_or_mime, file_buf, err)) {
+          return Status::error(err);
+        }
+        payload = &file_buf;
+      }
+      RgbImage img;
+      if (!decode_image_bytes(*payload, img, err)) {
+        return Status::error(err);
+      }
+      const auto [rh, rw] =
+          qwen4_smart_resize(img.height, img.width, factor, cfg.image_min_pixels, cfg.image_max_pixels);
+      RgbImage resized = resize_rgb_bilinear(img, rw, rh);
+      // Duplicate single image frame to temporal_patch_size (2) frames for Conv3d(2, 16, 16).
+      frames.push_back(resized);
+      for (int32_t dup = 1; dup < cfg.temporal_patch_size; ++dup) {
+        frames.push_back(resized);
+      }
+    } else {
+      // Video input (FFmpeg 7.1 2fps paired frames)
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+      if (!decode_video_ffmpeg(item, frames, err)) {
+        return Status::error(err);
+      }
+#else
+      return Status::error("Video decoding requires FFmpeg (AIT_ENABLE_FFMPEG=ON)");
+#endif
+      // Pad odd frame count to multiple of temporal_patch_size by repeating last frame.
+      while (static_cast<int32_t>(frames.size()) % cfg.temporal_patch_size != 0) {
+        frames.push_back(frames.back());
+      }
+      const int64_t n_frames = static_cast<int64_t>(frames.size());
+      const int64_t per_frame_max = std::max<int64_t>(
+          static_cast<int64_t>(factor) * factor, cfg.video_max_pixels / std::max<int64_t>(1, n_frames));
+      const int64_t per_frame_min = std::max<int64_t>(
+          static_cast<int64_t>(factor) * factor, cfg.video_min_pixels / std::max<int64_t>(1, n_frames));
+      const auto [rh, rw] =
+          qwen4_smart_resize(frames[0].height, frames[0].width, factor, per_frame_min, per_frame_max);
+      for (auto& f : frames) {
+        f = resize_rgb_bilinear(f, rw, rh);
+      }
+    }
+
+    int32_t gt = 0, gh = 0, gw = 0;
+    patchify_frames_bf16(frames, cfg, all_patches, gt, gh, gw);
+    out.grid_thw.push_back(gt);
+    out.grid_thw.push_back(gh);
+    out.grid_thw.push_back(gw);
+
+    const int32_t frame_seqlen = gh * gw;
+    for (int32_t t = 0; t < gt; ++t) {
+      running_patches += frame_seqlen;
+      out.cu_seqlens.push_back(running_patches);
+    }
+    if (frame_seqlen > out.max_seqlen) out.max_seqlen = frame_seqlen;
+    out.total_llm_visual_tokens += (gt * gh * gw) / merge_area;
+  }
+
+  // Copy packed BF16 patches into Tier-1 Pinned Host RAM for fast PCIe 4.0 H2D DMA.
+  impl_->release_buffer();
+  const size_t total_bytes = all_patches.size() * sizeof(uint16_t);
+  if (total_bytes > 0) {
+    Status st = impl_->pinned_pool->allocate(total_bytes, false, "vision_patches",
+                                             impl_->last_patch_alloc);
+    if (!st) return st;
+    std::memcpy(impl_->last_patch_alloc.host_ptr, all_patches.data(), total_bytes);
+    out.patches_bf16 = TensorView::make_contiguous(
+        impl_->last_patch_alloc.host_ptr, {running_patches, patch_dim}, DType::BF16,
+        MemorySpace::PinnedHost, -1);
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  out.decode_preproc_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+  return Status::ok();
 }
 
 }  // namespace ait::host
