@@ -10,14 +10,26 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 All measurements below were captured live against the real **105.84 GiB `Qwen/Qwen4-35B-A3B`** BF16 checkpoint packed into `/data/models/Qwen4-35B-A3B-q4pack` with **0 expert offloading, 0 routing skips, full 40L Decode/MTP CUDA Graphs ON, and deterministic Split-K MoE reduction**.
 
-### Decode Throughput & Numerical Parity
+### Decode Throughput & Numerical Parity (`B=1` Single-Chat, `--max-batch-size 4`)
 
 | Profile & Mode | Decode TPS | TTFT (short) | Peak VRAM / GPU (of `11.65 GiB`) | Numerical Fidelity |
 | --- | ---: | ---: | ---: | --- |
 | `--profile speed --mtp-steps 0` (`fp4-vram`) | **87.5 tok/s** | 54.4 ms | `10,938 MiB` (`10.68 GiB`) | 100% bit-exact multi-run (`630/630`) |
-| `--profile speed --mtp-steps 3` (`fp4-vram`) | **118.3 – 153.6 tok/s** | 55.3 ms | `10,938 MiB` (`10.68 GiB`) | 100% bit-exact multi-run (`611/611`) |
+| `--profile speed --mtp-steps 3` (`fp4-vram`) | **125.0 – 153.6 tok/s** | 55.3 – 69.7 ms | `11,058 MiB` (`10.80 GiB`) | 100% bit-exact multi-run (`611/611`) |
 | `--profile fidelity --mtp-steps 0` (`fp8-tiered`) | **80.9 tok/s** | 120.9 ms | `11,166 MiB` (`10.90 GiB`) | **VERBATIM HF BF16 Golden match** |
-| `--profile fidelity --mtp-steps 3` (`fp8-tiered`) | **119.6 tok/s** (+84% vs pre-perf) | 77.6 ms | `11,166 MiB` (`10.90 GiB`) | **VERBATIM HF BF16 Golden match** |
+| `--profile fidelity --mtp-steps 3` (`fp8-tiered`) | **110.0 – 119.6 tok/s** | 77.6 ms | `11,166 MiB` (`10.90 GiB`) | **VERBATIM HF BF16 Golden match** |
+
+### 4-Way Continuous Batching (`--max-batch-size 4`, Shared 256K Paged KV Pool, CUDA Graphs ON)
+
+All 4 concurrent slots share ONE `65,536`-block (`256K`-token) paged QSA KV + FP8 Indexer pool (**0 extra KV/Indexer VRAM**, only `+92 MiB/GPU` idle for 4-slot DeltaNet/PLE states). `B=1` keeps full `256K` + `MTP K=3` + CUDA Graph; `B=2..4` runs true simultaneous dual-GPU batched decode with per-`B` CUDA Graphs and interleaved chunked prefill:
+
+| Concurrency (`--profile speed`) | Simultaneous Overlap | Per-Chat TTFT | Per-Chat Decode TPS | Aggregate Decode TPS (Wall / Steady) | Peak VRAM / GPU | Isolation & Stability |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| **1-Way** (`B=1`, `MTP K=3`) | — | `65.6 – 69.7 ms` | **125.0 – 145.5 tok/s** | **125.0 – 145.5 tok/s** | `10.40 – 10.80 GiB` | Full 256K (`140.7 tok/s`), `✓ GRAPH ON` |
+| **2-Way Concurrent** (`2 × 200` tok) | **`2,005.5 ms`** | `64.9 – 145.3 ms` | **95.6 – 99.1 tok/s** | **191.4 / 198.2 tok/s** | `10.81 GiB` | 0 cross-chat leakage, `✓ GRAPH ON` |
+| **4-Way Concurrent** (`4 × 200` tok, EN/ZH/Rust/JA) | **`3,121.9 ms`** | `84.7 – 290.3 ms` | **59.8 – 62.4 tok/s** | **235.6 / 248.6 tok/s** (`250.2` peak) | **`10.83 GiB`** (`< 11.15`) | 0 cross-chat leakage, `GPU ≤66°C/57°C` |
+| **6-Way Oversubscription** (`6 × 128` tok) | 4 active + 2 queued | clean FIFO | 4-slot parallel | `active_batch_size=4`, `queued_requests > 0` | `10.83 GiB` | **6/6 HTTP 200**, zero OOM/drops |
+| **Interleaved 5.2K Prefill** (mid-decode) | active chat emits 9 tok during 3.67s prefill | `median_gap=475 ms` | continuous stream | zero multi-second stall | `10.83 GiB` | Exact recall (`INTERLEAVE-4K-7712`) |
 
 ### 256K Context Needle-in-a-Haystack & Persistent NVMe Radix Cache (`--profile speed --mtp-steps 3`)
 
@@ -128,7 +140,7 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
 - **Live SSE Telemetry Stream**: `http://192.168.121.3:8080/api/telemetry/stream`
 
 ```bash
-# Speed profile (118-153 tok/s with MTP K=3, 256K FP4-VRAM KV)
+# Speed profile (125-153 tok/s B=1 with MTP K=3; up to 248.6 agg tok/s across 4 concurrent chats, shared 256K FP4-VRAM KV)
 /opt/another-inference-tool/repo/build/ait-server \
   --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
   --webui-dist /opt/another-inference-tool/repo/web/dist \
@@ -138,10 +150,11 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
   --engram-mode ram-fp8 \
   --kv-mode fp4-vram \
   --mtp-steps 3 \
+  --max-batch-size 4 \
   --host 0.0.0.0 \
   --port 8080
 
-# High-Fidelity profile (119.6 tok/s with MTP K=3, W8A16 dense, FP8 Tiered 256K KV, VERBATIM BF16 parity)
+# High-Fidelity profile (110-119.6 tok/s with MTP K=3, W8A16 dense, FP8 Tiered 256K KV, VERBATIM BF16 parity)
 /opt/another-inference-tool/repo/build/ait-server \
   --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
   --webui-dist /opt/another-inference-tool/repo/web/dist \
@@ -151,6 +164,7 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
   --engram-mode ram-fp8 \
   --kv-mode fp8-tiered \
   --mtp-steps 3 \
+  --max-batch-size 4 \
   --host 0.0.0.0 \
   --port 8080
 ```
