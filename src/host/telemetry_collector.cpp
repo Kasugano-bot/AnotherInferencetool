@@ -539,6 +539,8 @@ Status TelemetryCollector::start(const ModelConfig& model_cfg, const RuntimeConf
   impl_->snap.engine.engram_mode = engram_mode_name(rt_cfg.engram_mode);
   impl_->snap.engine.mtp_steps = rt_cfg.mtp_steps;
   impl_->snap.engine.max_context = rt_cfg.max_context;
+  impl_->snap.engine.max_batch_size = rt_cfg.max_batch_size;
+  impl_->snap.engine.active_batch_size = 0;
   impl_->snap.engine.p2p_enabled = rt_cfg.enable_p2p;
   impl_->snap.engine.transport = rt_cfg.enable_p2p ? "p2p" : "pinned_wc";
   impl_->snap.gpus[0].id = rt_cfg.gpu_ids[0];

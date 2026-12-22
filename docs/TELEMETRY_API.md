@@ -39,6 +39,8 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
     "engram_mode": "ram-fp8",
     "mtp_steps": 3,
     "max_context": 262144,
+    "max_batch_size": 4,
+    "active_batch_size": 1,
     "p2p_enabled": false,
     "transport": "pinned_wc",
     "cuda_graph_active": true,
@@ -143,6 +145,8 @@ Returns a single `TelemetrySnapshot` JSON object matching `ait::telemetry_to_jso
   "inference": {
     "decode_tps": 384.2,
     "raw_tps_no_mtp": 202.5,
+    "aggregate_decode_tps": 384.2,
+    "per_slot_decode_tps": 384.2,
     "prefill_tps": 9140.0,
     "last_ttft_ms": 224.0,
     "avg_ttft_ms": 310.5,

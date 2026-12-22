@@ -184,9 +184,11 @@ struct RuntimeConfig {
   bool kv_mode_explicit = false;
   bool engram_mode_explicit = false;
 
+  static constexpr uint32_t kMaxSupportedBatchSize = 4;
+
   uint32_t mtp_steps = 3;
   uint32_t prefill_chunk_size = 2048;
-  uint32_t max_batch_size = 4;
+  uint32_t max_batch_size = 4;  // Concurrent continuous-batching slots (clamped 1..4)
 
   // Tier 0 (VRAM per GPU — verified usable cap on RTX 3060 is 11.65 GiB, target < 11.1 GiB!)
   uint64_t gpu_arena_bytes_per_gpu = 512ULL * 1024 * 1024;

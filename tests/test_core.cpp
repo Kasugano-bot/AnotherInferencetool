@@ -79,9 +79,39 @@ void test_config_cli_and_vram_budget() {
   CHECK(rt1.kv_mode == ait::KvMode::Fp4Vram);
   CHECK(rt1.engram_mode == ait::EngramMode::RamFp8);
   CHECK(rt1.mtp_steps == 3);
+  CHECK(rt1.max_batch_size == 4);
   const auto b1 = ait::estimate_vram_budget(mc, rt1);
   CHECK(!b1.exceeds_usable_vram);
   CHECK(b1.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
+
+  // --max-batch-size flag: valid 1..4, clamping (0 -> 1, 8 -> 4), and per-slot VRAM accounting
+  {
+    const char* argv_b1[] = {"ait-server", "--profile", "speed", "--max-batch-size", "1"};
+    ait::RuntimeConfig rt_b1;
+    CHECK(ait::parse_cli_args(5, const_cast<char**>(argv_b1), rt_b1, err));
+    CHECK(rt_b1.max_batch_size == 1);
+    const auto est_b1 = ait::estimate_vram_budget(mc, rt_b1);
+    CHECK(!est_b1.exceeds_usable_vram);
+    // 3 extra slots add ~93-95 MiB/GPU (~0.091 GiB) with ZERO extra KV/Indexer VRAM!
+    const double delta_gib = b1.total_per_gpu_gib - est_b1.total_per_gpu_gib;
+    CHECK(delta_gib > 0.08 && delta_gib < 0.12);
+    CHECK(std::abs(b1.kv_vram_gib - est_b1.kv_vram_gib) < 1e-9);
+    CHECK(std::abs(b1.qsa_indexer_gib - est_b1.qsa_indexer_gib) < 1e-9);
+
+    const char* argv_hi[] = {"ait-server", "--max-batch-size", "8"};
+    ait::RuntimeConfig rt_hi;
+    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv_hi), rt_hi, err));
+    CHECK(rt_hi.max_batch_size == 4);
+
+    const char* argv_lo[] = {"ait-server", "--max-batch-size", "0"};
+    ait::RuntimeConfig rt_lo;
+    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv_lo), rt_lo, err));
+    CHECK(rt_lo.max_batch_size == 1);
+
+    const char* argv_bad[] = {"ait-server", "--max-batch-size", "abc"};
+    ait::RuntimeConfig rt_bad;
+    CHECK(!ait::parse_cli_args(3, const_cast<char**>(argv_bad), rt_bad, err));
+  }
 
   // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB) + --radix-cache-dir alias
   const char* argv2[] = {"ait-server", "--profile", "fidelity", "--engram-mode", "nvme-bf16",
@@ -297,9 +327,13 @@ void test_telemetry_json_schema() {
   snap.timestamp_ms = 1797943200123LL;
   snap.engine.ready = true;
   snap.engine.transport = "pinned_wc";
+  snap.engine.max_batch_size = 4;
+  snap.engine.active_batch_size = 3;
   snap.gpus[0].id = 0;
   snap.gpus[1].id = 1;
   snap.inference.decode_tps = 384.2;
+  snap.inference.aggregate_decode_tps = 290.4;
+  snap.inference.per_slot_decode_tps = 96.8;
   snap.inference.allreduce_avg_us = 3.09;
 
   const std::string js = ait::telemetry_to_json_string(snap);
@@ -308,7 +342,11 @@ void test_telemetry_json_schema() {
   CHECK(ait::parse_json(js, parsed, err));
   CHECK(parsed.find("gpus")->as_array().size() == 2);
   CHECK(parsed.find("engine")->find("transport")->as_string() == "pinned_wc");
+  CHECK(parsed.find("engine")->find("max_batch_size")->as_int() == 4);
+  CHECK(parsed.find("engine")->find("active_batch_size")->as_int() == 3);
   CHECK(std::abs(parsed.find("inference")->find("allreduce_avg_us")->as_double() - 3.09) < 1e-6);
+  CHECK(std::abs(parsed.find("inference")->find("aggregate_decode_tps")->as_double() - 290.4) < 1e-6);
+  CHECK(std::abs(parsed.find("inference")->find("per_slot_decode_tps")->as_double() - 96.8) < 1e-6);
 }
 
 }  // namespace
