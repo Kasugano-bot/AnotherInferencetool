@@ -21,9 +21,11 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -349,10 +351,12 @@ struct ServerContext {
   host::VisionPreprocessor vision_preproc;
   std::string webui_dir;
 
+  std::mutex preproc_mu;
   std::mutex bench_mu;
   std::unordered_map<std::string, BenchmarkResult> benchmarks;
   std::string active_bench_id;
   std::atomic<uint64_t> req_seq{1};
+  std::atomic<int32_t> active_bench_jobs{0};
 
   void handle_client(int cfd) {
     HttpRequest req;
@@ -375,6 +379,10 @@ struct ServerContext {
       j["model"] = snap.engine.model_id;
       j["profile"] = snap.engine.profile;
       j["ready"] = runner->is_ready();
+      j["max_batch_size"] = snap.engine.max_batch_size;
+      j["active_batch_size"] = snap.engine.active_batch_size;
+      j["active_requests"] = snap.engine.active_requests;
+      j["queued_requests"] = snap.engine.queued_requests;
       j["uptime_sec"] = snap.engine.uptime_sec;
       send_json(cfd, 200, j);
       ::close(cfd);
@@ -422,7 +430,13 @@ struct ServerContext {
               "event: benchmark\ndata: " + benchmark_result_to_json_string(bcopy) + "\n\n";
           if (!send_str(cfd, bframe)) break;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(interval_ms));
+        // Sleep in short slices so shutdown wakes SSE connections promptly (<= 25ms)
+        uint32_t slept = 0;
+        while (slept < interval_ms && !g_shutdown_requested.load()) {
+          const uint32_t step = std::min<uint32_t>(25U, interval_ms - slept);
+          std::this_thread::sleep_for(std::chrono::milliseconds(step));
+          slept += step;
+        }
       }
       ::close(cfd);
       return;
@@ -470,12 +484,16 @@ struct ServerContext {
         active_bench_id = run_id;
       }
 
+      active_bench_jobs.fetch_add(1);
       std::thread([this, run_id, breq]() {
         BenchmarkResult res;
         res.run_id = run_id;
         runner->run_benchmark(breq, res);
-        std::lock_guard<std::mutex> lock(bench_mu);
-        benchmarks[run_id] = std::move(res);
+        {
+          std::lock_guard<std::mutex> lock(bench_mu);
+          benchmarks[run_id] = std::move(res);
+        }
+        active_bench_jobs.fetch_sub(1);
       }).detach();
 
       JsonValue ack = JsonValue::object();
@@ -645,7 +663,11 @@ struct ServerContext {
     vexp.spatial_merge_size = runner->model_config().vision.spatial_merge_size;
     if (!greq.media_inputs.empty()) {
       host::PreparedVisionBatch vbatch;
-      Status vst = vision_preproc.preprocess(greq.media_inputs, vbatch);
+      Status vst;
+      {
+        std::lock_guard<std::mutex> lock(preproc_mu);
+        vst = vision_preproc.preprocess(greq.media_inputs, vbatch);
+      }
       if (!vst) {
         send_error_json(cfd, 400, "Multimodal preprocessing failed: " + vst.message);
         return;
@@ -950,14 +972,41 @@ int run_http_server(const RuntimeConfig& cfg,
   }
   g_listen_fd.store(lfd);
 
+  constexpr size_t kHttpWorkerThreads = 24;
   std::cout << "[ait-server] Listening on http://" << cfg.host << ":" << cfg.port
             << " (profile=" << profile_name(cfg.profile)
             << ", kv=" << kv_mode_name(cfg.kv_mode)
             << ", engram=" << engram_mode_name(cfg.engram_mode)
             << ", mtp=" << cfg.mtp_steps
+            << ", max_batch=" << cfg.max_batch_size
+            << ", http_workers=" << kHttpWorkerThreads
             << ", ready=" << (runner.is_ready() ? "true" : "false(standby)")
             << ", webui=" << (ctx.webui_dir.empty() ? "none" : ctx.webui_dir) << ")\n"
             << std::flush;
+
+  // Fixed high-concurrency HTTP/SSE worker pool (24 threads: supports 4 streaming SSE chats +
+  // queued chats #5..12 + multiple /api/telemetry/stream WebUI tabs + health/metrics with zero starvation).
+  std::mutex pool_mu;
+  std::condition_variable pool_cv;
+  std::deque<int> conn_queue;
+  bool pool_stop = false;
+  std::vector<std::thread> workers;
+  workers.reserve(kHttpWorkerThreads);
+  for (size_t i = 0; i < kHttpWorkerThreads; ++i) {
+    workers.emplace_back([&]() {
+      while (true) {
+        int cfd = -1;
+        {
+          std::unique_lock<std::mutex> lock(pool_mu);
+          pool_cv.wait(lock, [&]() { return pool_stop || !conn_queue.empty(); });
+          if (pool_stop && conn_queue.empty()) break;
+          cfd = conn_queue.front();
+          conn_queue.pop_front();
+        }
+        ctx.handle_client(cfd);
+      }
+    });
+  }
 
   while (!g_shutdown_requested.load()) {
     sockaddr_in caddr{};
@@ -969,7 +1018,27 @@ int run_http_server(const RuntimeConfig& cfg,
     }
     int nodelay = 1;
     ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
-    std::thread([&ctx, cfd]() { ctx.handle_client(cfd); }).detach();
+    {
+      std::lock_guard<std::mutex> lock(pool_mu);
+      conn_queue.push_back(cfd);
+    }
+    pool_cv.notify_one();
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(pool_mu);
+    pool_stop = true;
+    while (!conn_queue.empty()) {
+      ::close(conn_queue.front());
+      conn_queue.pop_front();
+    }
+  }
+  pool_cv.notify_all();
+  for (auto& w : workers) {
+    if (w.joinable()) w.join();
+  }
+  while (ctx.active_bench_jobs.load() > 0) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 
   int fd = g_listen_fd.exchange(-1);

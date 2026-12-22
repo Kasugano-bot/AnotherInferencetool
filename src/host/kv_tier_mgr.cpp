@@ -136,6 +136,21 @@ struct LayerHotLru {
     block_to_slot[static_cast<size_t>(logical_block)] = slot;
     push_front(slot);
   }
+
+  bool release_block(int32_t block_id) {
+    if (block_id < 0 || block_id >= max_blocks) return false;
+    const int32_t slot = block_to_slot[static_cast<size_t>(block_id)];
+    if (slot < 0) return false;
+    unlink(slot);
+    block_to_slot[static_cast<size_t>(block_id)] = -1;
+    slot_to_block[static_cast<size_t>(slot)] = -1;
+    free_slots.push_back(slot);
+    return true;
+  }
+
+  bool is_empty() const {
+    return static_cast<int32_t>(free_slots.size()) == num_hot_slots;
+  }
 };
 
 struct KvTierState {
@@ -145,6 +160,7 @@ struct KvTierState {
 
   bool is_tiered = false;
   int32_t num_qsa_layers = 10;
+  int32_t max_slots = 4;
   int32_t max_blocks = 65536;
   size_t block_bytes_per_tensor = 0;  // K or V bytes per single logical block per GPU
   size_t scale_bytes_per_block = 0;   // K or V scale bytes per single logical block per GPU
@@ -160,7 +176,9 @@ struct KvTierState {
     PinnedHostPool::Allocation cold_v;
     PinnedHostPool::Allocation cold_k_scales;
     PinnedHostPool::Allocation cold_v_scales;
-    PinnedHostPool::Allocation h_block_table;  // Pinned shadow copy [max_blocks] int32_t
+    PinnedHostPool::Allocation h_block_table;  // Pinned shadow copy [max_slots * max_blocks] int32_t
+    std::vector<int32_t> phys_owner_slot;      // [max_blocks] -> owning slot_id (or -1)
+    std::vector<int32_t> phys_owner_logical;   // [max_blocks] -> owning logical_blk (or -1)
     uint64_t evictions_this_seq = 0;
   };
 
@@ -241,7 +259,8 @@ struct KvTierState {
 
     const size_t tensor_bytes = static_cast<size_t>(max_blocks) * block_bytes_per_tensor;
     const size_t scale_bytes = static_cast<size_t>(max_blocks) * scale_bytes_per_block;
-    const size_t bt_bytes = static_cast<size_t>(max_blocks) * sizeof(int32_t);
+    const size_t bt_bytes =
+        static_cast<size_t>(max_slots) * static_cast<size_t>(max_blocks) * sizeof(int32_t);
     const std::string prefix = "kv_cold_g" + std::to_string(gpu_idx) + "_l" + std::to_string(layer_idx);
 
     auto cleanup = [&]() {
@@ -347,6 +366,8 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   const int32_t base_qsa = std::max<int32_t>(1, impl_->model_cfg.num_qsa_layers());
   const int32_t mtp_qsa = (impl_->model_cfg.num_nextn_predict_layers > 0) ? 1 : 0;
   impl_->num_qsa_layers = base_qsa + mtp_qsa;
+  impl_->max_slots = static_cast<int32_t>(
+      std::clamp<uint32_t>(rt_cfg.max_batch_size, 1u, RuntimeConfig::kMaxSupportedBatchSize));
   const int32_t blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
   impl_->max_blocks = static_cast<int32_t>((rt_cfg.max_context + static_cast<uint32_t>(blk_sz) - 1) /
                                            static_cast<uint32_t>(blk_sz));
@@ -372,8 +393,10 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   for (int g = 0; g < 2; ++g) {
     impl_->layers[static_cast<size_t>(g)].resize(static_cast<size_t>(impl_->num_qsa_layers));
     for (int l = 0; l < impl_->num_qsa_layers; ++l) {
-      impl_->layers[static_cast<size_t>(g)][static_cast<size_t>(l)].lru.init(
-          impl_->max_blocks, impl_->hot_slots_per_layer);
+      auto& layer = impl_->layers[static_cast<size_t>(g)][static_cast<size_t>(l)];
+      layer.lru.init(impl_->max_blocks, impl_->hot_slots_per_layer);
+      layer.phys_owner_slot.assign(static_cast<size_t>(impl_->max_blocks), -1);
+      layer.phys_owner_logical.assign(static_cast<size_t>(impl_->max_blocks), -1);
     }
   }
 
@@ -504,10 +527,13 @@ void KvTierManager::reset_sequence(int32_t) {
   for (int g = 0; g < 2; ++g) {
     for (auto& layer : impl_->layers[static_cast<size_t>(g)]) {
       layer.lru.reset();
+      std::fill(layer.phys_owner_slot.begin(), layer.phys_owner_slot.end(), -1);
+      std::fill(layer.phys_owner_logical.begin(), layer.phys_owner_logical.end(), -1);
       layer.evictions_this_seq = 0;
       if (layer.h_block_table.host_ptr) {
         std::memset(layer.h_block_table.host_ptr, 0xFF,
-                    static_cast<size_t>(impl_->max_blocks) * sizeof(int32_t));
+                    static_cast<size_t>(impl_->max_slots) *
+                        static_cast<size_t>(impl_->max_blocks) * sizeof(int32_t));
       }
     }
   }
@@ -865,6 +891,384 @@ Status kv_tier_restore_from_block_table(KvTierManager& mgr,
   return kv_tier_archive_blocks_with_scales(mgr, gpu_id, qsa_layer_idx, 0, slots, d_hot_k_pool,
                                             d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
                                             copy_stream);
+}
+
+// ===========================================================================
+// Multi-Slot Continuous Batching Paged Tiered KV Helpers (B = 1..4)
+// ===========================================================================
+
+Status kv_tier_prepare_write_slots_paged(KvTierManager& mgr,
+                                         int32_t gpu_id,
+                                         int32_t qsa_layer_idx,
+                                         const KvPagedBlockRef* refs,
+                                         int32_t num_refs,
+                                         int32_t* d_all_block_tables,
+                                         int32_t max_blocks_per_slot,
+                                         void* d_hot_k_pool,
+                                         void* d_hot_v_pool,
+                                         void* d_hot_k_scales,
+                                         void* d_hot_v_scales,
+                                         void* compute_stream,
+                                         std::vector<int32_t>& out_hot_slots,
+                                         bool& out_any_evicted) {
+  out_hot_slots.clear();
+  out_any_evicted = false;
+  if (num_refs <= 0 || !refs) return Status::ok();
+
+  KvTierState* s = lookup_state(mgr);
+  if (!s) return Status::error("kv_tier_prepare_write_slots_paged: KvTierManager not initialized");
+  if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
+    return Status::error("kv_tier_prepare_write_slots_paged: invalid gpu_id or qsa_layer_idx");
+  }
+
+  out_hot_slots.resize(static_cast<size_t>(num_refs), -1);
+  if (!s->is_tiered) {
+    for (int32_t i = 0; i < num_refs; ++i) {
+      out_hot_slots[static_cast<size_t>(i)] = refs[i].idx_phys_blk;
+    }
+    return Status::ok();
+  }
+
+  std::lock_guard<std::mutex> lock(s->mu);
+  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
+  if (!st) return st;
+
+  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
+  const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
+  const int32_t stride = (max_blocks_per_slot > 0) ? max_blocks_per_slot : s->max_blocks;
+
+  struct PatchEntry {
+    int32_t slot_id;
+    int32_t logical_blk;
+    int32_t hot_slot;  // -1 for eviction
+  };
+  std::vector<PatchEntry> patches;
+  patches.reserve(static_cast<size_t>(num_refs) * 2ULL);
+  std::array<bool, RuntimeConfig::kMaxSupportedBatchSize> dirty_slots = {false, false, false, false};
+
+  for (int32_t i = 0; i < num_refs; ++i) {
+    const auto& r = refs[i];
+    if (r.slot_id < 0 || r.slot_id >= s->max_slots || r.logical_blk < 0 ||
+        r.logical_blk >= stride || r.idx_phys_blk < 0 || r.idx_phys_blk >= s->max_blocks) {
+      return Status::error("kv_tier_prepare_write_slots_paged: block ref out of bounds");
+    }
+
+    const int64_t flat_idx = static_cast<int64_t>(r.slot_id) * stride + r.logical_blk;
+    const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(r.idx_phys_blk)];
+    if (existing >= 0) {
+      layer.lru.touch(existing);
+      out_hot_slots[static_cast<size_t>(i)] = existing;
+      layer.phys_owner_slot[static_cast<size_t>(r.idx_phys_blk)] = r.slot_id;
+      layer.phys_owner_logical[static_cast<size_t>(r.idx_phys_blk)] = r.logical_blk;
+      if (h_bt[flat_idx] != existing) {
+        h_bt[flat_idx] = existing;
+        dirty_slots[static_cast<size_t>(r.slot_id)] = true;
+        patches.push_back({r.slot_id, r.logical_blk, existing});
+      }
+      continue;
+    }
+
+    int32_t evicted_phys = -1;
+    const int32_t hot_slot = layer.lru.acquire_slot(r.idx_phys_blk, evicted_phys);
+    out_hot_slots[static_cast<size_t>(i)] = hot_slot;
+    if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
+      const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
+      const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
+      if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
+        const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
+        h_bt[ev_flat] = -1;
+        dirty_slots[static_cast<size_t>(ev_s)] = true;
+        patches.push_back({ev_s, ev_lb, -1});
+      }
+      layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
+      layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
+      ++s->evictions;
+      ++layer.evictions_this_seq;
+      out_any_evicted = true;
+    }
+
+    layer.phys_owner_slot[static_cast<size_t>(r.idx_phys_blk)] = r.slot_id;
+    layer.phys_owner_logical[static_cast<size_t>(r.idx_phys_blk)] = r.logical_blk;
+    h_bt[flat_idx] = hot_slot;
+    dirty_slots[static_cast<size_t>(r.slot_id)] = true;
+    patches.push_back({r.slot_id, r.logical_blk, hot_slot});
+
+    // If appending into an already-started partial block previously evicted to cold RAM,
+    // restore its earlier tokens & scales before qsa_kv_append writes the new token!
+    if (r.is_partial && layer.evictions_this_seq > 0) {
+      st = s->copy_cold_block_to_hot(layer, r.idx_phys_blk, hot_slot, d_hot_k_pool, d_hot_v_pool,
+                                     d_hot_k_scales, d_hot_v_scales, compute_stream);
+      if (!st) return st;
+    }
+  }
+
+  if (patches.empty() || !d_all_block_tables) return Status::ok();
+
+  if (patches.size() <= 48) {
+    for (const auto& p : patches) {
+      const int64_t off = static_cast<int64_t>(p.slot_id) * stride + p.logical_blk;
+      const void* src_val = (p.hot_slot < 0) ? s->k_neg_one.host_ptr : (slot_ids + p.hot_slot);
+      st = cuda_memcpy_async(d_all_block_tables + off, src_val, sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
+      if (!st) return st;
+    }
+    return Status::ok();
+  }
+
+  // Bulk path (e.g. large chunked prefill): sync full shadow row for each dirty slot (race-free pinned h_bt!).
+  for (int32_t sl = 0; sl < s->max_slots; ++sl) {
+    if (!dirty_slots[static_cast<size_t>(sl)]) continue;
+    const int64_t row_off = static_cast<int64_t>(sl) * stride;
+    st = cuda_memcpy_async(d_all_block_tables + row_off, h_bt + row_off,
+                           static_cast<size_t>(stride) * sizeof(int32_t),
+                           MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
+    if (!st) return st;
+  }
+  return Status::ok();
+}
+
+Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
+                                    int32_t gpu_id,
+                                    int32_t qsa_layer_idx,
+                                    const int32_t* idx_phys_blks,
+                                    const int32_t* hot_slots,
+                                    int32_t num_blocks,
+                                    const void* d_hot_k_pool,
+                                    const void* d_hot_v_pool,
+                                    const void* d_hot_k_scales,
+                                    const void* d_hot_v_scales,
+                                    void* copy_stream) {
+  if (num_blocks <= 0 || !idx_phys_blks || !hot_slots) return Status::ok();
+  KvTierState* s = lookup_state(mgr);
+  if (!s) return Status::error("kv_tier_archive_blocks_paged: KvTierManager not initialized");
+  if (!s->is_tiered) return Status::ok();
+  if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
+    return Status::error("kv_tier_archive_blocks_paged: invalid gpu_id or qsa_layer_idx");
+  }
+
+  std::lock_guard<std::mutex> lock(s->mu);
+  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
+  if (!st) return st;
+
+  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  int32_t i = 0;
+  while (i < num_blocks) {
+    const int32_t phys0 = idx_phys_blks[i];
+    const int32_t slot0 = hot_slots[i];
+    if (phys0 < 0 || phys0 >= s->max_blocks || slot0 < 0 || slot0 >= s->hot_slots_per_layer) {
+      ++i;
+      continue;
+    }
+    int32_t run = 1;
+    while (i + run < num_blocks && idx_phys_blks[i + run] == phys0 + run &&
+           hot_slots[i + run] == slot0 + run) {
+      ++run;
+    }
+    const size_t cold_off = static_cast<size_t>(phys0) * s->block_bytes_per_tensor;
+    const size_t hot_off = static_cast<size_t>(slot0) * s->block_bytes_per_tensor;
+    const size_t nbytes = static_cast<size_t>(run) * s->block_bytes_per_tensor;
+
+    if (d_hot_k_pool) {
+      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k.host_ptr) + cold_off,
+                             static_cast<const uint8_t*>(d_hot_k_pool) + hot_off,
+                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+      if (!st) return st;
+    }
+    if (d_hot_v_pool) {
+      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v.host_ptr) + cold_off,
+                             static_cast<const uint8_t*>(d_hot_v_pool) + hot_off,
+                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+      if (!st) return st;
+    }
+    if (s->scale_bytes_per_block > 0) {
+      const size_t sc_cold_off = static_cast<size_t>(phys0) * s->scale_bytes_per_block;
+      const size_t sc_hot_off = static_cast<size_t>(slot0) * s->scale_bytes_per_block;
+      const size_t sc_bytes = static_cast<size_t>(run) * s->scale_bytes_per_block;
+      if (d_hot_k_scales && layer.cold_k_scales.host_ptr) {
+        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k_scales.host_ptr) + sc_cold_off,
+                               static_cast<const uint8_t*>(d_hot_k_scales) + sc_hot_off,
+                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+        if (!st) return st;
+      }
+      if (d_hot_v_scales && layer.cold_v_scales.host_ptr) {
+        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v_scales.host_ptr) + sc_cold_off,
+                               static_cast<const uint8_t*>(d_hot_v_scales) + sc_hot_off,
+                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+        if (!st) return st;
+      }
+    }
+    i += run;
+  }
+  return Status::ok();
+}
+
+Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
+                                    int32_t gpu_id,
+                                    int32_t qsa_layer_idx,
+                                    const KvPagedBlockRef* misses,
+                                    int32_t num_misses,
+                                    const int32_t* h_protected_idx_phys,
+                                    int32_t num_protected,
+                                    int32_t* d_all_block_tables,
+                                    int32_t max_blocks_per_slot,
+                                    void* d_hot_k_pool,
+                                    void* d_hot_v_pool,
+                                    void* d_hot_k_scales,
+                                    void* d_hot_v_scales,
+                                    void* copy_stream) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s) return Status::error("kv_tier_resolve_misses_paged: KvTierManager not initialized");
+  if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
+    return Status::error("kv_tier_resolve_misses_paged: invalid gpu_id or qsa_layer_idx");
+  }
+
+  std::lock_guard<std::mutex> lock(s->mu);
+  const int32_t budget_blocks = s->model_cfg.qsa_top_k_blocks;
+  if (num_misses <= 0 || !misses || !s->is_tiered) {
+    s->total_block_lookups += static_cast<uint64_t>(budget_blocks);
+    s->hot_hits += static_cast<uint64_t>(budget_blocks);
+    return Status::ok();
+  }
+
+  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
+  if (!st) return st;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
+  const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
+  const int32_t stride = (max_blocks_per_slot > 0) ? max_blocks_per_slot : s->max_blocks;
+
+  // Pin/touch ALL active slots' protected blocks FIRST so resolving one slot's cold miss
+  // NEVER evicts any active slot's hot blocks needed in the same attention step!
+  if (h_protected_idx_phys && num_protected > 0) {
+    for (int32_t i = 0; i < num_protected; ++i) {
+      const int32_t pid = h_protected_idx_phys[i];
+      if (pid >= 0 && pid < s->max_blocks) {
+        const int32_t pslot = layer.lru.block_to_slot[static_cast<size_t>(pid)];
+        if (pslot >= 0) layer.lru.touch(pslot);
+      }
+    }
+  }
+
+  uint64_t fetched_now = 0;
+  for (int32_t i = 0; i < num_misses; ++i) {
+    const auto& m = misses[i];
+    if (m.slot_id < 0 || m.slot_id >= s->max_slots || m.logical_blk < 0 ||
+        m.logical_blk >= stride || m.idx_phys_blk < 0 || m.idx_phys_blk >= s->max_blocks) {
+      continue;
+    }
+
+    const int64_t flat_idx = static_cast<int64_t>(m.slot_id) * stride + m.logical_blk;
+    const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(m.idx_phys_blk)];
+    if (existing >= 0) {
+      layer.lru.touch(existing);
+      if (h_bt[flat_idx] != existing) {
+        h_bt[flat_idx] = existing;
+        if (d_all_block_tables) {
+          st = cuda_memcpy_async(d_all_block_tables + flat_idx, slot_ids + existing,
+                                 sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
+                                 copy_stream);
+          if (!st) return st;
+        }
+      }
+      continue;
+    }
+
+    int32_t evicted_phys = -1;
+    const int32_t hot_slot = layer.lru.acquire_slot(m.idx_phys_blk, evicted_phys);
+    if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
+      const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
+      const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
+      if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
+        const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
+        h_bt[ev_flat] = -1;
+        if (d_all_block_tables) {
+          st = cuda_memcpy_async(d_all_block_tables + ev_flat, s->k_neg_one.host_ptr,
+                                 sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
+                                 copy_stream);
+          if (!st) return st;
+        }
+      }
+      layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
+      layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
+      ++s->evictions;
+      ++layer.evictions_this_seq;
+    }
+
+    layer.phys_owner_slot[static_cast<size_t>(m.idx_phys_blk)] = m.slot_id;
+    layer.phys_owner_logical[static_cast<size_t>(m.idx_phys_blk)] = m.logical_blk;
+    h_bt[flat_idx] = hot_slot;
+
+    st = s->copy_cold_block_to_hot(layer, m.idx_phys_blk, hot_slot, d_hot_k_pool, d_hot_v_pool,
+                                   d_hot_k_scales, d_hot_v_scales, copy_stream);
+    if (!st) return st;
+
+    if (d_all_block_tables) {
+      st = cuda_memcpy_async(d_all_block_tables + flat_idx, slot_ids + hot_slot, sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::PinnedHost, copy_stream);
+      if (!st) return st;
+    }
+    ++fetched_now;
+  }
+
+  const auto t1 = std::chrono::steady_clock::now();
+  const double fetch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+  const uint64_t step_total =
+      std::max<uint64_t>(static_cast<uint64_t>(budget_blocks), fetched_now);
+  s->total_block_lookups += step_total;
+  s->hot_hits += (step_total - fetched_now);
+  s->cold_fetches += fetched_now;
+  if (fetched_now > 0) {
+    s->total_miss_fetch_us += fetch_us;
+  }
+  return Status::ok();
+}
+
+void kv_tier_release_phys_blocks(KvTierManager& mgr,
+                                 int32_t gpu_id,
+                                 int32_t qsa_layer_idx,
+                                 const int32_t* idx_phys_blks,
+                                 int32_t num_blocks) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s || !s->is_tiered || !idx_phys_blks || num_blocks <= 0) return;
+  if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) return;
+
+  std::lock_guard<std::mutex> lock(s->mu);
+  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
+
+  for (int32_t i = 0; i < num_blocks; ++i) {
+    const int32_t pid = idx_phys_blks[i];
+    if (pid < 0 || pid >= s->max_blocks) continue;
+    const int32_t own_s = layer.phys_owner_slot[static_cast<size_t>(pid)];
+    const int32_t own_lb = layer.phys_owner_logical[static_cast<size_t>(pid)];
+    if (h_bt && own_s >= 0 && own_s < s->max_slots && own_lb >= 0 && own_lb < s->max_blocks) {
+      h_bt[static_cast<int64_t>(own_s) * s->max_blocks + own_lb] = -1;
+    }
+    layer.phys_owner_slot[static_cast<size_t>(pid)] = -1;
+    layer.phys_owner_logical[static_cast<size_t>(pid)] = -1;
+    layer.lru.release_block(pid);
+  }
+  if (layer.lru.is_empty()) {
+    layer.evictions_this_seq = 0;
+  }
+}
+
+int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
+                             int32_t gpu_id,
+                             int32_t qsa_layer_idx,
+                             int32_t idx_phys_blk) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s || gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
+    return -1;
+  }
+  if (idx_phys_blk < 0 || idx_phys_blk >= s->max_blocks) return -1;
+  if (!s->is_tiered) return idx_phys_blk;
+  std::lock_guard<std::mutex> lock(s->mu);
+  return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]
+      .lru.block_to_slot[static_cast<size_t>(idx_phys_blk)];
 }
 
 }  // namespace ait::host

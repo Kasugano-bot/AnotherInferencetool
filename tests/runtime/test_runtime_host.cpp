@@ -16,6 +16,7 @@
 #include <iostream>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "ait/config.h"
@@ -25,8 +26,10 @@
 #include "ait/runtime.h"
 #include "ait/telemetry.h"
 #include "ait/tensor.h"
+#include "engram_ext.h"
 #include "kv_tier_ext.h"
 #include "mrope_utils.h"
+#include "paged_block_allocator.h"
 #include "telemetry_ext.h"
 #include "tokenizer.h"
 
@@ -216,6 +219,25 @@ void test_engram_ram_fp8_and_nvme_bf16() {
     CHECK(std::abs(bf16_to_f32(out[8 * 128]) - exp_h8) < 1e-2f);
     CHECK(table.stats().total_lookups == 32);
     CHECK(table.stats().cache_hit_rate == 1.0);
+
+    // Batched B=4 RAM-FP8 lookup (sync + async) must match single-slot lookups bit-for-bit!
+    const ait::host::EngramBatchedTokenWindow wins[4] = {
+        {mc.eos_token_id, mc.eos_token_id, 10},  // slot 0: pos 0 of ctx
+        {mc.eos_token_id, 10, 20},               // slot 1: pos 1 of ctx
+        {20, mc.eos_token_id, 30},               // slot 2: pos 3 of ctx (EOS reset -> prev2=EOS!)
+        {mc.eos_token_id, 30, 40},               // slot 3: pos 4 of ctx
+    };
+    std::vector<uint16_t> b_sync(4 * 2048, 0), b_async(4 * 2048, 0);
+    CHECK(ait::host::engram_lookup_batched_sync(table, wins, 4, b_sync.data()).is_ok());
+    const uint64_t bt =
+        ait::host::engram_prefetch_batched_async(table, wins, 4, b_async.data());
+    CHECK(bt > 0 && table.wait_ready(bt).is_ok());
+    CHECK(b_sync == b_async);
+    // Slot 2 matches out[0..2047] (pos 3), Slot 3 matches out[2048..4095] (pos 4)!
+    for (size_t d = 0; d < 2048; ++d) {
+      CHECK(b_sync[2 * 2048 + d] == out[d]);
+      CHECK(b_sync[3 * 2048 + d] == out[2048 + d]);
+    }
     table.shutdown();
   }
 
@@ -240,6 +262,27 @@ void test_engram_ram_fp8_and_nvme_bf16() {
     CHECK(table.wait_ready(t2).is_ok());
     CHECK(table.stats().nvme_reads == nvme_reads_first);
     CHECK(table.stats().ram_cache_hits >= 16);
+
+    // Batched B=4 NVMe-BF16 lookup (1 batched io_uring submit across all 4 slots!)
+    const ait::host::EngramBatchedTokenWindow wins[4] = {
+        {mc.eos_token_id, mc.eos_token_id, 10},
+        {mc.eos_token_id, 10, 20},
+        {20, mc.eos_token_id, 30},  // EOS reset -> matches `out`
+        {mc.eos_token_id, 30, 40},
+    };
+    std::vector<uint16_t> b_nvme(4 * 2048, 0);
+    const uint64_t bt =
+        ait::host::engram_prefetch_batched_async(table, wins, 4, b_nvme.data());
+    CHECK(bt > 0 && table.wait_ready(bt).is_ok());
+    for (size_t d = 0; d < 2048; ++d) {
+      CHECK(b_nvme[2 * 2048 + d] == out[d]);
+    }
+    std::vector<uint16_t> ref_p4(2048, 0);
+    uint64_t t4 = table.prefetch_async(ctx.data(), static_cast<int32_t>(ctx.size()), 4, 1, ref_p4.data());
+    CHECK(table.wait_ready(t4).is_ok());
+    for (size_t d = 0; d < 2048; ++d) {
+      CHECK(b_nvme[3 * 2048 + d] == ref_p4[d]);
+    }
     table.shutdown();
   }
 
@@ -410,6 +453,277 @@ void test_kv_tier_manager() {
   copy_stream.destroy();
   gpu_arena.release();
   std::cout << "[PASS] KvTierManager (pre-alloc + 11 QSA layers + K/V & scales cold restore)\n";
+}
+
+// ---------------------------------------------------------------------------
+// 2b. SharedPagedBlockAllocator (Full 256K B=1, 4-Slot Dynamic Reuse & Queuing)
+// ---------------------------------------------------------------------------
+void test_shared_paged_block_allocator() {
+  constexpr int32_t kTotalBlocks = 65536;  // 256K tokens / 4 tokens per block
+  ait::host::SharedPagedBlockAllocator alloc;
+  alloc.init(4, kTotalBlocks);
+  CHECK(alloc.max_slots() == 4);
+  CHECK(alloc.total_blocks() == kTotalBlocks);
+  CHECK(alloc.free_blocks() == kTotalBlocks);
+  CHECK(alloc.allocated_total() == 0);
+
+  // 1. Single-slot B=1 can allocate ALL 65,536 blocks (full 256K) with identity mapping!
+  CHECK(alloc.can_admit(kTotalBlocks, /*active_slots=*/0));
+  CHECK(!alloc.can_admit(kTotalBlocks + 1, /*active_slots=*/0));
+  int32_t first_new = -1, new_cnt = -1;
+  CHECK(alloc.ensure_blocks(0, kTotalBlocks, first_new, new_cnt));
+  CHECK(first_new == 0 && new_cnt == kTotalBlocks);
+  CHECK(alloc.free_blocks() == 0 && alloc.allocated_total() == kTotalBlocks);
+  CHECK(alloc.slot_blocks(0) == kTotalBlocks);
+  CHECK(alloc.get_phys(0, 0) == 0);
+  CHECK(alloc.get_phys(0, 1024) == 1024);
+  CHECK(alloc.get_phys(0, kTotalBlocks - 1) == kTotalBlocks - 1);
+
+  // Idempotent ensure_blocks + transactional rejection when pool exhausted
+  CHECK(alloc.ensure_blocks(0, kTotalBlocks, first_new, new_cnt));
+  CHECK(new_cnt == 0);
+  CHECK(!alloc.ensure_blocks(1, 1, first_new, new_cnt));
+  CHECK(alloc.slot_blocks(1) == 0 && alloc.free_blocks() == 0);
+
+  // Free slot 0 -> all 65,536 blocks returned + O(1) defragmentation reset
+  std::vector<int32_t> freed;
+  alloc.free_slot(0, &freed);
+  CHECK(static_cast<int32_t>(freed.size()) == kTotalBlocks);
+  CHECK(alloc.free_blocks() == kTotalBlocks && alloc.allocated_total() == 0);
+  CHECK(alloc.slot_blocks(0) == 0 && alloc.get_phys(0, 0) == -1);
+
+  // 2. 4-slot concurrent alloc/free + non-contiguous physical reuse with zero duplicates
+  CHECK(alloc.ensure_blocks(0, 100, first_new, new_cnt) && new_cnt == 100);
+  CHECK(alloc.ensure_blocks(1, 200, first_new, new_cnt) && new_cnt == 200);
+  CHECK(alloc.ensure_blocks(2, 150, first_new, new_cnt) && new_cnt == 150);
+  CHECK(alloc.ensure_blocks(3, 250, first_new, new_cnt) && new_cnt == 250);
+  CHECK(alloc.allocated_total() == 700 && alloc.free_blocks() == kTotalBlocks - 700);
+
+  auto verify_all_unique = [&]() {
+    std::unordered_set<int32_t> seen;
+    int32_t total = 0;
+    for (int32_t s = 0; s < 4; ++s) {
+      for (int32_t lb = 0; lb < alloc.slot_blocks(s); ++lb) {
+        const int32_t p = alloc.get_phys(s, lb);
+        CHECK(p >= 0 && p < kTotalBlocks);
+        CHECK(seen.insert(p).second);  // No duplicate physical block across active slots!
+        ++total;
+      }
+    }
+    CHECK(total == alloc.allocated_total());
+  };
+  verify_all_unique();
+
+  // Free slots 1 and 2 (350 blocks recycled), then allocate 400 into slot 1 (350 recycled + 50 fresh)
+  alloc.free_slot(1, &freed);
+  CHECK(freed.size() == 200);
+  alloc.free_slot(2, &freed);
+  CHECK(freed.size() == 150);
+  CHECK(alloc.allocated_total() == 350);
+
+  CHECK(alloc.ensure_blocks(1, 400, first_new, new_cnt) && first_new == 0 && new_cnt == 400);
+  CHECK(alloc.allocated_total() == 750);
+  verify_all_unique();
+  int32_t min_p = kTotalBlocks, max_p = -1;
+  for (int32_t lb = 0; lb < 400; ++lb) {
+    min_p = std::min(min_p, alloc.get_phys(1, lb));
+    max_p = std::max(max_p, alloc.get_phys(1, lb));
+  }
+  CHECK(min_p < 700 && max_p >= 700);  // Verified non-contiguous reuse + fresh growth!
+
+  // Grow slot 0 from 100 -> 130 without disturbing [0..99]
+  const int32_t saved_s0_lb42 = alloc.get_phys(0, 42);
+  CHECK(alloc.ensure_blocks(0, 130, first_new, new_cnt) && first_new == 100 && new_cnt == 30);
+  CHECK(alloc.get_phys(0, 42) == saved_s0_lb42);
+  verify_all_unique();
+
+  // 3. Exhaustion & 64-block headroom queuing gate when peers are active
+  const int32_t fill_s2 = alloc.free_blocks() - 100;  // Leave exactly 100 blocks free
+  CHECK(alloc.ensure_blocks(2, fill_s2, first_new, new_cnt));
+  CHECK(alloc.free_blocks() == 100);
+  CHECK(alloc.can_admit(36, /*active_slots=*/3, /*headroom=*/64));   // 36 + 64 == 100 -> admit
+  CHECK(!alloc.can_admit(37, /*active_slots=*/3, /*headroom=*/64));  // 37 + 64 > 100 -> queue!
+
+  // Transactional failure leaves slot 3 and free_blocks untouched!
+  const int32_t s3_before = alloc.slot_blocks(3);
+  CHECK(!alloc.ensure_blocks(3, s3_before + 101, first_new, new_cnt));
+  CHECK(alloc.slot_blocks(3) == s3_before && alloc.free_blocks() == 100);
+
+  // Free all 4 slots -> O(1) defragmentation restores identity 0..7 for next B=1 run!
+  for (int32_t s = 0; s < 4; ++s) alloc.free_slot(s);
+  CHECK(alloc.allocated_total() == 0 && alloc.free_blocks() == kTotalBlocks);
+  CHECK(alloc.ensure_blocks(2, 8, first_new, new_cnt));
+  for (int32_t lb = 0; lb < 8; ++lb) CHECK(alloc.get_phys(2, lb) == lb);
+  std::cout << "[PASS] SharedPagedBlockAllocator (256K B=1 + 4-slot reuse + headroom queuing)\n";
+}
+
+// ---------------------------------------------------------------------------
+// 2c. Multi-Slot Paged KvTierManager (4 Concurrent Slots + Cross-Slot Pinning)
+// ---------------------------------------------------------------------------
+void test_kv_tier_manager_multislot() {
+  constexpr int32_t kMaxSlots = 4;
+  constexpr int32_t kMaxBlocks = 1024;
+  constexpr int32_t kHotSlots = 32;
+
+  ait::ModelConfig mc;
+  mc.ensure_default_layer_types();
+  ait::RuntimeConfig rt;
+  rt.kv_mode = ait::KvMode::Fp8Tiered;
+  rt.max_context = kMaxBlocks * 4;
+  rt.max_batch_size = kMaxSlots;
+  rt.hot_kv_bytes_per_gpu = 11ULL * static_cast<uint64_t>(kHotSlots) * 2064ULL;
+
+  ait::PinnedHostPool pool;
+  ait::host::KvTierManager mgr;
+  CHECK(mgr.init(mc, rt, pool).is_ok());
+
+  ait::DeviceArena gpu_arena;
+  CHECK(gpu_arena.init(0, 4ULL * 1024 * 1024).is_ok());
+  ait::CudaStream stream;
+  CHECK(stream.create(0, false).is_ok());
+
+  void* d_all_bt = gpu_arena.alloc(static_cast<size_t>(kMaxSlots * kMaxBlocks) * sizeof(int32_t), 256);
+  void* d_hot_k = gpu_arena.alloc(static_cast<size_t>(kHotSlots) * 1024, 256);
+  void* d_hot_v = gpu_arena.alloc(static_cast<size_t>(kHotSlots) * 1024, 256);
+  void* d_hot_ks = gpu_arena.alloc(static_cast<size_t>(kHotSlots) * 8, 256);
+  void* d_hot_vs = gpu_arena.alloc(static_cast<size_t>(kHotSlots) * 8, 256);
+  CHECK(d_all_bt && d_hot_k && d_hot_v && d_hot_ks && d_hot_vs);
+
+  std::vector<int32_t> h_all_bt(static_cast<size_t>(kMaxSlots * kMaxBlocks), -1);
+  CHECK(ait::cuda_memcpy_async(d_all_bt, h_all_bt.data(), h_all_bt.size() * sizeof(int32_t),
+                               ait::MemorySpace::Device, ait::MemorySpace::Host,
+                               stream.native_handle())
+            .is_ok());
+
+  // Allocate fragmented physical IDs across 4 slots (16 + 10 + 10 + 10 = 46 > 32 hot slots!)
+  ait::host::SharedPagedBlockAllocator alloc;
+  alloc.init(kMaxSlots, kMaxBlocks);
+  int32_t f0 = 0, c0 = 0;
+  CHECK(alloc.ensure_blocks(0, 16, f0, c0));
+  CHECK(alloc.ensure_blocks(1, 10, f0, c0));
+  CHECK(alloc.ensure_blocks(2, 10, f0, c0));
+  CHECK(alloc.ensure_blocks(3, 10, f0, c0));
+  // Create fragmentation by freeing & reallocating slot 1
+  alloc.free_slot(1);
+  CHECK(alloc.ensure_blocks(1, 10, f0, c0));
+
+  const int32_t counts[4] = {16, 10, 10, 10};
+  for (int32_t s = 0; s < 4; ++s) {
+    for (int32_t lb = 0; lb < counts[s]; ++lb) {
+      const int32_t phys = alloc.get_phys(s, lb);
+      ait::host::KvPagedBlockRef ref{s, lb, phys, false};
+      std::vector<int32_t> hot_slots;
+      bool evicted = false;
+      CHECK(ait::host::kv_tier_prepare_write_slots_paged(
+                mgr, 0, 0, &ref, 1, static_cast<int32_t*>(d_all_bt), kMaxBlocks, d_hot_k, d_hot_v,
+                d_hot_ks, d_hot_vs, stream.native_handle(), hot_slots, evicted)
+                .is_ok());
+      CHECK(hot_slots.size() == 1 && hot_slots[0] >= 0);
+
+      std::vector<uint8_t> bk(1024, static_cast<uint8_t>((phys * 7 + 3) & 0xFF));
+      std::vector<uint8_t> bv(1024, static_cast<uint8_t>((phys * 11 + 5) & 0xFF));
+      uint16_t bks[4] = {static_cast<uint16_t>(0x3C00 + phys), static_cast<uint16_t>(0x3C01 + phys),
+                         static_cast<uint16_t>(0x3C02 + phys), static_cast<uint16_t>(0x3C03 + phys)};
+      uint16_t bvs[4] = {static_cast<uint16_t>(0x4000 + phys), static_cast<uint16_t>(0x4001 + phys),
+                         static_cast<uint16_t>(0x4002 + phys), static_cast<uint16_t>(0x4003 + phys)};
+      CHECK(ait::cuda_memcpy_async(
+                static_cast<uint8_t*>(d_hot_k) + static_cast<size_t>(hot_slots[0]) * 1024,
+                bk.data(), 1024, ait::MemorySpace::Device, ait::MemorySpace::Host,
+                stream.native_handle())
+                .is_ok());
+      CHECK(ait::cuda_memcpy_async(
+                static_cast<uint8_t*>(d_hot_v) + static_cast<size_t>(hot_slots[0]) * 1024,
+                bv.data(), 1024, ait::MemorySpace::Device, ait::MemorySpace::Host,
+                stream.native_handle())
+                .is_ok());
+      CHECK(ait::cuda_memcpy_async(
+                static_cast<uint8_t*>(d_hot_ks) + static_cast<size_t>(hot_slots[0]) * 8, bks, 8,
+                ait::MemorySpace::Device, ait::MemorySpace::Host, stream.native_handle())
+                .is_ok());
+      CHECK(ait::cuda_memcpy_async(
+                static_cast<uint8_t*>(d_hot_vs) + static_cast<size_t>(hot_slots[0]) * 8, bvs, 8,
+                ait::MemorySpace::Device, ait::MemorySpace::Host, stream.native_handle())
+                .is_ok());
+      CHECK(ait::host::kv_tier_archive_blocks_paged(mgr, 0, 0, &phys, hot_slots.data(), 1, d_hot_k,
+                                                    d_hot_v, d_hot_ks, d_hot_vs,
+                                                    stream.native_handle())
+                .is_ok());
+    }
+  }
+  CHECK(stream.synchronize().is_ok());
+  CHECK(ait::host::kv_tier_has_evictions(mgr, 0, 0));
+
+  // Slot 0's earliest block (lb=0) must be cold (-1), while slots 1..3's recent blocks are hot!
+  const int32_t s0_lb0_phys = alloc.get_phys(0, 0);
+  CHECK(ait::host::kv_tier_get_hot_slot(mgr, 0, 0, s0_lb0_phys) == -1);
+
+  // Collect ALL currently hot blocks of slots 1, 2, 3 as protected blocks (<= 30 < 32)
+  std::vector<int32_t> protected_phys;
+  for (int32_t s = 1; s < 4; ++s) {
+    for (int32_t lb = 0; lb < counts[s]; ++lb) {
+      const int32_t p = alloc.get_phys(s, lb);
+      if (ait::host::kv_tier_get_hot_slot(mgr, 0, 0, p) >= 0) protected_phys.push_back(p);
+    }
+  }
+  CHECK(protected_phys.size() == 30);
+
+  // Resolve slot 0's cold miss (lb=0) -> MUST NOT evict ANY of slots 1..3's 30 protected blocks!
+  ait::host::KvPagedBlockRef miss{0, 0, s0_lb0_phys, false};
+  CHECK(ait::host::kv_tier_resolve_misses_paged(
+            mgr, 0, 0, &miss, 1, protected_phys.data(), static_cast<int32_t>(protected_phys.size()),
+            static_cast<int32_t*>(d_all_bt), kMaxBlocks, d_hot_k, d_hot_v, d_hot_ks, d_hot_vs,
+            stream.native_handle())
+            .is_ok());
+
+  std::vector<uint8_t> out_k(static_cast<size_t>(kHotSlots) * 1024, 0);
+  std::vector<uint8_t> out_v(static_cast<size_t>(kHotSlots) * 1024, 0);
+  std::vector<uint16_t> out_ks(static_cast<size_t>(kHotSlots) * 4, 0);
+  std::vector<uint16_t> out_vs(static_cast<size_t>(kHotSlots) * 4, 0);
+  CHECK(ait::cuda_memcpy_async(h_all_bt.data(), d_all_bt, h_all_bt.size() * sizeof(int32_t),
+                               ait::MemorySpace::Host, ait::MemorySpace::Device,
+                               stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_k.data(), d_hot_k, out_k.size(), ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_v.data(), d_hot_v, out_v.size(), ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_ks.data(), d_hot_ks, out_ks.size() * 2, ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_vs.data(), d_hot_vs, out_vs.size() * 2, ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, stream.native_handle())
+            .is_ok());
+  CHECK(stream.synchronize().is_ok());
+
+  const int32_t restored_slot = h_all_bt[0];
+  CHECK(restored_slot >= 0 && restored_slot < kHotSlots);
+  CHECK(out_k[static_cast<size_t>(restored_slot) * 1024] ==
+        static_cast<uint8_t>((s0_lb0_phys * 7 + 3) & 0xFF));
+  CHECK(out_v[static_cast<size_t>(restored_slot) * 1024] ==
+        static_cast<uint8_t>((s0_lb0_phys * 11 + 5) & 0xFF));
+  CHECK(out_ks[static_cast<size_t>(restored_slot) * 4 + 3] ==
+        static_cast<uint16_t>(0x3C03 + s0_lb0_phys));
+  CHECK(out_vs[static_cast<size_t>(restored_slot) * 4 + 3] ==
+        static_cast<uint16_t>(0x4003 + s0_lb0_phys));
+  for (int32_t p : protected_phys) {
+    CHECK(ait::host::kv_tier_get_hot_slot(mgr, 0, 0, p) >= 0);
+  }
+
+  // Releasing all 4 slots' physical blocks must reset evictions_this_seq -> false (re-enables CUDA Graphs!)
+  for (int32_t s = 0; s < 4; ++s) {
+    std::vector<int32_t> freed_phys;
+    alloc.free_slot(s, &freed_phys);
+    ait::host::kv_tier_release_phys_blocks(mgr, 0, 0, freed_phys.data(),
+                                           static_cast<int32_t>(freed_phys.size()));
+  }
+  CHECK(!ait::host::kv_tier_has_evictions(mgr, 0, 0));
+
+  mgr.shutdown();
+  stream.destroy();
+  gpu_arena.release();
+  std::cout << "[PASS] KvTierManager multi-slot paged (4 slots + cross-slot protection + release)\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -739,13 +1053,20 @@ void test_telemetry_and_http_server() {
   // Spin up HTTP/SSE server in background thread
   std::thread srv_thread([&]() { ait::server::run_http_server(cfg, runner, telemetry); });
 
-  // 1. GET /health
+  // 1. GET /health (verify batching fields)
   {
     std::string r = http_get_local(cfg.port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r.find("200 OK") != std::string::npos);
     CHECK(r.find("\"status\":\"ok\"") != std::string::npos);
+    const size_t pos = r.find("\r\n\r\n");
+    CHECK(pos != std::string::npos);
+    ait::JsonValue hj;
+    std::string err;
+    CHECK(ait::parse_json(r.substr(pos + 4), hj, err));
+    CHECK(hj.contains("max_batch_size") && hj.find("max_batch_size")->as_int() == 4);
+    CHECK(hj.contains("active_batch_size") && hj.find("active_batch_size")->as_int() == 0);
   }
-  // 2. GET /api/telemetry (verify canonical + extended hardware fields!)
+  // 2. GET /api/telemetry (verify canonical + extended hardware + continuous-batching fields!)
   {
     std::string r = http_get_local(cfg.port, "GET /api/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r.find("200 OK") != std::string::npos);
@@ -756,6 +1077,12 @@ void test_telemetry_and_http_server() {
     CHECK(ait::parse_json(r.substr(pos + 4), j, err));
     CHECK(j.contains("engine") && j.contains("gpus") && j.contains("host") &&
           j.contains("inference") && j.contains("tiers"));
+    const auto* eng = j.find("engine");
+    const auto* inf = j.find("inference");
+    CHECK(eng && eng->contains("max_batch_size") && eng->find("max_batch_size")->as_int() == 4);
+    CHECK(eng->contains("active_batch_size") && eng->find("active_batch_size")->as_int() == 0);
+    CHECK(eng->contains("active_requests") && eng->contains("queued_requests"));
+    CHECK(inf && inf->contains("aggregate_decode_tps") && inf->contains("per_slot_decode_tps"));
     CHECK(j.find("gpus")->as_array().size() == 2);
     CHECK(j.find("gpus")->as_array()[0].contains("pstate"));
     CHECK(j.find("host")->contains("cpu_threads_util_pct"));
@@ -861,6 +1188,104 @@ void test_telemetry_and_http_server() {
     CHECK(!st_over);
     CHECK(st_over.message.find("max_context") != std::string::npos);
   }
+  // 10. 16-Way Concurrent HTTP/SSE Multiplexing (8 SSE telemetry + 4 concurrent chat + 4 JSON polls)
+  //     Verifies the 24-worker pool never starves or deadlocks under 4-slot streaming + WebUI!
+  {
+    constexpr int kNumSse = 8;
+    std::atomic<int> sse_connected{0};
+    std::atomic<bool> sse_release{false};
+    std::atomic<int> sse_ok{0};
+    std::vector<std::thread> sse_threads;
+    for (int i = 0; i < kNumSse; ++i) {
+      sse_threads.emplace_back([&]() {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(cfg.port);
+        ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+          ::close(fd);
+          return;
+        }
+        const std::string req =
+            "GET /api/telemetry/stream?interval_ms=80 HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        (void)::send(fd, req.data(), req.size(), 0);
+        timeval tv{};
+        tv.tv_sec = 3;
+        tv.tv_usec = 0;
+        ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        std::string resp;
+        char buf[4096];
+        bool signalled = false;
+        while (!sse_release.load() || !signalled) {
+          ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+          if (n <= 0) break;
+          resp.append(buf, static_cast<size_t>(n));
+          if (!signalled && resp.find("event: telemetry") != std::string::npos) {
+            signalled = true;
+            sse_connected.fetch_add(1);
+          }
+          if (signalled && sse_release.load()) break;
+        }
+        ::close(fd);
+        if (resp.find("text/event-stream") != std::string::npos &&
+            resp.find("\"max_batch_size\":4") != std::string::npos &&
+            resp.find("\"aggregate_decode_tps\"") != std::string::npos) {
+          sse_ok.fetch_add(1);
+        }
+      });
+    }
+
+    // Wait until all 8 SSE telemetry streams are actively open & streaming
+    for (int w = 0; w < 100 && sse_connected.load() < kNumSse; ++w) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    CHECK(sse_connected.load() == kNumSse);
+
+    // Fire 4 concurrent /v1/chat/completions + 4 concurrent JSON requests while 8 SSE streams held!
+    std::atomic<int> chat_concurrent_ok{0};
+    std::atomic<int> json_ok{0};
+    std::vector<std::thread> burst_threads;
+    for (int i = 0; i < 4; ++i) {
+      burst_threads.emplace_back([&, i]() {
+        ait::JsonValue body = ait::JsonValue::object();
+        body["model"] = "Qwen/Qwen4-35B-A3B";
+        body["stream"] = true;
+        body["max_tokens"] = 8;
+        ait::JsonValue msgs = ait::JsonValue::array();
+        ait::JsonValue u = ait::JsonValue::object();
+        u["role"] = "user";
+        u["content"] = "Concurrent chat slot " + std::to_string(i);
+        msgs.push_back(std::move(u));
+        body["messages"] = std::move(msgs);
+        const std::string body_str = body.dump();
+        const std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                "Content-Type: application/json\r\nContent-Length: " +
+                                std::to_string(body_str.size()) + "\r\n\r\n" + body_str;
+        std::string r = http_get_local(cfg.port, req);
+        // In standby mode (no weights loaded), concurrent requests tokenize cleanly and return 503
+        if (r.find("503 Service Unavailable") != std::string::npos &&
+            r.find("standby mode") != std::string::npos) {
+          chat_concurrent_ok.fetch_add(1);
+        }
+      });
+      burst_threads.emplace_back([&, i]() {
+        const std::string path = (i % 2 == 0) ? "/api/telemetry" : "/health";
+        std::string r = http_get_local(cfg.port, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        if (r.find("200 OK") != std::string::npos &&
+            r.find("\"max_batch_size\":4") != std::string::npos) {
+          json_ok.fetch_add(1);
+        }
+      });
+    }
+    for (auto& t : burst_threads) t.join();
+    sse_release.store(true);
+    for (auto& t : sse_threads) t.join();
+    CHECK(chat_concurrent_ok.load() == 4);
+    CHECK(json_ok.load() == 4);
+    CHECK(sse_ok.load() == kNumSse);
+  }
 
   // Stop server cleanly via SIGINT
   ::kill(::getpid(), SIGINT);
@@ -868,7 +1293,7 @@ void test_telemetry_and_http_server() {
   runner.shutdown();
   telemetry.stop();
   std::filesystem::remove_all(static_dir);
-  std::cout << "[PASS] TelemetryCollector + MtpScheduler + HTTP/SSE Server endpoints\n";
+  std::cout << "[PASS] TelemetryCollector + MtpScheduler + HTTP/SSE Server (16-way concurrent)\n";
 }
 
 }  // namespace
@@ -876,6 +1301,8 @@ void test_telemetry_and_http_server() {
 int main() {
   test_engram_ram_fp8_and_nvme_bf16();
   test_kv_tier_manager();
+  test_shared_paged_block_allocator();
+  test_kv_tier_manager_multislot();
   test_radix_prefix_cache();
   test_vision_preproc_and_mrope();
   test_tokenizer_and_stream_parser();

@@ -93,6 +93,8 @@ export interface RawTelemetrySnapshot {
     engram_mode?: string;
     mtp_steps?: number;
     max_context?: number;
+    max_batch_size?: number;
+    active_batch_size?: number;
     p2p_enabled?: boolean;
     transport?: string;
     cuda_graph_active?: boolean;
@@ -107,6 +109,8 @@ export interface RawTelemetrySnapshot {
   inference?: {
     decode_tps?: number;
     raw_tps_no_mtp?: number;
+    aggregate_decode_tps?: number;
+    per_slot_decode_tps?: number;
     prefill_tps?: number;
     last_ttft_ms?: number;
     avg_ttft_ms?: number;
@@ -166,6 +170,8 @@ export interface NormalizedTelemetry {
     engramMode: EngramMode;
     mtpSteps: number;
     maxContext: number;
+    maxBatchSize: number;
+    activeBatchSize: number;
     p2pEnabled: boolean;
     transport: string;
     cudaGraphActive: boolean;
@@ -210,6 +216,8 @@ export interface NormalizedTelemetry {
   inference: {
     decodeTps: number;
     rawTpsNoMtp: number;
+    aggregateDecodeTps: number;
+    perSlotDecodeTps: number;
     prefillTps: number;
     lastTtftMs: number;
     avgTtftMs: number;

@@ -205,8 +205,24 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     optPos(host.nvme_free_gb) ??
     (nvmeTotalGb !== null && nvmeUsedGb !== null ? Math.max(0, nvmeTotalGb - nvmeUsedGb) : null);
 
+  const maxBatchSize = Math.max(1, Math.min(4, Math.round(num(eng.max_batch_size, 4))));
+  const activeBatchSize = Math.max(
+    0,
+    Math.min(maxBatchSize, Math.round(num(eng.active_batch_size, num(eng.active_requests, 0))))
+  );
+
   const decodeTps = num(inf.decode_tps);
   const rawTpsNoMtp = num(inf.raw_tps_no_mtp);
+  const aggregateDecodeTps =
+    typeof inf.aggregate_decode_tps === 'number' && Number.isFinite(inf.aggregate_decode_tps)
+      ? Math.max(0, inf.aggregate_decode_tps)
+      : decodeTps;
+  const perSlotDecodeTps =
+    typeof inf.per_slot_decode_tps === 'number' && Number.isFinite(inf.per_slot_decode_tps)
+      ? Math.max(0, inf.per_slot_decode_tps)
+      : activeBatchSize > 0
+        ? aggregateDecodeTps / activeBatchSize
+        : decodeTps;
   const mtpAvgAccepted = Math.max(1.0, num(inf.mtp_avg_accepted_tokens, 1.0));
   const explicitSpeedup = optPos(inf.mtp_speedup);
   const computedSpeedup =
@@ -240,6 +256,8 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
       engramMode,
       mtpSteps: Math.max(0, Math.round(num(eng.mtp_steps, 3))),
       maxContext: Math.max(1, Math.round(num(eng.max_context, 262144))),
+      maxBatchSize,
+      activeBatchSize,
       p2pEnabled: Boolean(eng.p2p_enabled),
       transport: eng.transport || 'pinned_wc',
       cudaGraphActive: Boolean(eng.cuda_graph_active),
@@ -284,6 +302,8 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     inference: {
       decodeTps,
       rawTpsNoMtp,
+      aggregateDecodeTps,
+      perSlotDecodeTps,
       prefillTps: num(inf.prefill_tps),
       lastTtftMs: num(inf.last_ttft_ms),
       avgTtftMs: num(inf.avg_ttft_ms),

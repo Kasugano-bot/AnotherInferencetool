@@ -1,4 +1,5 @@
 #include "ait/host.h"
+#include "engram_ext.h"
 
 #include <algorithm>
 #include <atomic>
@@ -228,10 +229,11 @@ class PageLruCache {
 
 }  // namespace
 
-struct EngramTable::Impl {
+struct EngramTableState {
   struct Job {
     uint64_t ticket = 0;
-    std::vector<int32_t> window_tokens;  // [t_{start-2}, t_{start-1}, t_start, ..., t_{start+n-1}]
+    std::vector<int32_t> window_tokens;  // Sequential mode: [t_{start-2}, t_{start-1}, t_start, ...]
+    std::vector<EngramBatchedTokenWindow> batched_windows;  // Non-empty for independent B-slot decode!
     int32_t num_query_tokens = 0;
     void* pinned_out_bf16 = nullptr;
   };
@@ -276,7 +278,7 @@ struct EngramTable::Impl {
   uint64_t nvme_reads = 0;
   double total_lookup_us = 0.0;
 
-  ~Impl() { stop(); }
+  ~EngramTableState() { stop(); }
 
   void start_worker() {
     stop_worker = false;
@@ -355,12 +357,25 @@ struct EngramTable::Impl {
 
     uint64_t job_hits = 0;
     uint64_t job_nvme_reads = 0;
+    const bool is_batched = !job.batched_windows.empty();
+
+    auto get_triplet = [&](int32_t q, int32_t& prev2, int32_t& prev1, int32_t& cur) {
+      if (is_batched) {
+        const auto& w = job.batched_windows[static_cast<size_t>(q)];
+        prev2 = w.prev2;
+        prev1 = w.prev1;
+        cur = w.cur;
+      } else {
+        prev2 = job.window_tokens[static_cast<size_t>(q)];
+        prev1 = job.window_tokens[static_cast<size_t>(q + 1)];
+        cur = job.window_tokens[static_cast<size_t>(q + 2)];
+      }
+    };
 
     if (mode == EngramMode::RamFp8) {
       for (int32_t q = 0; q < n_toks; ++q) {
-        const int32_t prev2 = job.window_tokens[static_cast<size_t>(q)];
-        const int32_t prev1 = job.window_tokens[static_cast<size_t>(q + 1)];
-        const int32_t cur = job.window_tokens[static_cast<size_t>(q + 2)];
+        int32_t prev2 = 0, prev1 = 0, cur = 0;
+        get_triplet(q, prev2, prev1, cur);
         uint64_t rows[16];
         compute_qwen4_engram_rows(model_cfg, cur, prev1, prev2, rows);
 
@@ -388,9 +403,8 @@ struct EngramTable::Impl {
       const uint64_t rows_per_page = PageLruCache::kPageBytes / row_bytes;  // 16 rows/4KB page
 
       for (int32_t q = 0; q < n_toks; ++q) {
-        const int32_t prev2 = job.window_tokens[static_cast<size_t>(q)];
-        const int32_t prev1 = job.window_tokens[static_cast<size_t>(q + 1)];
-        const int32_t cur = job.window_tokens[static_cast<size_t>(q + 2)];
+        int32_t prev2 = 0, prev1 = 0, cur = 0;
+        get_triplet(q, prev2, prev1, cur);
         uint64_t* rows = &all_rows[static_cast<size_t>(q) * static_cast<size_t>(num_heads)];
         compute_qwen4_engram_rows(model_cfg, cur, prev1, prev2, rows);
 
@@ -491,6 +505,13 @@ struct EngramTable::Impl {
   }
 };
 
+struct EngramTable::Impl : public EngramTableState {};
+
+namespace {
+std::mutex g_engram_reg_mu;
+std::unordered_map<const EngramTable*, EngramTableState*> g_engram_reg;
+}  // namespace
+
 EngramTable::EngramTable() = default;
 EngramTable::~EngramTable() { shutdown(); }
 
@@ -500,6 +521,10 @@ Status EngramTable::init(const ModelConfig& model_cfg,
                          PinnedHostPool&) {
   shutdown();
   impl_ = std::make_unique<Impl>();
+  {
+    std::lock_guard<std::mutex> lock(g_engram_reg_mu);
+    g_engram_reg[this] = impl_.get();
+  }
   impl_->model_cfg = model_cfg;
   impl_->rt_cfg = rt_cfg;
   impl_->mode = rt_cfg.engram_mode;
@@ -600,7 +625,13 @@ Status EngramTable::init(const ModelConfig& model_cfg,
   return Status::ok();
 }
 
-void EngramTable::shutdown() { impl_.reset(); }
+void EngramTable::shutdown() {
+  {
+    std::lock_guard<std::mutex> lock(g_engram_reg_mu);
+    g_engram_reg.erase(this);
+  }
+  impl_.reset();
+}
 
 uint64_t EngramTable::prefetch_async(const int32_t* context_tokens,
                                      int32_t total_len,
@@ -672,6 +703,61 @@ EngramLookupStats EngramTable::stats() const {
 uint64_t EngramTable::ram_usage_bytes() const {
   if (!impl_) return 0;
   return impl_->ram_bytes;
+}
+
+uint64_t engram_prefetch_batched_async(EngramTable& table,
+                                       const EngramBatchedTokenWindow* windows,
+                                       int32_t batch_size,
+                                       void* pinned_out_bf16) {
+  if (!windows || batch_size <= 0 || !pinned_out_bf16) return 0;
+  EngramTableState* impl = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_engram_reg_mu);
+    auto it = g_engram_reg.find(&table);
+    if (it != g_engram_reg.end()) impl = it->second;
+  }
+  if (!impl) return 0;
+
+  EngramTableState::Job job;
+  job.num_query_tokens = batch_size;
+  job.pinned_out_bf16 = pinned_out_bf16;
+  job.batched_windows.assign(windows, windows + batch_size);
+
+  uint64_t ticket = 0;
+  {
+    std::lock_guard<std::mutex> lock(impl->queue_mu);
+    ticket = impl->next_ticket++;
+    job.ticket = ticket;
+    impl->jobs.push_back(std::move(job));
+  }
+  impl->queue_cv.notify_one();
+  return ticket;
+}
+
+Status engram_lookup_batched_sync(EngramTable& table,
+                                  const EngramBatchedTokenWindow* windows,
+                                  int32_t batch_size,
+                                  void* pinned_out_bf16) {
+  if (!windows || batch_size <= 0 || !pinned_out_bf16) return Status::ok();
+  EngramTableState* impl = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(g_engram_reg_mu);
+    auto it = g_engram_reg.find(&table);
+    if (it != g_engram_reg.end()) impl = it->second;
+  }
+  if (!impl) return Status::ok();
+
+  // For RamFp8 / Disabled (read-only mmap table), execute directly on caller thread (~3-8 us)!
+  if (impl->mode != EngramMode::NvmeBf16) {
+    EngramTableState::Job job;
+    job.num_query_tokens = batch_size;
+    job.pinned_out_bf16 = pinned_out_bf16;
+    job.batched_windows.assign(windows, windows + batch_size);
+    return impl->execute_job(job);
+  }
+  // For NVMe-BF16 (stateful page_cache & io_uring owned by worker thread), dispatch through worker!
+  uint64_t ticket = engram_prefetch_batched_async(table, windows, batch_size, pinned_out_bf16);
+  return table.wait_ready(ticket);
 }
 
 }  // namespace ait::host

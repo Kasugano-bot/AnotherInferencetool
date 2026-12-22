@@ -66,7 +66,10 @@ export class TelemetryView {
 
   // Banner refs
   private decodeTpsEl!: HTMLElement;
+  private perSlotTpsEl!: HTMLElement;
   private rawTpsEl!: HTMLElement;
+  private batchSlotsPillEl!: HTMLElement;
+  private queuedPillEl!: HTMLElement;
   private allreduceEl!: HTMLElement;
   private cudaGraphEl!: HTMLElement;
   private sparkSvg!: SVGSVGElement;
@@ -77,6 +80,8 @@ export class TelemetryView {
   private avgTtftEl!: HTMLElement;
   private vitEncodeEl!: HTMLElement;
   private activeReqsEl!: HTMLElement;
+  private batchPipsEl!: HTMLElement;
+  private batchQueueValEl!: HTMLElement;
 
   private mtpAcceptEl!: HTMLElement;
   private mtpBar!: HTMLProgressElement;
@@ -143,6 +148,8 @@ export class TelemetryView {
           <div class="panel-head">
             <div class="panel-title-group">
               <span class="eyebrow">DECODE THROUGHPUT</span>
+              <span class="pill pill-cyan mono" id="tel-batch-slots">0 / 4 SLOTS</span>
+              <span class="pill pill-amber mono" id="tel-queued-pill" hidden>+0 QUEUED</span>
               <span class="pill pill-subtle" id="tel-allreduce">3.09 µs PHB</span>
             </div>
             <span class="pill pill-emerald" id="tel-cuda-graph">GRAPH ON</span>
@@ -150,23 +157,23 @@ export class TelemetryView {
           <div class="hero-metric-row">
             <div class="hero-value-wrap">
               <span class="hero-value mono" id="tel-decode-tps">0.0</span>
-              <span class="hero-unit">tok/s</span>
+              <span class="hero-unit">agg tok/s</span>
             </div>
             <div class="hero-submetrics">
-              <span class="sub-kv"><span class="k">Raw (no MTP)</span> <strong class="mono" id="tel-raw-tps">0.0 tok/s</strong></span>
+              <span class="sub-kv"><span class="k">Per-Slot</span> <strong class="mono accent-emerald" id="tel-per-slot-tps">0.0 tok/s</strong> · <span class="k">Raw</span> <strong class="mono" id="tel-raw-tps">0.0</strong></span>
               <span class="sub-kv"><span class="k">60s window</span> <strong class="mono" id="tel-spark-stats">min — · avg — · pk —</strong></span>
             </div>
           </div>
           <figure class="sparkline-figure">
             <svg class="sparkline-svg" id="tel-spark-svg" role="img" aria-label="Rolling 60-second Decode TPS sparkline"></svg>
-            <figcaption class="visually-hidden">Live Decode tokens per second over the last 60 seconds compared with non-speculative raw baseline.</figcaption>
+            <figcaption class="visually-hidden">Live aggregate Decode tokens per second over the last 60 seconds compared with per-slot or non-speculative raw baseline.</figcaption>
           </figure>
         </article>
 
         <article class="panel">
           <div class="panel-head">
-            <span class="eyebrow">PREFILL &amp; TTFT</span>
-            <span class="pill pill-subtle mono" id="tel-active-reqs">0 active</span>
+            <span class="eyebrow">PREFILL &amp; BATCHING</span>
+            <span class="pill pill-subtle mono" id="tel-active-reqs">0/4 slots</span>
           </div>
           <div class="metric-primary">
             <span class="metric-value mono" id="tel-prefill-tps">0</span>
@@ -182,6 +189,10 @@ export class TelemetryView {
               <dd class="mono" id="tel-avg-ttft">0 ms</dd>
             </div>
           </dl>
+          <div class="batch-slots-row" aria-label="Parallel continuous-batching slots">
+            <div class="batch-pips" id="tel-batch-pips"></div>
+            <span class="mono k" id="tel-batch-queue">Queued: 0</span>
+          </div>
           <div class="micro-footer">
             <span class="k">BF16 ViT Stream</span>
             <span class="mono v" id="tel-vit-encode">0 ms · 0 ms H2D</span>
@@ -364,7 +375,10 @@ export class TelemetryView {
 
     // Query banner refs
     this.decodeTpsEl = this.q('#tel-decode-tps');
+    this.perSlotTpsEl = this.q('#tel-per-slot-tps');
     this.rawTpsEl = this.q('#tel-raw-tps');
+    this.batchSlotsPillEl = this.q('#tel-batch-slots');
+    this.queuedPillEl = this.q('#tel-queued-pill');
     this.allreduceEl = this.q('#tel-allreduce');
     this.cudaGraphEl = this.q('#tel-cuda-graph');
     this.sparkSvg = this.q<SVGSVGElement>('#tel-spark-svg');
@@ -375,6 +389,8 @@ export class TelemetryView {
     this.avgTtftEl = this.q('#tel-avg-ttft');
     this.vitEncodeEl = this.q('#tel-vit-encode');
     this.activeReqsEl = this.q('#tel-active-reqs');
+    this.batchPipsEl = this.q('#tel-batch-pips');
+    this.batchQueueValEl = this.q('#tel-batch-queue');
 
     this.mtpAcceptEl = this.q('#tel-mtp-accept');
     this.mtpBar = this.q<HTMLProgressElement>('#tel-mtp-bar');
@@ -585,9 +601,33 @@ export class TelemetryView {
   update(snap: NormalizedTelemetry, history: TpsHistoryPoint[]): void {
     const { engine, inference, tiers, host } = snap;
 
-    // Banner: Decode Hero
-    this.decodeTpsEl.textContent = inference.decodeTps.toFixed(1);
-    this.rawTpsEl.textContent = `${inference.rawTpsNoMtp.toFixed(1)} tok/s`;
+    // Banner: Decode Hero (Aggregate vs Per-Slot TPS + Live Continuous Batching Slots)
+    const aggTps = inference.aggregateDecodeTps || inference.decodeTps;
+    const slotTps =
+      inference.perSlotDecodeTps > 0
+        ? inference.perSlotDecodeTps
+        : engine.activeBatchSize > 0
+          ? aggTps / engine.activeBatchSize
+          : aggTps;
+    this.decodeTpsEl.textContent = aggTps.toFixed(1);
+    this.perSlotTpsEl.textContent = `${slotTps.toFixed(1)} tok/s`;
+    this.rawTpsEl.textContent = `${inference.rawTpsNoMtp.toFixed(1)}`;
+
+    this.batchSlotsPillEl.textContent = `${engine.activeBatchSize} / ${engine.maxBatchSize} SLOTS`;
+    this.batchSlotsPillEl.className =
+      engine.activeBatchSize >= 2
+        ? 'pill pill-emerald mono'
+        : engine.activeBatchSize === 1
+          ? 'pill pill-cyan mono'
+          : 'pill pill-subtle mono';
+
+    if (engine.queuedRequests > 0) {
+      this.queuedPillEl.hidden = false;
+      this.queuedPillEl.textContent = `+${engine.queuedRequests} QUEUED`;
+    } else {
+      this.queuedPillEl.hidden = true;
+    }
+
     const transportLabel = engine.p2pEnabled ? 'P2P' : 'Pinned-WC';
     this.allreduceEl.textContent = `${inference.allreduceAvgUs.toFixed(2)} µs ${transportLabel}`;
     this.cudaGraphEl.textContent = engine.cudaGraphActive ? '✓ GRAPH ON' : '○ GRAPH OFF';
@@ -598,12 +638,38 @@ export class TelemetryView {
     const stats = renderTpsSparkline(this.sparkSvg, history);
     this.sparkStatsEl.textContent = `min ${stats.min.toFixed(0)} · avg ${stats.avg.toFixed(0)} · pk ${stats.peak.toFixed(0)}`;
 
-    // Prefill & TTFT
+    // Prefill & Continuous Batching Slots
     this.prefillTpsEl.textContent = fmtInt(inference.prefillTps);
     this.lastTtftEl.textContent = `${inference.lastTtftMs.toFixed(0)} ms`;
     this.avgTtftEl.textContent = `${inference.avgTtftMs.toFixed(0)} ms`;
     this.vitEncodeEl.textContent = `${tiers.vitLastEncodeMs.toFixed(0)} ms · ${tiers.vitStreamH2dMs.toFixed(1)} ms H2D`;
-    this.activeReqsEl.textContent = `${engine.activeRequests} act · ${fmtUptime(engine.uptimeSec)}`;
+    this.activeReqsEl.textContent =
+      engine.queuedRequests > 0
+        ? `${engine.activeBatchSize}/${engine.maxBatchSize} · +${engine.queuedRequests} q`
+        : `${engine.activeBatchSize}/${engine.maxBatchSize} · ${fmtUptime(engine.uptimeSec)}`;
+    this.activeReqsEl.className =
+      engine.activeBatchSize >= 2
+        ? 'pill pill-emerald mono'
+        : engine.queuedRequests > 0
+          ? 'pill pill-amber mono'
+          : 'pill pill-subtle mono';
+
+    if (this.batchPipsEl.childElementCount !== engine.maxBatchSize) {
+      this.batchPipsEl.innerHTML = '';
+      for (let i = 0; i < engine.maxBatchSize; i += 1) {
+        const pip = document.createElement('span');
+        pip.className = 'batch-pip mono';
+        pip.textContent = `S${i}`;
+        this.batchPipsEl.appendChild(pip);
+      }
+    }
+    for (let i = 0; i < this.batchPipsEl.childElementCount; i += 1) {
+      const pip = this.batchPipsEl.children[i] as HTMLElement;
+      pip.dataset.active = i < engine.activeBatchSize ? 'true' : 'false';
+    }
+    this.batchQueueValEl.textContent = `Queued: ${engine.queuedRequests}`;
+    this.batchQueueValEl.className =
+      engine.queuedRequests > 0 ? 'mono batch-queue-warn' : 'mono k';
 
     // MTP
     const acceptPct = inference.mtpAcceptRate * 100;
