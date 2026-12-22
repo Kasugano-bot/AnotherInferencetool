@@ -360,6 +360,11 @@ struct QsaLayerCacheView {
   // Maps logical micro-block ID [0..num_blocks-1] -> GPU slot index [0..num_gpu_slots-1],
   // or -1 if the block is currently Cold in Tier-1 Pinned RAM!
   TensorView block_table;  // int32 [max_blocks]
+
+  // Optional device-side dynamic position pointers for CUDA Graph capture (Decode/MTP M <= 8).
+  // When nullptr, kernels fall back to host `start_pos` and `cache.seq_len` (100% backwards compatible).
+  const int32_t* d_start_pos = nullptr;  // device int32[1]: dynamic start_pos for compress_k & kv_append
+  const int32_t* d_seq_len = nullptr;    // device int32[1]: dynamic post-append seq_len for indexer_topk & sparse_decode_attn
 };
 
 // Compress per-token raw indexer_k_raw_bf16 [batch, num_tokens, 1, 128] across 4-token blocks:
