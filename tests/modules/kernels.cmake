@@ -1,0 +1,12 @@
+# CUDA sm_86 Kernels & Dual-GPU PHB Spin-Wait AllReduce Tests (owned by @kernels)
+if(AIT_ENABLE_CUDA)
+  add_executable(test_kernels kernels/test_kernels.cu)
+  target_link_libraries(test_kernels PRIVATE ait_core ait_comm ait_kernels)
+  target_include_directories(test_kernels PRIVATE ${CMAKE_SOURCE_DIR}/src/kernels)
+  add_test(NAME test_kernels COMMAND test_kernels)
+
+  add_executable(test_golden_parity kernels/test_golden_parity.cu)
+  target_link_libraries(test_golden_parity PRIVATE ait_core ait_comm ait_kernels)
+  target_include_directories(test_golden_parity PRIVATE ${CMAKE_SOURCE_DIR}/src/kernels)
+  add_test(NAME test_golden_parity COMMAND test_golden_parity)
+endif()
