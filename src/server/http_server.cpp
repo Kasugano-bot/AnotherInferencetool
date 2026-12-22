@@ -670,6 +670,7 @@ struct ServerContext {
 
     host::ChatEncodingOptions copts;
     copts.add_generation_prompt = true;
+    copts.reasoning_effort.clear();  // Auto-defaults to "high" unless enable_thinking=false or explicitly set
     if (const auto* et = body.find("enable_thinking"); et && et->is_bool()) {
       copts.has_enable_thinking = true;
       copts.enable_thinking = et->as_bool();
