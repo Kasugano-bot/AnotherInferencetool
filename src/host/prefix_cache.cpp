@@ -1,33 +1,739 @@
 #include "ait/host.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <fcntl.h>
+#include <filesystem>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <unordered_map>
+#include <vector>
+
 namespace ait::host {
 
-// Scaffold stub for @runtime-host (Two-Tier RAM + NVMe Radix Prefix & DeltaNet/QSA Snapshot Cache).
-struct RadixPrefixCache::Impl {};
+namespace {
+
+inline constexpr char kRadixMagic[8] = {'A', 'I', 'T', 'R', 'A', 'D', '0', '1'};
+inline constexpr uint32_t kRadixVersion = 1;
+inline constexpr uint64_t kPageAlign = 4096ULL;
+
+inline uint64_t align_up_page(uint64_t v) {
+  return (v + kPageAlign - 1ULL) & ~(kPageAlign - 1ULL);
+}
+
+struct alignas(64) RadixFileHeader {
+  char magic[8];
+  uint32_t version;
+  uint32_t reserved0;
+  uint64_t snapshot_id;
+  uint64_t num_tokens;
+  uint64_t deltanet_bytes;
+  uint64_t qsa_kv_bytes;
+  uint64_t tokens_offset;
+  uint64_t deltanet_offset;
+  uint64_t qsa_kv_offset;
+  uint64_t payload_crc64;
+  uint64_t header_crc64;
+  uint8_t padding[4096 - 88];
+};
+static_assert(sizeof(RadixFileHeader) == 4096, "RadixFileHeader must be 4096B aligned");
+
+void finalize_radix_header(RadixFileHeader& h) {
+  std::memcpy(h.magic, kRadixMagic, sizeof(kRadixMagic));
+  h.version = kRadixVersion;
+  h.header_crc64 = compute_crc64(&h, offsetof(RadixFileHeader, header_crc64));
+}
+
+bool validate_radix_header(const RadixFileHeader& h) {
+  if (std::memcmp(h.magic, kRadixMagic, sizeof(kRadixMagic)) != 0) return false;
+  if (h.version != kRadixVersion) return false;
+  const uint64_t expected = compute_crc64(&h, offsetof(RadixFileHeader, header_crc64));
+  return h.header_crc64 == expected;
+}
+
+bool write_all_fd(int fd, const void* buf, size_t nbytes) {
+  const auto* p = static_cast<const uint8_t*>(buf);
+  size_t done = 0;
+  while (done < nbytes) {
+    ssize_t w = ::write(fd, p + done, nbytes - done);
+    if (w <= 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    done += static_cast<size_t>(w);
+  }
+  return true;
+}
+
+bool write_zero_pad(int fd, size_t nbytes) {
+  static const uint8_t zeros[4096] = {0};
+  while (nbytes > 0) {
+    const size_t chunk = std::min<size_t>(nbytes, sizeof(zeros));
+    if (!write_all_fd(fd, zeros, chunk)) return false;
+    nbytes -= chunk;
+  }
+  return true;
+}
+
+struct SnapshotEntry {
+  uint64_t id = 0;
+  std::vector<int32_t> tokens;
+  uint64_t deltanet_bytes = 0;
+  uint64_t qsa_kv_bytes = 0;
+  uint64_t payload_crc64 = 0;
+
+  // Tier-1 RAM payload (empty when evicted to Tier-2 NVMe)
+  bool in_l1_ram = false;
+  std::vector<uint8_t> deltanet_ram;
+  std::vector<uint8_t> qsa_kv_ram;
+
+  // Tier-2 NVMe file metadata
+  bool on_nvme = false;
+  std::string nvme_path;
+  uint64_t nvme_file_bytes = 0;
+
+  // Iterators into L1 and L2 LRU lists
+  std::list<uint64_t>::iterator l1_lru_it;
+  std::list<uint64_t>::iterator l2_lru_it;
+};
+
+struct RadixNode {
+  std::vector<int32_t> edge_tokens;
+  uint64_t snapshot_id = 0;  // 0 means no snapshot anchored at this node
+  std::unordered_map<int32_t, std::unique_ptr<RadixNode>> children;
+};
+
+}  // namespace
+
+struct RadixPrefixCache::Impl {
+  struct FlushTask {
+    uint64_t snapshot_id = 0;
+    std::string final_path;
+    std::vector<int32_t> tokens;
+    std::vector<uint8_t> deltanet;
+    std::vector<uint8_t> qsa_kv;
+    uint64_t payload_crc64 = 0;
+  };
+
+  ModelConfig model_cfg;
+  RuntimeConfig rt_cfg;
+  std::string nvme_dir;
+  uint64_t l1_max_bytes = 16ULL * 1024 * 1024 * 1024;
+  uint64_t l2_max_bytes = 256ULL * 1024 * 1024 * 1024;
+
+  mutable std::mutex mu;
+  std::unique_ptr<RadixNode> root = std::make_unique<RadixNode>();
+  std::unordered_map<uint64_t, std::unique_ptr<SnapshotEntry>> snapshots;
+  std::list<uint64_t> l1_lru;  // front = MRU, back = LRU
+  std::list<uint64_t> l2_lru;  // front = MRU, back = LRU
+  uint64_t next_snapshot_id = 1;
+
+  uint64_t l1_ram_bytes = 0;
+  uint64_t l2_nvme_bytes = 0;
+  mutable uint64_t lookups = 0;
+  mutable uint64_t hits = 0;
+
+  IoUringReader uring;
+
+  // Async NVMe persistence worker
+  std::mutex flush_mu;
+  std::condition_variable flush_cv;
+  std::deque<FlushTask> flush_queue;
+  bool stop_flusher = false;
+  std::thread flush_thread;
+
+  ~Impl() { stop(); }
+
+  void start_flusher() {
+    stop_flusher = false;
+    flush_thread = std::thread([this]() { flusher_loop(); });
+  }
+
+  void stop() {
+    {
+      std::lock_guard<std::mutex> lock(flush_mu);
+      stop_flusher = true;
+    }
+    flush_cv.notify_all();
+    if (flush_thread.joinable()) flush_thread.join();
+    uring.shutdown();
+  }
+
+  // Insert token sequence into compressed radix trie and attach snapshot_id.
+  void trie_insert_locked(const int32_t* tokens, int32_t len, uint64_t snap_id) {
+    RadixNode* cur = root.get();
+    int32_t pos = 0;
+    while (pos < len) {
+      const int32_t key = tokens[pos];
+      auto it = cur->children.find(key);
+      if (it == cur->children.end()) {
+        auto leaf = std::make_unique<RadixNode>();
+        leaf->edge_tokens.assign(tokens + pos, tokens + len);
+        leaf->snapshot_id = snap_id;
+        cur->children[key] = std::move(leaf);
+        return;
+      }
+      RadixNode* child = it->second.get();
+      const auto& edge = child->edge_tokens;
+      size_t common = 0;
+      const size_t max_cmp = std::min<size_t>(edge.size(), static_cast<size_t>(len - pos));
+      while (common < max_cmp && edge[common] == tokens[pos + static_cast<int32_t>(common)]) {
+        ++common;
+      }
+      if (common == edge.size()) {
+        pos += static_cast<int32_t>(common);
+        cur = child;
+      } else {
+        // Split existing edge at `common`
+        auto split = std::make_unique<RadixNode>();
+        split->edge_tokens.assign(edge.begin(), edge.begin() + static_cast<ptrdiff_t>(common));
+
+        // Move remaining suffix of child under split
+        child->edge_tokens.erase(child->edge_tokens.begin(),
+                                 child->edge_tokens.begin() + static_cast<ptrdiff_t>(common));
+        const int32_t rem_key = child->edge_tokens[0];
+        split->children[rem_key] = std::move(it->second);
+
+        pos += static_cast<int32_t>(common);
+        if (pos == len) {
+          split->snapshot_id = snap_id;
+        } else {
+          auto branch = std::make_unique<RadixNode>();
+          branch->edge_tokens.assign(tokens + pos, tokens + len);
+          branch->snapshot_id = snap_id;
+          split->children[tokens[pos]] = std::move(branch);
+        }
+        it->second = std::move(split);
+        return;
+      }
+    }
+    cur->snapshot_id = snap_id;
+  }
+
+  void evict_l1_if_needed_locked() {
+    while (l1_ram_bytes > l1_max_bytes && !l1_lru.empty()) {
+      const uint64_t victim_id = l1_lru.back();
+      auto it = snapshots.find(victim_id);
+      if (it == snapshots.end()) {
+        l1_lru.pop_back();
+        continue;
+      }
+      auto& entry = *it->second;
+      if (entry.in_l1_ram) {
+        const uint64_t sz = entry.deltanet_ram.size() + entry.qsa_kv_ram.size();
+        entry.deltanet_ram.clear();
+        entry.deltanet_ram.shrink_to_fit();
+        entry.qsa_kv_ram.clear();
+        entry.qsa_kv_ram.shrink_to_fit();
+        entry.in_l1_ram = false;
+        l1_ram_bytes = (l1_ram_bytes >= sz) ? (l1_ram_bytes - sz) : 0;
+      }
+      l1_lru.pop_back();
+    }
+  }
+
+  void evict_l2_if_needed_locked() {
+    while (l2_nvme_bytes > l2_max_bytes && !l2_lru.empty()) {
+      const uint64_t victim_id = l2_lru.back();
+      l2_lru.pop_back();
+      auto it = snapshots.find(victim_id);
+      if (it == snapshots.end()) continue;
+      auto& entry = *it->second;
+      if (entry.on_nvme) {
+        ::unlink(entry.nvme_path.c_str());
+        l2_nvme_bytes = (l2_nvme_bytes >= entry.nvme_file_bytes)
+                            ? (l2_nvme_bytes - entry.nvme_file_bytes)
+                            : 0;
+        entry.on_nvme = false;
+        entry.nvme_file_bytes = 0;
+      }
+      if (!entry.in_l1_ram) {
+        snapshots.erase(it);
+      }
+    }
+  }
+
+  bool write_snapshot_file(const FlushTask& task, uint64_t& out_file_bytes) {
+    if (nvme_dir.empty()) return false;
+    const std::string tmp_path = task.final_path + ".tmp";
+    int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return false;
+
+    const uint64_t tokens_bytes = task.tokens.size() * sizeof(int32_t);
+    const uint64_t tokens_off = kPageAlign;
+    const uint64_t deltanet_off = tokens_off + align_up_page(tokens_bytes);
+    const uint64_t qsa_off = deltanet_off + align_up_page(task.deltanet.size());
+    const uint64_t total_bytes = qsa_off + align_up_page(task.qsa_kv.size());
+
+    RadixFileHeader hdr{};
+    hdr.snapshot_id = task.snapshot_id;
+    hdr.num_tokens = task.tokens.size();
+    hdr.deltanet_bytes = task.deltanet.size();
+    hdr.qsa_kv_bytes = task.qsa_kv.size();
+    hdr.tokens_offset = tokens_off;
+    hdr.deltanet_offset = deltanet_off;
+    hdr.qsa_kv_offset = qsa_off;
+    hdr.payload_crc64 = task.payload_crc64;
+    finalize_radix_header(hdr);
+
+    bool ok = write_all_fd(fd, &hdr, sizeof(hdr));
+    if (ok && tokens_bytes > 0) ok = write_all_fd(fd, task.tokens.data(), tokens_bytes);
+    if (ok) ok = write_zero_pad(fd, static_cast<size_t>(align_up_page(tokens_bytes) - tokens_bytes));
+
+    if (ok && !task.deltanet.empty()) {
+      ok = write_all_fd(fd, task.deltanet.data(), task.deltanet.size());
+    }
+    if (ok) {
+      ok = write_zero_pad(
+          fd, static_cast<size_t>(align_up_page(task.deltanet.size()) - task.deltanet.size()));
+    }
+
+    if (ok && !task.qsa_kv.empty()) {
+      ok = write_all_fd(fd, task.qsa_kv.data(), task.qsa_kv.size());
+    }
+    if (ok) {
+      ok = write_zero_pad(
+          fd, static_cast<size_t>(align_up_page(task.qsa_kv.size()) - task.qsa_kv.size()));
+    }
+
+    ::close(fd);
+    if (!ok) {
+      ::unlink(tmp_path.c_str());
+      return false;
+    }
+    if (::rename(tmp_path.c_str(), task.final_path.c_str()) != 0) {
+      ::unlink(tmp_path.c_str());
+      return false;
+    }
+    out_file_bytes = total_bytes;
+    return true;
+  }
+
+  void flusher_loop() {
+    while (true) {
+      FlushTask task;
+      {
+        std::unique_lock<std::mutex> lock(flush_mu);
+        flush_cv.wait(lock, [this]() { return stop_flusher || !flush_queue.empty(); });
+        if (stop_flusher && flush_queue.empty()) break;
+        task = std::move(flush_queue.front());
+        flush_queue.pop_front();
+      }
+      uint64_t file_bytes = 0;
+      if (write_snapshot_file(task, file_bytes)) {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = snapshots.find(task.snapshot_id);
+        if (it != snapshots.end()) {
+          auto& e = *it->second;
+          if (!e.on_nvme) {
+            e.on_nvme = true;
+            e.nvme_path = task.final_path;
+            e.nvme_file_bytes = file_bytes;
+            l2_lru.push_front(e.id);
+            e.l2_lru_it = l2_lru.begin();
+            l2_nvme_bytes += file_bytes;
+            evict_l2_if_needed_locked();
+          }
+        }
+      }
+    }
+  }
+
+  // Scan existing persistent L2 NVMe snapshots on startup and rebuild Radix Trie.
+  void recover_from_nvme() {
+    if (nvme_dir.empty()) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(nvme_dir, ec)) return;
+
+    for (const auto& dir_ent : std::filesystem::directory_iterator(nvme_dir, ec)) {
+      if (!dir_ent.is_regular_file()) continue;
+      const auto path = dir_ent.path().string();
+      if (path.size() < 7 || path.substr(path.size() - 7) != ".aitrad") continue;
+
+      int fd = ::open(path.c_str(), O_RDONLY);
+      if (fd < 0) continue;
+
+      RadixFileHeader hdr{};
+      ssize_t hr = ::pread(fd, &hdr, sizeof(hdr), 0);
+      if (hr != static_cast<ssize_t>(sizeof(hdr)) || !validate_radix_header(hdr)) {
+        ::close(fd);
+        continue;
+      }
+
+      struct stat st{};
+      if (::fstat(fd, &st) != 0) {
+        ::close(fd);
+        continue;
+      }
+
+      std::vector<int32_t> tokens(static_cast<size_t>(hdr.num_tokens));
+      const size_t tok_bytes = tokens.size() * sizeof(int32_t);
+      if (tok_bytes > 0) {
+        ssize_t tr = ::pread(fd, tokens.data(), tok_bytes, static_cast<off_t>(hdr.tokens_offset));
+        if (tr != static_cast<ssize_t>(tok_bytes)) {
+          ::close(fd);
+          continue;
+        }
+      }
+      ::close(fd);
+
+      auto entry = std::make_unique<SnapshotEntry>();
+      entry->id = hdr.snapshot_id;
+      entry->tokens = std::move(tokens);
+      entry->deltanet_bytes = hdr.deltanet_bytes;
+      entry->qsa_kv_bytes = hdr.qsa_kv_bytes;
+      entry->payload_crc64 = hdr.payload_crc64;
+      entry->in_l1_ram = false;
+      entry->on_nvme = true;
+      entry->nvme_path = path;
+      entry->nvme_file_bytes = static_cast<uint64_t>(st.st_size);
+
+      if (entry->id >= next_snapshot_id) next_snapshot_id = entry->id + 1;
+      trie_insert_locked(entry->tokens.data(), static_cast<int32_t>(entry->tokens.size()),
+                         entry->id);
+      l2_lru.push_front(entry->id);
+      entry->l2_lru_it = l2_lru.begin();
+      l2_nvme_bytes += entry->nvme_file_bytes;
+      snapshots[entry->id] = std::move(entry);
+    }
+  }
+
+  Status read_aligned_section(int fd, uint64_t file_off, void* dst, size_t nbytes) {
+    if (nbytes == 0 || !dst) return Status::ok();
+    const uint64_t aligned_bytes = align_up_page(nbytes);
+    void* aligned_buf = IoUringReader::alloc_aligned(static_cast<size_t>(aligned_bytes), kPageAlign);
+    if (!aligned_buf) return Status::error("RadixPrefixCache failed to alloc aligned read buffer");
+
+    // Read in chunks up to 8 MiB per io_uring SQE to keep queue bounded and fast.
+    constexpr uint64_t kMaxChunk = 8ULL * 1024 * 1024;
+    std::vector<AsyncReadRequest> reqs;
+    for (uint64_t off = 0; off < aligned_bytes; off += kMaxChunk) {
+      const uint64_t chunk = std::min<uint64_t>(kMaxChunk, aligned_bytes - off);
+      AsyncReadRequest r;
+      r.fd = fd;
+      r.file_offset = file_off + off;
+      r.dst_buf = static_cast<uint8_t*>(aligned_buf) + off;
+      r.nbytes = static_cast<uint32_t>(chunk);
+      r.user_tag = off;
+      reqs.push_back(r);
+    }
+
+    std::vector<AsyncReadCompletion> comps;
+    Status st = uring.submit_and_wait(reqs.data(), reqs.size(), comps);
+    if (st) {
+      for (const auto& c : comps) {
+        if (c.result_bytes < 0) {
+          st = Status::error("RadixPrefixCache NVMe read error: errno=" +
+                             std::to_string(-c.result_bytes));
+          break;
+        }
+      }
+    }
+    if (st) {
+      std::memcpy(dst, aligned_buf, nbytes);
+    }
+    IoUringReader::free_aligned(aligned_buf);
+    return st;
+  }
+};
 
 RadixPrefixCache::RadixPrefixCache() = default;
 RadixPrefixCache::~RadixPrefixCache() { shutdown(); }
 
-Status RadixPrefixCache::init(const ModelConfig&, const RuntimeConfig&) {
+Status RadixPrefixCache::init(const ModelConfig& model_cfg, const RuntimeConfig& rt_cfg) {
+  shutdown();
   impl_ = std::make_unique<Impl>();
+  impl_->model_cfg = model_cfg;
+  impl_->rt_cfg = rt_cfg;
+  impl_->l1_max_bytes = rt_cfg.radix_ram_bytes;
+  impl_->l2_max_bytes = rt_cfg.radix_nvme_max_bytes;
+  impl_->nvme_dir = rt_cfg.radix_nvme_dir;
+
+  Status st = impl_->uring.init(rt_cfg.io_uring_queue_depth);
+  if (!st) return st;
+
+  if (!impl_->nvme_dir.empty()) {
+    std::error_code ec;
+    std::filesystem::create_directories(impl_->nvme_dir, ec);
+    if (ec) {
+      // Fallback to /tmp/ait_radix_cache if configured directory is not writable.
+      impl_->nvme_dir = "/tmp/ait_radix_cache";
+      std::filesystem::create_directories(impl_->nvme_dir, ec);
+    }
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->recover_from_nvme();
+  }
+
+  impl_->start_flusher();
   return Status::ok();
 }
 
 void RadixPrefixCache::shutdown() { impl_.reset(); }
 
-PrefixMatchResult RadixPrefixCache::lookup(const int32_t*, int32_t) const {
-  return PrefixMatchResult{};
+PrefixMatchResult RadixPrefixCache::lookup(const int32_t* token_ids, int32_t len) const {
+  PrefixMatchResult res;
+  if (!impl_ || !token_ids || len <= 0) return res;
+
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  ++impl_->lookups;
+
+  const RadixNode* cur = impl_->root.get();
+  int32_t pos = 0;
+  uint64_t best_snap = 0;
+  int32_t best_len = 0;
+
+  while (pos < len) {
+    auto it = cur->children.find(token_ids[pos]);
+    if (it == cur->children.end()) break;
+    const RadixNode* child = it->second.get();
+    const auto& edge = child->edge_tokens;
+    if (static_cast<size_t>(len - pos) < edge.size()) break;
+    bool match = true;
+    for (size_t i = 0; i < edge.size(); ++i) {
+      if (edge[i] != token_ids[pos + static_cast<int32_t>(i)]) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) break;
+    pos += static_cast<int32_t>(edge.size());
+    cur = child;
+    if (cur->snapshot_id != 0) {
+      auto sit = impl_->snapshots.find(cur->snapshot_id);
+      if (sit != impl_->snapshots.end() && (sit->second->in_l1_ram || sit->second->on_nvme)) {
+        best_snap = cur->snapshot_id;
+        best_len = pos;
+      }
+    }
+  }
+
+  if (best_snap != 0) {
+    auto sit = impl_->snapshots.find(best_snap);
+    if (sit != impl_->snapshots.end()) {
+      ++impl_->hits;
+      res.snapshot_id = best_snap;
+      res.matched_tokens = best_len;
+      res.from_nvme = !sit->second->in_l1_ram;
+    }
+  }
+  return res;
 }
 
-Status RadixPrefixCache::restore_snapshot(uint64_t, void*, size_t, void*, size_t) {
-  return Status::error("RadixPrefixCache not yet implemented (owned by @runtime-host)");
-}
+Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
+                                          void* deltanet_states_buf,
+                                          size_t deltanet_bytes,
+                                          void* qsa_kv_buf,
+                                          size_t qsa_kv_bytes) {
+  if (!impl_ || snapshot_id == 0) {
+    return Status::error("RadixPrefixCache::restore_snapshot invalid snapshot_id");
+  }
 
-Status RadixPrefixCache::insert_snapshot(const int32_t*, int32_t, const void*, size_t,
-                                         const void*, size_t) {
+  std::string nvme_path;
+  uint64_t expected_dn = 0;
+  uint64_t expected_qsa = 0;
+  uint64_t expected_crc = 0;
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = impl_->snapshots.find(snapshot_id);
+    if (it == impl_->snapshots.end()) {
+      return Status::error("Snapshot not found: " + std::to_string(snapshot_id));
+    }
+    auto& e = *it->second;
+    if (deltanet_bytes < e.deltanet_bytes || qsa_kv_bytes < e.qsa_kv_bytes) {
+      return Status::error("Destination buffer too small for radix snapshot restore");
+    }
+    if (e.in_l1_ram) {
+      if (e.deltanet_bytes > 0 && deltanet_states_buf) {
+        std::memcpy(deltanet_states_buf, e.deltanet_ram.data(), static_cast<size_t>(e.deltanet_bytes));
+      }
+      if (e.qsa_kv_bytes > 0 && qsa_kv_buf) {
+        std::memcpy(qsa_kv_buf, e.qsa_kv_ram.data(), static_cast<size_t>(e.qsa_kv_bytes));
+      }
+      impl_->l1_lru.splice(impl_->l1_lru.begin(), impl_->l1_lru, e.l1_lru_it);
+      return Status::ok();
+    }
+    if (!e.on_nvme) {
+      return Status::error("Snapshot evicted from both L1 RAM and L2 NVMe");
+    }
+    nvme_path = e.nvme_path;
+    expected_dn = e.deltanet_bytes;
+    expected_qsa = e.qsa_kv_bytes;
+    expected_crc = e.payload_crc64;
+  }
+
+  // Tier-2 NVMe restore via io_uring O_DIRECT.
+  int fd = -1;
+  bool used_o_direct = false;
+  Status st = IoUringReader::open_file(nvme_path, true, fd, used_o_direct);
+  if (!st) return st;
+
+  void* hdr_buf = IoUringReader::alloc_aligned(sizeof(RadixFileHeader), kPageAlign);
+  if (!hdr_buf) {
+    IoUringReader::close_file(fd);
+    return Status::error("Failed to alloc aligned header buffer");
+  }
+  AsyncReadRequest hreq{fd, 0, hdr_buf, static_cast<uint32_t>(sizeof(RadixFileHeader)), 0};
+  std::vector<AsyncReadCompletion> hcomps;
+  st = impl_->uring.submit_and_wait(&hreq, 1, hcomps);
+  RadixFileHeader hdr{};
+  if (st && !hcomps.empty() && hcomps[0].result_bytes == static_cast<int32_t>(sizeof(RadixFileHeader))) {
+    std::memcpy(&hdr, hdr_buf, sizeof(hdr));
+  } else {
+    st = Status::error("Failed to read Radix snapshot header from NVMe");
+  }
+  IoUringReader::free_aligned(hdr_buf);
+  if (!st) {
+    IoUringReader::close_file(fd);
+    return st;
+  }
+  if (!validate_radix_header(hdr)) {
+    IoUringReader::close_file(fd);
+    return Status::error("Corrupt Radix snapshot header on NVMe");
+  }
+
+  st = impl_->read_aligned_section(fd, hdr.deltanet_offset, deltanet_states_buf,
+                                   static_cast<size_t>(expected_dn));
+  if (st) {
+    st = impl_->read_aligned_section(fd, hdr.qsa_kv_offset, qsa_kv_buf,
+                                     static_cast<size_t>(expected_qsa));
+  }
+  IoUringReader::close_file(fd);
+  if (!st) return st;
+
+  // Verify payload integrity.
+  uint64_t crc = 0;
+  if (expected_dn > 0 && deltanet_states_buf) {
+    crc ^= compute_crc64(deltanet_states_buf, static_cast<size_t>(expected_dn));
+  }
+  if (expected_qsa > 0 && qsa_kv_buf) {
+    crc ^= compute_crc64(qsa_kv_buf, static_cast<size_t>(expected_qsa));
+  }
+  if (expected_crc != 0 && crc != expected_crc) {
+    return Status::error("Radix snapshot NVMe payload CRC64 mismatch");
+  }
+
+  // Promote back into Tier-1 L1 RAM cache if budget allows.
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = impl_->snapshots.find(snapshot_id);
+    if (it != impl_->snapshots.end() && !it->second->in_l1_ram &&
+        (expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
+      auto& e = *it->second;
+      e.deltanet_ram.resize(static_cast<size_t>(expected_dn));
+      if (expected_dn > 0 && deltanet_states_buf) {
+        std::memcpy(e.deltanet_ram.data(), deltanet_states_buf, static_cast<size_t>(expected_dn));
+      }
+      e.qsa_kv_ram.resize(static_cast<size_t>(expected_qsa));
+      if (expected_qsa > 0 && qsa_kv_buf) {
+        std::memcpy(e.qsa_kv_ram.data(), qsa_kv_buf, static_cast<size_t>(expected_qsa));
+      }
+      e.in_l1_ram = true;
+      impl_->l1_lru.push_front(e.id);
+      e.l1_lru_it = impl_->l1_lru.begin();
+      impl_->l1_ram_bytes += expected_dn + expected_qsa;
+      impl_->evict_l1_if_needed_locked();
+    }
+  }
   return Status::ok();
 }
 
-RadixCacheStats RadixPrefixCache::stats() const { return RadixCacheStats{}; }
+Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids,
+                                         int32_t len,
+                                         const void* deltanet_states_buf,
+                                         size_t deltanet_bytes,
+                                         const void* qsa_kv_buf,
+                                         size_t qsa_kv_bytes) {
+  if (!impl_) return Status::error("RadixPrefixCache not initialized");
+  if (!token_ids || len <= 0) return Status::ok();
+
+  uint64_t crc = 0;
+  if (deltanet_bytes > 0 && deltanet_states_buf) {
+    crc ^= compute_crc64(deltanet_states_buf, deltanet_bytes);
+  }
+  if (qsa_kv_bytes > 0 && qsa_kv_buf) {
+    crc ^= compute_crc64(qsa_kv_buf, qsa_kv_bytes);
+  }
+
+  Impl::FlushTask task;
+  {
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    const uint64_t snap_id = impl_->next_snapshot_id++;
+    auto entry = std::make_unique<SnapshotEntry>();
+    entry->id = snap_id;
+    entry->tokens.assign(token_ids, token_ids + len);
+    entry->deltanet_bytes = deltanet_bytes;
+    entry->qsa_kv_bytes = qsa_kv_bytes;
+    entry->payload_crc64 = crc;
+
+    entry->deltanet_ram.resize(deltanet_bytes);
+    if (deltanet_bytes > 0 && deltanet_states_buf) {
+      std::memcpy(entry->deltanet_ram.data(), deltanet_states_buf, deltanet_bytes);
+    }
+    entry->qsa_kv_ram.resize(qsa_kv_bytes);
+    if (qsa_kv_bytes > 0 && qsa_kv_buf) {
+      std::memcpy(entry->qsa_kv_ram.data(), qsa_kv_buf, qsa_kv_bytes);
+    }
+
+    if (!impl_->nvme_dir.empty() && impl_->l2_max_bytes > 0) {
+      task.snapshot_id = snap_id;
+      task.final_path = impl_->nvme_dir + "/snap_" + std::to_string(snap_id) + ".aitrad";
+      task.tokens = entry->tokens;
+      task.deltanet = entry->deltanet_ram;
+      task.qsa_kv = entry->qsa_kv_ram;
+      task.payload_crc64 = crc;
+    }
+
+    const uint64_t total_sz = deltanet_bytes + qsa_kv_bytes;
+    if (total_sz <= impl_->l1_max_bytes) {
+      entry->in_l1_ram = true;
+      impl_->l1_lru.push_front(snap_id);
+      entry->l1_lru_it = impl_->l1_lru.begin();
+      impl_->l1_ram_bytes += total_sz;
+    } else {
+      entry->deltanet_ram.clear();
+      entry->qsa_kv_ram.clear();
+      entry->in_l1_ram = false;
+    }
+
+    impl_->trie_insert_locked(token_ids, len, snap_id);
+    impl_->snapshots[snap_id] = std::move(entry);
+    impl_->evict_l1_if_needed_locked();
+  }
+
+  if (task.snapshot_id != 0) {
+    {
+      std::lock_guard<std::mutex> flock(impl_->flush_mu);
+      impl_->flush_queue.push_back(std::move(task));
+    }
+    impl_->flush_cv.notify_one();
+  }
+  return Status::ok();
+}
+
+RadixCacheStats RadixPrefixCache::stats() const {
+  RadixCacheStats st;
+  if (!impl_) return st;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  st.lookups = impl_->lookups;
+  st.hits = impl_->hits;
+  st.l1_ram_bytes = impl_->l1_ram_bytes;
+  st.l2_nvme_bytes = impl_->l2_nvme_bytes;
+  if (impl_->lookups > 0) {
+    st.hit_rate = static_cast<double>(impl_->hits) / static_cast<double>(impl_->lookups);
+  }
+  return st;
+}
 
 }  // namespace ait::host

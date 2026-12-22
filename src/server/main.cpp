@@ -33,12 +33,16 @@ int main(int argc, char** argv) {
   }
 
   ait::host::TelemetryCollector telemetry;
-  telemetry.start(model_cfg, cfg);
+  auto tst = telemetry.start(model_cfg, cfg);
+  if (!tst) {
+    std::cerr << "TelemetryCollector start warning: " << tst.message << "\n";
+  }
 
   ait::runtime::ModelRunner runner;
   auto st = runner.init(cfg, &telemetry);
   if (!st) {
     std::cerr << "ModelRunner init failed: " << st.message << "\n";
+    telemetry.stop();
     return 1;
   }
 
