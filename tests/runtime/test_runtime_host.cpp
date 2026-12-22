@@ -25,6 +25,7 @@
 #include "ait/runtime.h"
 #include "ait/telemetry.h"
 #include "ait/tensor.h"
+#include "kv_tier_ext.h"
 #include "mrope_utils.h"
 #include "telemetry_ext.h"
 #include "tokenizer.h"
@@ -255,15 +256,18 @@ void test_kv_tier_manager() {
   ait::RuntimeConfig rt;
   rt.kv_mode = ait::KvMode::Fp8Tiered;
   rt.max_context = 4096;  // 1024 blocks for fast test
-  rt.hot_kv_bytes_per_gpu = 11ULL * 32ULL * 2048ULL;  // 32 hot slots per layer across 11 layers
+  rt.hot_kv_bytes_per_gpu = 11ULL * 32ULL * 2064ULL;  // 32 hot slots per layer across 11 layers (K/V + scales)
 
   ait::PinnedHostPool pool;
   ait::host::KvTierManager mgr;
   CHECK(mgr.init(mc, rt, pool).is_ok());
+  // Verify cold Tier-1 RAM pools (K, V, K_scales, V_scales, h_block_table) are PRE-ALLOCATED in init()!
+  CHECK(mgr.cold_ram_bytes() > 0);
+  CHECK(!ait::host::kv_tier_has_evictions(mgr, 0, 0));
 
   // Archive 40 blocks (> 32 hot slots -> triggers LRU eviction) using REAL GPU DeviceArena!
   ait::DeviceArena gpu_arena;
-  CHECK(gpu_arena.init(0, 2ULL * 1024 * 1024).is_ok());
+  CHECK(gpu_arena.init(0, 4ULL * 1024 * 1024).is_ok());
   ait::CudaStream copy_stream;
   CHECK(copy_stream.create(0, false).is_ok());
 
@@ -282,14 +286,16 @@ void test_kv_tier_manager() {
   CHECK(mgr.archive_blocks_async(0, 0, 0, 40, d_src_k, d_src_v, copy_stream.native_handle()).is_ok());
   CHECK(mgr.archive_blocks_async(0, 10, 0, 40, d_src_k, d_src_v, copy_stream.native_handle()).is_ok());
   CHECK(copy_stream.synchronize().is_ok());
-  CHECK(mgr.cold_ram_bytes() > 0);
+  CHECK(ait::host::kv_tier_has_evictions(mgr, 0, 0));
 
   // Fetch cold blocks [0, 1, 2] back into hot GPU pool and verify real H2D DMA + block_table!
   std::vector<int32_t> h_bt(1024, -1);
   void* d_bt = gpu_arena.alloc(1024 * sizeof(int32_t), 256);
   void* d_hot_k = gpu_arena.alloc(32 * 1024, 256);
   void* d_hot_v = gpu_arena.alloc(32 * 1024, 256);
-  CHECK(d_bt && d_hot_k && d_hot_v);
+  void* d_hot_ks = gpu_arena.alloc(32 * 8, 256);
+  void* d_hot_vs = gpu_arena.alloc(32 * 8, 256);
+  CHECK(d_bt && d_hot_k && d_hot_v && d_hot_ks && d_hot_vs);
   CHECK(ait::cuda_memcpy_async(d_bt, h_bt.data(), 1024 * sizeof(int32_t), ait::MemorySpace::Device,
                                ait::MemorySpace::Host, copy_stream.native_handle())
             .is_ok());
@@ -314,14 +320,96 @@ void test_kv_tier_manager() {
   CHECK(h_bt[0] >= 0 && h_bt[1] >= 0 && h_bt[2] >= 0);
   CHECK(out_hot_k[static_cast<size_t>(h_bt[0]) * 1024] == 0x5A);
   CHECK(out_hot_v[static_cast<size_t>(h_bt[0]) * 1024] == 0x3C);
+
+  // Verify extended prepare_write_slots + archive_blocks_with_scales + cold restore of BOTH K/V AND k_scales/v_scales!
+  mgr.reset_sequence(0);
+  CHECK(!ait::host::kv_tier_has_evictions(mgr, 0, 1));
+  std::fill(h_bt.begin(), h_bt.end(), -1);
+  CHECK(ait::cuda_memcpy_async(d_bt, h_bt.data(), 1024 * sizeof(int32_t), ait::MemorySpace::Device,
+                               ait::MemorySpace::Host, copy_stream.native_handle())
+            .is_ok());
+
+  for (int32_t blk = 0; blk < 40; ++blk) {
+    std::vector<int32_t> slots;
+    bool evicted = false;
+    CHECK(ait::host::kv_tier_prepare_write_slots(mgr, 0, 1, blk, 1, false,
+                                                 static_cast<int32_t*>(d_bt), d_hot_k, d_hot_v,
+                                                 d_hot_ks, d_hot_vs, copy_stream.native_handle(),
+                                                 slots, evicted)
+              .is_ok());
+    CHECK(slots.size() == 1 && slots[0] >= 0);
+    std::vector<uint8_t> blk_k(1024, static_cast<uint8_t>(0x10 + blk));
+    std::vector<uint8_t> blk_v(1024, static_cast<uint8_t>(0x80 + blk));
+    uint16_t blk_ks[4] = {static_cast<uint16_t>(0x3C00 + blk), static_cast<uint16_t>(0x3C10 + blk),
+                          static_cast<uint16_t>(0x3C20 + blk), static_cast<uint16_t>(0x3C30 + blk)};
+    uint16_t blk_vs[4] = {static_cast<uint16_t>(0x4000 + blk), static_cast<uint16_t>(0x4010 + blk),
+                          static_cast<uint16_t>(0x4020 + blk), static_cast<uint16_t>(0x4030 + blk)};
+    CHECK(ait::cuda_memcpy_async(static_cast<uint8_t*>(d_hot_k) + static_cast<size_t>(slots[0]) * 1024,
+                                 blk_k.data(), 1024, ait::MemorySpace::Device,
+                                 ait::MemorySpace::Host, copy_stream.native_handle())
+              .is_ok());
+    CHECK(ait::cuda_memcpy_async(static_cast<uint8_t*>(d_hot_v) + static_cast<size_t>(slots[0]) * 1024,
+                                 blk_v.data(), 1024, ait::MemorySpace::Device,
+                                 ait::MemorySpace::Host, copy_stream.native_handle())
+              .is_ok());
+    CHECK(ait::cuda_memcpy_async(static_cast<uint8_t*>(d_hot_ks) + static_cast<size_t>(slots[0]) * 8,
+                                 blk_ks, 8, ait::MemorySpace::Device, ait::MemorySpace::Host,
+                                 copy_stream.native_handle())
+              .is_ok());
+    CHECK(ait::cuda_memcpy_async(static_cast<uint8_t*>(d_hot_vs) + static_cast<size_t>(slots[0]) * 8,
+                                 blk_vs, 8, ait::MemorySpace::Device, ait::MemorySpace::Host,
+                                 copy_stream.native_handle())
+              .is_ok());
+    CHECK(ait::host::kv_tier_archive_blocks_with_scales(mgr, 0, 1, blk, slots, d_hot_k, d_hot_v,
+                                                        d_hot_ks, d_hot_vs,
+                                                        copy_stream.native_handle())
+              .is_ok());
+  }
+  CHECK(copy_stream.synchronize().is_ok());
+  CHECK(ait::host::kv_tier_has_evictions(mgr, 0, 1));
+
+  // Verify block 0 was evicted (-1 in d_bt), then fetch block 0 back and check BOTH data AND scales!
+  CHECK(ait::cuda_memcpy_async(h_bt.data(), d_bt, 64 * sizeof(int32_t), ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, copy_stream.native_handle())
+            .is_ok());
+  CHECK(copy_stream.synchronize().is_ok());
+  CHECK(h_bt[0] == -1);
+  const int32_t miss0[1] = {0};
+  const int32_t prot[1] = {39};
+  CHECK(ait::host::kv_tier_resolve_misses_with_scales(mgr, 0, 1, miss0, 1, prot, 1,
+                                                      static_cast<int32_t*>(d_bt), d_hot_k, d_hot_v,
+                                                      d_hot_ks, d_hot_vs,
+                                                      copy_stream.native_handle())
+            .is_ok());
+  std::vector<uint16_t> out_ks(32 * 4, 0), out_vs(32 * 4, 0);
+  CHECK(ait::cuda_memcpy_async(h_bt.data(), d_bt, 64 * sizeof(int32_t), ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, copy_stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_hot_k.data(), d_hot_k, out_hot_k.size(), ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, copy_stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_ks.data(), d_hot_ks, out_ks.size() * 2, ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, copy_stream.native_handle())
+            .is_ok());
+  CHECK(ait::cuda_memcpy_async(out_vs.data(), d_hot_vs, out_vs.size() * 2, ait::MemorySpace::Host,
+                               ait::MemorySpace::Device, copy_stream.native_handle())
+            .is_ok());
+  CHECK(copy_stream.synchronize().is_ok());
+  CHECK(h_bt[0] >= 0 && h_bt[39] >= 0);  // Block 0 restored AND protected block 39 NOT evicted!
+  CHECK(out_hot_k[static_cast<size_t>(h_bt[0]) * 1024] == 0x10);
+  CHECK(out_ks[static_cast<size_t>(h_bt[0]) * 4 + 0] == 0x3C00);
+  CHECK(out_ks[static_cast<size_t>(h_bt[0]) * 4 + 3] == 0x3C30);
+  CHECK(out_vs[static_cast<size_t>(h_bt[0]) * 4 + 0] == 0x4000);
+  CHECK(out_vs[static_cast<size_t>(h_bt[0]) * 4 + 3] == 0x4030);
+
   const auto st = mgr.stats();
-  CHECK(st.cold_fetches == 3);
-  CHECK(st.evictions >= 8);
+  CHECK(st.cold_fetches >= 4);
+  CHECK(st.evictions >= 16);
   CHECK(st.hot_hit_rate > 0.9);
   mgr.shutdown();
   copy_stream.destroy();
   gpu_arena.release();
-  std::cout << "[PASS] KvTierManager (11 QSA layers + real RTX 3060 GPU<->Pinned RAM DMA)\n";
+  std::cout << "[PASS] KvTierManager (pre-alloc + 11 QSA layers + K/V & scales cold restore)\n";
 }
 
 // ---------------------------------------------------------------------------
