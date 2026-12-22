@@ -473,56 +473,71 @@ VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeC
                                     static_cast<double>(model.moe_intermediate_size);
   est.moe_gib = (moe_params_per_gpu * (4.125 / 8.0)) / kGiB;
 
-  // Verified Dense + HC-4 + Shared + Router + PLE proj total = 1.81B params (~0.91B/GPU TP=2).
-  // Speed (W4A16-g64, ~4.25 b/p + BF16 router/norms) ~0.52 GiB/GPU; Fidelity (W8A16) ~0.92 GiB/GPU.
+  // Verified Dense breakdown:
+  //   TP=2 halved: DeltaNet (1.012B) + QSA (0.273B) + Shared Expert (0.126B) = 0.706B/GPU
+  //   Replicated:  HC-4 (0.343B) + PLE proj (0.021B) + Indexer (0.013B) + Router/Norms (0.024B) = 0.401B/GPU
+  //   Total ~1.107B/GPU -> Speed (W4-g64 + BF16 small norms/router) ~0.58 GiB, Fidelity (W8-g128) ~1.07 GiB.
   const bool is_w8 = (rt.profile == Profile::Fidelity);
-  est.dense_gib = is_w8 ? 0.92 : 0.52;
+  est.dense_gib = is_w8 ? 1.07 : 0.58;
 
-  // lm_head [248320, 2048] TP=2 = 0.2543B/GPU -> 0.13 GiB (W4-g64) / 0.24 GiB (W8A16).
+  // lm_head [248320, 2048] TP=2 = 0.2543B/GPU -> 0.13 GiB (W4-g64) / 0.24 GiB (W8A16-g128).
   const double lm_params_per_gpu =
       0.5 * static_cast<double>(model.vocab_size) * static_cast<double>(model.hidden_size);
   est.lm_head_gib = (lm_params_per_gpu * ((is_w8 ? 8.125 : 4.25) / 8.0)) / kGiB;
 
-  // MTP: 0.8586B total (1 full QSA+MoE+HC layer), EP=2/TP=2 -> 0.429B/GPU -> 0.22 GiB (W4A16).
-  est.mtp_gib = (rt.mtp_steps > 0) ? (is_w8 ? 0.24 : 0.22) : 0.0;
+  // MTP: 0.8586B total (1 full QSA+MoE+HC layer), EP=2/TP=2 -> 0.429B/GPU -> 0.22 GiB (W4) / 0.25 GiB (W8 dense).
+  est.mtp_gib = (rt.mtp_steps > 0) ? (is_w8 ? 0.25 : 0.22) : 0.0;
 
   // 30L DeltaNet FP32 recurrent state (TP=2: 16 v_heads/GPU x 128 x 128 x 4B) = 0.029 GiB/GPU.
   const double ctx_scale = static_cast<double>(rt.max_context) / 262144.0;
   const int32_t n_dn = model.layer_types.empty() ? 30 : model.num_deltanet_layers();
-  const int32_t n_qsa = model.layer_types.empty() ? 10 : model.num_qsa_layers();
+  // Note: mtp.layers.0 is ALSO a full QSA layer -> 11 QSA layers (10 main + 1 MTP) when MTP enabled!
+  const int32_t n_qsa_main = model.layer_types.empty() ? 10 : model.num_qsa_layers();
+  const int32_t n_qsa_total = n_qsa_main + (rt.mtp_steps > 0 ? model.num_nextn_predict_layers : 0);
+
   const double dn_bytes_per_gpu = static_cast<double>(n_dn) *
                                   (static_cast<double>(model.deltanet_num_v_heads) / 2.0) *
                                   static_cast<double>(model.deltanet_key_head_dim) *
                                   static_cast<double>(model.deltanet_value_head_dim) * 4.0;
   est.deltanet_state_gib = dn_bytes_per_gpu / kGiB;
 
-  // 10L QSA 256K FP8 Indexer (65,536 blocks x 1 kv_head x 128 dim x 1.0625 B) = 0.083 GiB/GPU.
+  // 10+1 QSA layers 256K FP8 Indexer (65,536 blocks x 1 kv_head x 128 dim x 1.0625 B) = 0.091 GiB/GPU.
   const double num_blocks = static_cast<double>(rt.max_context) /
                             static_cast<double>(std::max(1, model.qsa_block_size));
-  const double idx_bytes = static_cast<double>(n_qsa) * num_blocks *
+  const double idx_bytes = static_cast<double>(n_qsa_total) * num_blocks *
                            static_cast<double>(model.qsa_indexer_kv_heads) *
                            static_cast<double>(model.qsa_indexer_head_dim) * 1.0625;
   est.qsa_indexer_gib = idx_bytes / kGiB;
 
-  // 10L QSA 256K KV Cache (TP=2 -> 1 KV head/GPU x 256 dim x 2 (K+V))
+  // 10+1 QSA layers 256K KV Cache (TP=2 -> 1 KV head/GPU x 256 dim x 2 (K+V)):
+  //   FP4-g16 (5 bits/elem incl. FP16 group-16 scales): 11 * 262144 * 512 * (5/8) = 0.859 GiB/GPU
+  //   FP8-vram (8.5 bits/elem incl. scales):            11 * 262144 * 512 * (8.5/8) = 1.461 GiB/GPU
+  const double kv_elems_per_gpu = static_cast<double>(n_qsa_total) *
+                                  static_cast<double>(rt.max_context) *
+                                  (static_cast<double>(model.qsa_num_key_value_heads) / 2.0) *
+                                  static_cast<double>(model.qsa_head_dim) * 2.0;
   switch (rt.kv_mode) {
     case KvMode::Fp4Vram:
-      est.kv_vram_gib = 0.70 * ctx_scale;
+      est.kv_vram_gib = (kv_elems_per_gpu * (5.0 / 8.0)) / kGiB;
       break;
     case KvMode::Fp8Tiered:
     case KvMode::Bf16Tiered:
       est.kv_vram_gib = static_cast<double>(rt.hot_kv_bytes_per_gpu) / kGiB;
       break;
     case KvMode::Fp8Vram:
-      est.kv_vram_gib = 1.25 * ctx_scale;
+      est.kv_vram_gib = (kv_elems_per_gpu * (8.5 / 8.0)) / kGiB;
       break;
   }
 
-  est.arena_and_ctx_gib = static_cast<double>(rt.gpu_arena_bytes_per_gpu) / kGiB;
+  // Unified Arena + ~0.30 GiB CUDA 13 + cuBLAS context overhead
+  est.arena_and_ctx_gib =
+      static_cast<double>(rt.gpu_arena_bytes_per_gpu) / kGiB + VramBudgetEstimate::kCudaContextOverheadGiB;
   est.total_per_gpu_gib = est.moe_gib + est.dense_gib + est.lm_head_gib + est.mtp_gib +
                           est.deltanet_state_gib + est.qsa_indexer_gib + est.kv_vram_gib +
                           est.arena_and_ctx_gib;
   est.headroom_usable_gib = VramBudgetEstimate::kUsableVramCapGiB - est.total_per_gpu_gib;
+  est.exceeds_usable_vram = (est.total_per_gpu_gib > VramBudgetEstimate::kUsableVramCapGiB);
+  (void)ctx_scale;
   return est;
 }
 

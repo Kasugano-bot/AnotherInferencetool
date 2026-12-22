@@ -3,6 +3,12 @@
 namespace ait::kernels::qsa {
 
 // Scaffold stubs for @kernels to replace with QSA Sparse Attention & Warp-Parallel FP8 Indexer.
+Status qsa_indexer_compress_k_bf16(const TensorView&, const TensorView&, const TensorView&,
+                                   double, const std::array<int32_t, 3>&, float,
+                                   QsaLayerCacheView&, int32_t, void*) {
+  return Status::error("qsa::qsa_indexer_compress_k_bf16 not yet implemented (owned by @kernels)");
+}
+
 Status qsa_kv_append(const TensorView&, const TensorView&, const TensorView&,
                      QsaLayerCacheView&, int32_t, void*) {
   return Status::error("qsa::qsa_kv_append not yet implemented (owned by @kernels)");

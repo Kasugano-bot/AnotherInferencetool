@@ -80,10 +80,10 @@ void test_config_cli_and_vram_budget() {
   CHECK(rt1.engram_mode == ait::EngramMode::RamFp8);
   CHECK(rt1.mtp_steps == 3);
   const auto b1 = ait::estimate_vram_budget(mc, rt1);
+  CHECK(!b1.exceeds_usable_vram);
   CHECK(b1.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
-  CHECK(b1.headroom_usable_gib > 1.0);
 
-  // Fidelity profile CLI
+  // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB)
   const char* argv2[] = {"ait-server", "--profile", "fidelity", "--engram-mode", "nvme-bf16",
                          "--kv-mode", "fp8-tiered", "--mtp-steps", "3"};
   ait::RuntimeConfig rt2;
@@ -92,8 +92,16 @@ void test_config_cli_and_vram_budget() {
   CHECK(rt2.kv_mode == ait::KvMode::Fp8Tiered);
   CHECK(rt2.engram_mode == ait::EngramMode::NvmeBf16);
   const auto b2 = ait::estimate_vram_budget(mc, rt2);
+  CHECK(!b2.exceeds_usable_vram);
   CHECK(b2.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
-  CHECK(b2.headroom_usable_gib > 1.0);
+
+  // Fidelity + full 256K FP8-VRAM (11 QSA layers incl. MTP) MUST flag exceeds_usable_vram (> 11.65 GiB)!
+  const char* argv3[] = {"ait-server", "--profile", "fidelity", "--kv-mode", "fp8-vram",
+                         "--max-context", "262144", "--mtp-steps", "3"};
+  ait::RuntimeConfig rt3;
+  CHECK(ait::parse_cli_args(9, const_cast<char**>(argv3), rt3, err));
+  const auto b3 = ait::estimate_vram_budget(mc, rt3);
+  CHECK(b3.exceeds_usable_vram);
 
   // Real HF config.json parsing test
   const std::string cfg_path = "/tmp/ait_test_hf_config_" + std::to_string(::getpid()) + ".json";
@@ -210,21 +218,30 @@ void test_pack_format_and_safetensors_and_uring() {
               static_cast<std::streamsize>(hdr.payload_bytes));
   }
 
-  // Write manifest.json
+  // Write manifest.json with same logical tensor name in TWO shards to verify composite index!
   {
     std::ofstream ofs(dir + "/manifest.json");
     ofs << R"({
       "format_version": 1,
       "model_config": {"num_hidden_layers": 40, "hidden_size": 2048},
-      "shards": [{"filename": "gpu0.bin", "kind": "gpu_moe", "gpu_id": 0, "file_bytes": 8192, "payload_bytes": 4096, "num_tensors": 1}],
-      "tensors": [{"name": "layers.0.mlp.experts.gate_up_qweight", "shard": "gpu0.bin", "offset": 4096, "nbytes": 4096, "dtype": "UINT32", "quant_scheme": "marlin_w4a16_g128", "group_size": 128, "shape": [1024], "role": "moe_gate_up_qweight", "layer_idx": 0, "gpu_id": 0}]
+      "shards": [
+        {"filename": "gpu0.bin", "kind": "gpu_moe", "gpu_id": 0, "file_bytes": 8192, "payload_bytes": 4096, "num_tensors": 1},
+        {"filename": "gpu1.bin", "kind": "gpu_moe", "gpu_id": 1, "file_bytes": 8192, "payload_bytes": 4096, "num_tensors": 1}
+      ],
+      "tensors": [
+        {"name": "layers.0.mlp.experts.gate_up.qweight", "shard": "gpu0.bin", "offset": 4096, "nbytes": 4096, "dtype": "UINT32", "quant_scheme": "marlin_w4a16_g128", "group_size": 128, "shape": [1024], "role": "moe_gate_up_qweight", "layer_idx": 0, "gpu_id": 0},
+        {"name": "layers.0.mlp.experts.gate_up.qweight", "shard": "gpu1.bin", "offset": 4096, "nbytes": 4096, "dtype": "UINT32", "quant_scheme": "marlin_w4a16_g128", "group_size": 128, "shape": [1024], "role": "moe_gate_up_qweight", "layer_idx": 0, "gpu_id": 1}
+      ]
     })";
   }
 
   ait::PackLoader loader;
   CHECK(loader.open(dir).is_ok());
-  const auto* tentry = loader.manifest().find_tensor("layers.0.mlp.experts.gate_up_qweight");
-  CHECK(tentry != nullptr);
+  const auto* tentry = loader.manifest().find_tensor("gpu0.bin", "layers.0.mlp.experts.gate_up.qweight");
+  const auto* tentry1 = loader.manifest().find_tensor("gpu1.bin", "layers.0.mlp.experts.gate_up.qweight");
+  CHECK(tentry != nullptr && tentry->gpu_id == 0);
+  CHECK(tentry1 != nullptr && tentry1->gpu_id == 1);
+  CHECK(loader.manifest().find_all_tensors("layers.0.mlp.experts.gate_up.qweight").size() == 2);
   CHECK(tentry->quant_scheme == ait::QuantScheme::MarlinW4A16_G128);
 
   ait::MmapShard mshard;

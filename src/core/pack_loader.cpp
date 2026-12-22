@@ -131,10 +131,29 @@ Status validate_shard_header(const PackShardHeader& hdr, uint64_t actual_file_si
   return Status::ok();
 }
 
+std::string shard_tensor_key(const std::string& shard_file, const std::string& name) {
+  return shard_file + "::" + name;
+}
+
+const PackTensorEntry* PackManifest::find_tensor(const std::string& shard_file,
+                                                 const std::string& name) const {
+  auto it = shard_tensor_index.find(shard_tensor_key(shard_file, name));
+  if (it == shard_tensor_index.end()) return nullptr;
+  return &tensors[it->second];
+}
+
 const PackTensorEntry* PackManifest::find_tensor(const std::string& name) const {
   auto it = tensor_index.find(name);
   if (it == tensor_index.end()) return nullptr;
   return &tensors[it->second];
+}
+
+std::vector<const PackTensorEntry*> PackManifest::find_all_tensors(const std::string& name) const {
+  std::vector<const PackTensorEntry*> out;
+  for (const auto& t : tensors) {
+    if (t.name == name) out.push_back(&t);
+  }
+  return out;
 }
 
 const PackShardMeta* PackManifest::find_shard(const std::string& filename) const {
@@ -316,7 +335,10 @@ Status PackLoader::open(const std::string& pack_dir) {
         for (const auto& d : sh->as_array()) entry.shape.push_back(d.as_int(0));
       }
       const size_t idx = manifest_.tensors.size();
-      manifest_.tensor_index[entry.name] = idx;
+      manifest_.shard_tensor_index[entry.shard_file + "::" + entry.name] = idx;
+      if (manifest_.tensor_index.find(entry.name) == manifest_.tensor_index.end()) {
+        manifest_.tensor_index[entry.name] = idx;
+      }
       manifest_.tensors.push_back(std::move(entry));
     }
   }
@@ -469,13 +491,20 @@ Status PackLoader::load_shard_to_device(const std::string& filename,
                            MemorySpace::Device, MemorySpace::PinnedHost,
                            stream_handle);
     if (!st) {
+      for (int i = 0; i < 2; ++i) {
+        if (slot_in_flight[i]) done_ev[i].synchronize();
+      }
       ::close(fd);
       return st;
     }
-    if (local_stream.valid()) {
-      done_ev[slot].record(local_stream);
-      slot_in_flight[slot] = true;
+    // Always record completion event on the active stream (caller-supplied OR local)
+    // to prevent DMA overwrite on buffer reuse and prevent UAF when staging_pool frees memory!
+    st = done_ev[slot].record_raw(stream_handle);
+    if (!st) {
+      ::close(fd);
+      return st;
     }
+    slot_in_flight[slot] = true;
 
     file_off += chunk;
     dev_off += chunk;
@@ -483,8 +512,12 @@ Status PackLoader::load_shard_to_device(const std::string& filename,
     slot ^= 1;
   }
 
-  if (local_stream.valid()) {
-    st = local_stream.synchronize();
+  // Wait for ALL in-flight async copies to complete before staging_pool releases pinned host buffers!
+  for (int i = 0; i < 2; ++i) {
+    if (slot_in_flight[i]) {
+      Status sync_st = done_ev[i].synchronize();
+      if (st && !sync_st) st = sync_st;
+    }
   }
   ::close(fd);
   return st;

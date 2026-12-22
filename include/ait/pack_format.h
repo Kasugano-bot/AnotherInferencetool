@@ -31,11 +31,24 @@ namespace ait {
 //
 // Marlin sm_86 W4A16 Bit-Packing Invariant (shared by tools/q4pack and src/kernels):
 //   - Tile geometry: kMarlinTileK = 16, kMarlinTileN = 64, 32 threads/warp.
-//   - Packed tensor shape for weight W[K, N] (K % 16 == 0, N % 64 == 0):
-//       qweight: [K / 16, N * 2] of uint32_t  (8x 4-bit unsigned ints [0..15], zero-point = 8)
-//     Inside each uint32_t word, 8 nibbles are interleaved in order [0, 2, 4, 6, 1, 3, 5, 7]
-//     matching sm_86 lop3 + mma.sync.m16n8k16.row.col register fragment extraction.
-//   - Scales shape: [K / group_size, N] FP16/BF16, permuted into Marlin scale tile order.
+//   - Packed tensor shape for weight W[K, N] (transposed from HF [N, K], K % 16 == 0, N % 64 == 0):
+//       qweight: [K / 16, N * 2] of uint32_t  (logical [K/16, N/64, 32, 4], unsigned 0..15, zp = 8)
+//     For tile (tk, tn), word at offset tn*128 + lane*4 + j (lane in 0..31, col=lane/4, t=lane%4, j in 0..3)
+//     enables coalesced 128-bit ld.global.v4.u32 loads per thread. 8 nibbles LSB->MSB:
+//       bits  0.. 3 (nib 0): (k = 2*t,     n = 16*j + col)      \-> lop3(q, 0x000f000f) = mma b0 (col0)
+//       bits 16..19 (nib 4): (k = 2*t + 1, n = 16*j + col)      /
+//       bits  4.. 7 (nib 1): (k = 2*t + 8, n = 16*j + col)      \-> lop3(q>>4, 0x000f000f) = mma b1 (col0)
+//       bits 20..23 (nib 5): (k = 2*t + 9, n = 16*j + col)      /
+//       bits  8..11 (nib 2): (k = 2*t,     n = 16*j + col + 8)  \-> lop3(q>>8, 0x000f000f) = mma b0 (col1)
+//       bits 24..27 (nib 6): (k = 2*t + 1, n = 16*j + col + 8)  /
+//       bits 12..15 (nib 3): (k = 2*t + 8, n = 16*j + col + 8)  \-> lop3(q>>12, 0x000f000f) = mma b1 (col1)
+//       bits 28..31 (nib 7): (k = 2*t + 9, n = 16*j + col + 8)  /
+//   - Scales shape: [K / group_size, N] FP16, permuted within each 64-col tile by
+//       scale_perm[8*c + m] = c + 8*m  (c, m in 0..7)
+//     so lane i (col = i/4) loads all 8 contiguous scales for its columns at tn*64 + 8*col in 1x 128-bit load.
+//   - W8A16 format (--profile fidelity):
+//       qweight: row-major [N, K] INT8 (symmetric [-127..127]), scales: [N, K / 128] FP16 (or [N] per-channel).
+//   - QuantScheme::None: row-major [N, K] BF16.
 // ---------------------------------------------------------------------------
 
 inline constexpr char kPackMagic[8] = {'Q', '4', 'P', 'K', '0', '0', '0', '1'};
@@ -98,9 +111,10 @@ struct alignas(64) PackShardHeader {
   uint32_t marlin_tile_n;   // 64
   uint32_t quant_flags;     // Bit 0: AWQ-scaled, Bit 1: symmetric zp=8, Bit 2: FP16 scales (0=BF16)
   uint32_t reserved_u32;
-  uint8_t reserved[4096 - 88];
+  uint8_t reserved[4096 - 80];
 };
 static_assert(sizeof(PackShardHeader) == 4096, "PackShardHeader must be exactly one 4096B page");
+static_assert(offsetof(PackShardHeader, header_crc64) == 56, "header_crc64 offset must match Python");
 
 // Compute CRC64-ECMA over an arbitrary byte buffer.
 uint64_t compute_crc64(const void* data, size_t len);
@@ -139,9 +153,14 @@ struct PackManifest {
   ModelConfig model_config;
   std::vector<PackShardMeta> shards;
   std::vector<PackTensorEntry> tensors;
+  // Keyed by "shard_file::tensor_name" to avoid collisions across gpu0/gpu1 & dense_w4/dense_w8.
+  std::unordered_map<std::string, size_t> shard_tensor_index;
+  // Secondary lookup by tensor_name -> first matching index (for globally unique tensors).
   std::unordered_map<std::string, size_t> tensor_index;
 
+  const PackTensorEntry* find_tensor(const std::string& shard_file, const std::string& name) const;
   const PackTensorEntry* find_tensor(const std::string& name) const;
+  std::vector<const PackTensorEntry*> find_all_tensors(const std::string& name) const;
   const PackShardMeta* find_shard(const std::string& filename) const;
 };
 

@@ -30,10 +30,19 @@ Status hc_final_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorVi
                          void*, size_t, void*) {
   return Status::error("ops::hc_final_mix_bf16 not yet implemented (owned by @kernels)");
 }
-Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const TensorView&, const TensorView&,
-                          const TensorView&, const TensorView&, const TensorView&, const TensorView&,
-                          TensorView&, TensorView&, float, void*, size_t, void*) {
+Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const QuantLinearDesc&,
+                          const QuantLinearDesc&, const TensorView&, const TensorView&,
+                          const TensorView&, const TensorView&, TensorView&, TensorView&,
+                          float, void*, size_t, void*) {
   return Status::error("ops::ple_conv_gate_bf16 not yet implemented (owned by @kernels)");
+}
+Status mtp_input_fuse_bf16(const TensorView&, const TensorView&, const TensorView&,
+                           const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&,
+                           TensorView&, float, void*, size_t, void*) {
+  return Status::error("ops::mtp_input_fuse_bf16 not yet implemented (owned by @kernels)");
+}
+Status qsa_split_q_gate_bf16(const TensorView&, TensorView&, TensorView&, void*) {
+  return Status::error("ops::qsa_split_q_gate_bf16 not yet implemented (owned by @kernels)");
 }
 Status moe_router_topk_bf16(const TensorView&, const TensorView&, TensorView&, TensorView&,
                             int32_t, bool, void*) {

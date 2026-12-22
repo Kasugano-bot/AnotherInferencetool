@@ -25,6 +25,12 @@ int main(int argc, char** argv) {
   std::cout << "[ait-server] Estimated per-GPU VRAM: " << budget.total_per_gpu_gib
             << " GiB / " << ait::VramBudgetEstimate::kUsableVramCapGiB
             << " GiB usable (headroom: " << budget.headroom_usable_gib << " GiB)\n";
+  if (budget.exceeds_usable_vram) {
+    std::cerr << "Error: Configuration exceeds RTX 3060 usable VRAM ("
+              << ait::VramBudgetEstimate::kUsableVramCapGiB
+              << " GiB). Use --kv-mode fp8-tiered or fp4-vram.\n";
+    return 1;
+  }
 
   ait::host::TelemetryCollector telemetry;
   telemetry.start(model_cfg, cfg);

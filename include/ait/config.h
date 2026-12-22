@@ -103,11 +103,10 @@ struct ModelConfig {
   int32_t qsa_num_attention_heads = 16;
   int32_t qsa_num_key_value_heads = 2;
   int32_t qsa_head_dim = 256;
-  bool qsa_fused_output_gate = true;  // q_proj[8192,2048] = Q[4096] + sigmoid output gate[4096]
+  bool qsa_fused_output_gate = true;  // Per-head interleaved [16, 512] -> [Q_256, gate_256]; TP=2 [0:4096]/[4096:8192] is head-aligned
   int32_t qsa_indexer_budget = 2048;  // 2048 tokens = 512 compressed blocks
   int32_t qsa_block_size = 4;         // indexer_compress_ratio = 4 -> 65,536 blocks @ 256K
-  int32_t qsa_top_k_blocks = 512;     // indexer_budget / indexer_compress_ratio
-  int32_t qsa_local_window = 512;     // Always-attend recent sliding window
+  int32_t qsa_top_k_blocks = 512;     // Top-512 causal complete blocks (+ incomplete tail 0..3 tokens; NO unconditional local window!)
   int32_t qsa_indexer_n_heads = 4;
   int32_t qsa_indexer_kv_heads = 1;   // index_qk_proj[640,2048] = 4*128 Q + 1*128 K
   int32_t qsa_indexer_head_dim = 128;
@@ -190,7 +189,7 @@ struct RuntimeConfig {
   uint32_t max_batch_size = 4;
 
   // Tier 0 (VRAM per GPU — verified usable cap on RTX 3060 is 11.65 GiB, target < 11.1 GiB!)
-  uint64_t gpu_arena_bytes_per_gpu = 600ULL * 1024 * 1024;
+  uint64_t gpu_arena_bytes_per_gpu = 512ULL * 1024 * 1024;
   uint64_t hot_kv_bytes_per_gpu = 460ULL * 1024 * 1024;
   std::array<int32_t, 2> gpu_ids = {0, 1};
 
@@ -213,7 +212,7 @@ struct RuntimeConfig {
   // HTTP / WebUI Server
   std::string host = "0.0.0.0";
   uint16_t port = 8080;
-  std::string webui_dist_dir = "webui/dist";
+  std::string webui_dist_dir = "web/dist";
   uint32_t telemetry_interval_ms = 250;
   bool verbose = false;
 };
@@ -221,9 +220,10 @@ struct RuntimeConfig {
 struct VramBudgetEstimate {
   static constexpr double kUsableVramCapGiB = 11.65;
   static constexpr double kTargetSafeCapGiB = 11.10;
+  static constexpr double kCudaContextOverheadGiB = 0.30;
 
   double moe_gib = 0.0;
-  double dense_gib = 0.0;  // DeltaNet + QSA + Indexer + Shared + Router + HC-4 + PLE proj
+  double dense_gib = 0.0;  // TP=2 DeltaNet/QSA/Shared + Replicated HC-4/PLE/Indexer/Router
   double lm_head_gib = 0.0;
   double mtp_gib = 0.0;
   double deltanet_state_gib = 0.0;
@@ -232,6 +232,7 @@ struct VramBudgetEstimate {
   double arena_and_ctx_gib = 0.0;
   double total_per_gpu_gib = 0.0;
   double headroom_usable_gib = 0.0;  // 11.65 - total_per_gpu_gib
+  bool exceeds_usable_vram = false;
 };
 
 void apply_profile_defaults(RuntimeConfig& cfg);

@@ -73,7 +73,8 @@ class IoUringReader {
 };
 
 // ===========================================================================
-// 2. Layer-2 Engram / PLE Async Lookup Table (Tier-1 RAM FP8 / Tier-2 NVMe BF16)
+// 2. Layer-1 (0-indexed) PLE / Engram Async Lookup Table (RAM FP8 / NVMe BF16)
+//    Checkpoint key: model.language_model.layers.1.ple.*
 //    Implemented in: src/host/engram_table.cpp (owned by @runtime-host)
 // ===========================================================================
 struct EngramLookupStats {
@@ -97,16 +98,16 @@ class EngramTable {
               PinnedHostPool& pinned_pool);
   void shutdown();
 
-  // Launch asynchronous 16-head N-gram hash lookup during GPU Layer 0-1 execution.
-  // Writes dequantized/summed BF16 embedding [num_tokens, engram_dim] into pinned_out_bf16.
-  // Returns an opaque ticket ID passed to wait_ready().
+  // Launch asynchronous 16-head N-gram hash lookup during GPU Layer 0 execution.
+  // Writes dequantized/summed BF16 embedding [num_tokens, 2048] into pinned_out_bf16.
+  // Returns an opaque ticket ID passed to wait_ready() before Layer 1 PLE runs.
   uint64_t prefetch_async(const int32_t* context_tokens,
                           int32_t total_len,
                           int32_t query_start_pos,
                           int32_t num_query_tokens,
                           void* pinned_out_bf16);
 
-  // Block until the asynchronous prefetch ticket completes (called right before Layer 2).
+  // Block until the asynchronous prefetch ticket completes (called right before Layer 1).
   Status wait_ready(uint64_t ticket);
 
   EngramLookupStats stats() const;
