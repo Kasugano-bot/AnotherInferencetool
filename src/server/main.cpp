@@ -1,5 +1,7 @@
+#include <cstdlib>
 #include <iostream>
 #include <string>
+#include <vector>
 
 #include "ait/config.h"
 #include "ait/host.h"
@@ -12,9 +14,21 @@ int run_http_server(const RuntimeConfig& cfg,
 }  // namespace ait::server
 
 int main(int argc, char** argv) {
+  // Intercept --profile-timing cleanly before core CLI parser (enables per-stage timing breakdown)
+  std::vector<char*> filtered_argv;
+  filtered_argv.reserve(static_cast<size_t>(argc));
+  for (int i = 0; i < argc; ++i) {
+    if (i > 0 && std::string(argv[i]) == "--profile-timing") {
+      ::setenv("AIT_PROFILE_TIMING", "1", 1);
+      continue;
+    }
+    filtered_argv.push_back(argv[i]);
+  }
+
   ait::RuntimeConfig cfg;
   std::string err;
-  if (!ait::parse_cli_args(argc, argv, cfg, err)) {
+  if (!ait::parse_cli_args(static_cast<int>(filtered_argv.size()), filtered_argv.data(), cfg,
+                           err)) {
     std::cerr << "Error: " << err << "\n";
     return 1;
   }
