@@ -561,6 +561,19 @@ void test_tokenizer_and_stream_parser() {
   }
   CHECK(think_ctrl_count == 1);
 
+  // Verify enable_thinking=false without reasoning_effort succeeds cleanly (no conflict!)
+  {
+    ait::host::ChatEncodingOptions off_opts;
+    off_opts.add_generation_prompt = true;
+    off_opts.has_enable_thinking = true;
+    off_opts.enable_thinking = false;
+    off_opts.reasoning_effort.clear();
+    std::vector<int32_t> off_ids;
+    bool off_prefilled = true;
+    CHECK(tok.encode_chat(msgs, nullptr, off_opts, nullptr, off_ids, off_prefilled).is_ok());
+    CHECK(off_prefilled == false);
+  }
+
   // Streaming parser test: reasoning -> </think> -> content -> <tool_call> -> </tool_call> -> <|im_end|>
   ait::host::Qwen4StreamParser parser(tok, /*prefilled_think_open=*/true, nullptr);
   std::vector<int32_t> gen_stream;
