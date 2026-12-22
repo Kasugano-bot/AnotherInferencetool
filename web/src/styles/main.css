@@ -738,6 +738,47 @@ progress.meter::-moz-progress-bar {
   font-size: 0.73rem;
 }
 
+.batch-slots-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-block-end: 0.45rem;
+}
+
+.batch-pips {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+}
+
+.batch-pip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 26px;
+  padding: 0.1rem 0.34rem;
+  border-radius: 4px;
+  font-size: 0.66rem;
+  font-weight: 700;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.batch-pip[data-active="true"] {
+  background: rgba(52, 211, 153, 0.18);
+  border-color: rgba(52, 211, 153, 0.65);
+  color: #6ee7b7;
+}
+
+.batch-queue-warn {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--accent-amber);
+}
+
 .ctx-pct {
   font-size: 0.78rem;
   font-weight: 700;

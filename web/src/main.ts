@@ -287,8 +287,8 @@ class ConsoleApp {
         const snap = normalizeTelemetry(this.demoSim.nextSnapshot());
         this.tpsHistory.push({
           ts: now - i * 1000,
-          decodeTps: snap.inference.decodeTps,
-          rawTps: snap.inference.rawTpsNoMtp,
+          decodeTps: snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
+          rawTps: snap.inference.perSlotDecodeTps || snap.inference.rawTpsNoMtp,
         });
       }
     }
@@ -319,8 +319,11 @@ class ConsoleApp {
     const now = snap.timestampMs || Date.now();
     this.tpsHistory.push({
       ts: now,
-      decodeTps: snap.inference.decodeTps,
-      rawTps: snap.inference.rawTpsNoMtp,
+      decodeTps: snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
+      rawTps:
+        snap.engine.activeBatchSize > 1
+          ? snap.inference.perSlotDecodeTps
+          : snap.inference.rawTpsNoMtp,
     });
 
     const cutoff = now - HISTORY_WINDOW_MS;

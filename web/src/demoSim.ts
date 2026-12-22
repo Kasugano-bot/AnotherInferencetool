@@ -62,6 +62,8 @@ export class DemoSimulator {
         engram_mode: 'ram-fp8',
         mtp_steps: this.mtpSteps,
         max_context: 262_144,
+        max_batch_size: 4,
+        active_batch_size: 1,
         p2p_enabled: false,
         transport: 'pinned_wc',
         cuda_graph_active: true,
@@ -176,6 +178,8 @@ export class DemoSimulator {
       inference: {
         decode_tps: Number(decodeTps.toFixed(1)),
         raw_tps_no_mtp: Number(rawTps.toFixed(1)),
+        aggregate_decode_tps: Number(decodeTps.toFixed(1)),
+        per_slot_decode_tps: Number(decodeTps.toFixed(1)),
         prefill_tps: Number(((isSpeed ? 9140 : 8320) + Math.sin(t * 0.3) * 210).toFixed(0)),
         last_ttft_ms: Number((224 + Math.sin(t * 0.25) * 18).toFixed(1)),
         avg_ttft_ms: 298.4,

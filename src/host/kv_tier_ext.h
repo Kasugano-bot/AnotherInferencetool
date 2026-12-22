@@ -77,4 +77,83 @@ Status kv_tier_restore_from_block_table(KvTierManager& mgr,
                                         const void* d_hot_v_scales,
                                         void* copy_stream);
 
+// ===========================================================================
+// Multi-Slot Continuous Batching Paged Tiered KV Helpers (B = 1..4)
+//
+// Each active (slot_id, logical_blk) maps to a globally unique permanent
+// `idx_phys_blk in [0..max_blocks-1]` assigned by SharedPagedBlockAllocator.
+// Tier-1 Cold RAM archive and GPU Hot LRU are indexed by `idx_phys_blk`
+// (ZERO extra Cold RAM or Hot VRAM across 4 concurrent slots!), while
+// `d_all_block_tables[slot_id * max_blocks + logical_blk]` tracks the live
+// GPU hot slot (or -1 if cold).
+// ===========================================================================
+struct KvPagedBlockRef {
+  int32_t slot_id = 0;
+  int32_t logical_blk = 0;
+  int32_t idx_phys_blk = 0;
+  bool is_partial = false;  // true if appending into an already-started 4-tok block
+};
+
+// Prepare GPU hot slots for an arbitrary batch of (slot, logical, idx_phys) write targets
+// across 1..4 slots before qsa_kv_append / qsa_kv_append_batched.
+Status kv_tier_prepare_write_slots_paged(KvTierManager& mgr,
+                                         int32_t gpu_id,
+                                         int32_t qsa_layer_idx,
+                                         const KvPagedBlockRef* refs,
+                                         int32_t num_refs,
+                                         int32_t* d_all_block_tables,
+                                         int32_t max_blocks_per_slot,
+                                         void* d_hot_k_pool,
+                                         void* d_hot_v_pool,
+                                         void* d_hot_k_scales,
+                                         void* d_hot_v_scales,
+                                         void* compute_stream,
+                                         std::vector<int32_t>& out_hot_slots,
+                                         bool& out_any_evicted);
+
+// Mirror newly written blocks from their assigned GPU hot slots into Tier-1 Cold RAM
+// keyed by each block's unique `idx_phys_blk`.
+Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
+                                    int32_t gpu_id,
+                                    int32_t qsa_layer_idx,
+                                    const int32_t* idx_phys_blks,
+                                    const int32_t* hot_slots,
+                                    int32_t num_blocks,
+                                    const void* d_hot_k_pool,
+                                    const void* d_hot_v_pool,
+                                    const void* d_hot_k_scales,
+                                    const void* d_hot_v_scales,
+                                    void* copy_stream);
+
+// Resolve cold misses across 1..4 concurrent slots, touching all `h_protected_idx_phys`
+// first so resolving one slot's cold miss NEVER evicts any active slot's hot blocks!
+Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
+                                    int32_t gpu_id,
+                                    int32_t qsa_layer_idx,
+                                    const KvPagedBlockRef* misses,
+                                    int32_t num_misses,
+                                    const int32_t* h_protected_idx_phys,
+                                    int32_t num_protected,
+                                    int32_t* d_all_block_tables,
+                                    int32_t max_blocks_per_slot,
+                                    void* d_hot_k_pool,
+                                    void* d_hot_v_pool,
+                                    void* d_hot_k_scales,
+                                    void* d_hot_v_scales,
+                                    void* copy_stream);
+
+// Reclaim hot GPU slots owned by a completed/cancelled conversation's `idx_phys_blks`.
+// Resets `evictions_this_seq = 0` automatically when all hot slots become free.
+void kv_tier_release_phys_blocks(KvTierManager& mgr,
+                                 int32_t gpu_id,
+                                 int32_t qsa_layer_idx,
+                                 const int32_t* idx_phys_blks,
+                                 int32_t num_blocks);
+
+// Query current GPU hot slot for a given `idx_phys_blk` (-1 if cold / not resident).
+int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
+                             int32_t gpu_id,
+                             int32_t qsa_layer_idx,
+                             int32_t idx_phys_blk);
+
 }  // namespace ait::host

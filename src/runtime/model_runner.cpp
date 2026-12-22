@@ -1,6 +1,8 @@
 #include "ait/runtime.h"
+#include "../host/engram_ext.h"
 #include "../host/kv_tier_ext.h"
 #include "../host/mrope_utils.h"
+#include "../host/paged_block_allocator.h"
 #include "../host/telemetry_ext.h"
 
 #include <algorithm>
@@ -12,10 +14,12 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -363,9 +367,109 @@ bool contains(const std::string& haystack, const char* needle) {
   return haystack.find(needle) != std::string::npos;
 }
 
+struct PendingRequest {
+  GenerationRequest req;
+  std::chrono::steady_clock::time_point enqueue_time;
+
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<StreamedToken> token_queue;
+  bool done = false;
+  Status final_status = Status::ok();
+  std::atomic<bool> cancelled{false};
+
+  void push_token(const StreamedToken& tok) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      token_queue.push_back(tok);
+    }
+    cv.notify_one();
+  }
+
+  void finish(Status st) {
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (!done) {
+        final_status = std::move(st);
+        done = true;
+      }
+    }
+    cv.notify_all();
+  }
+};
+
+struct SlotState {
+  int32_t slot_id = 0;
+  enum class Phase : uint8_t { Free = 0, Prefilling = 1, Decoding = 2 };
+  Phase phase = Phase::Free;
+
+  std::shared_ptr<PendingRequest> req;
+  std::chrono::steady_clock::time_point admit_time;
+  std::chrono::steady_clock::time_point first_tok_time;
+
+  std::vector<int32_t> context;
+  int32_t prompt_len = 0;
+  int32_t prefill_pos = 0;
+  int32_t snapshot_target_len = -1;
+  bool radix_snapshot_saved = false;
+  int32_t prefix_hit_tokens = 0;
+
+  std::vector<int32_t> prompt_pos_3xT;
+  int32_t mrope_delta = 0;
+  std::vector<uint16_t> h_vis_embeddings;
+  size_t vis_cursor = 0;
+  size_t mtp_vis_cursor = 0;
+  double vit_encode_ms = 0.0;
+  double vit_h2d_ms = 0.0;
+
+  int32_t qsa_seq_len = 0;
+  int32_t mtp_seq_len = 0;
+  bool mtp_full_synced = false;
+  bool mtp_ready_for_draft = false;
+
+  int32_t last_tok = 0;
+  uint32_t generated_count = 0;
+  uint32_t decode_steps = 0;
+  double ttft_ms = 0.0;
+  double prefill_tps = 0.0;
+  bool initialized = false;
+
+  void clear_for_free() {
+    phase = Phase::Free;
+    req.reset();
+    context.clear();
+    prompt_len = 0;
+    prefill_pos = 0;
+    snapshot_target_len = -1;
+    radix_snapshot_saved = false;
+    prefix_hit_tokens = 0;
+    prompt_pos_3xT.clear();
+    mrope_delta = 0;
+    h_vis_embeddings.clear();
+    vis_cursor = 0;
+    mtp_vis_cursor = 0;
+    vit_encode_ms = 0.0;
+    vit_h2d_ms = 0.0;
+    qsa_seq_len = 0;
+    mtp_seq_len = 0;
+    mtp_full_synced = false;
+    mtp_ready_for_draft = false;
+    last_tok = 0;
+    generated_count = 0;
+    decode_steps = 0;
+    ttft_ms = 0.0;
+    prefill_tps = 0.0;
+    initialized = false;
+  }
+};
+
 }  // namespace
 
 struct ModelRunner::Impl {
+  static constexpr int32_t kMaxSlots = static_cast<int32_t>(RuntimeConfig::kMaxSupportedBatchSize);
+  static constexpr int32_t kMaxDecodeM = 5;  // Supports MTP K=0..4 (verify M=1..5) and Batched B=1..4
+  static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+
   ModelConfig model_cfg;
   RuntimeConfig rt_cfg;
   host::TelemetryCollector* telemetry = nullptr;
@@ -374,8 +478,26 @@ struct ModelRunner::Impl {
   bool profile_timing = false;
   RequestTimingReport req_timing;
 
-  std::mutex exec_mu;
+  int32_t max_slots = kMaxSlots;
+  int32_t max_blocks_per_slot = 65536;
+  host::SharedPagedBlockAllocator block_allocator;
+
+  // Maintenance & continuous-batching scheduler synchronization
+  std::mutex maint_mu;  // Serializes switch_profile() and shutdown()
+  std::mutex sched_mu;
+  std::condition_variable sched_cv;
+  std::condition_variable pause_cv;
+  std::deque<std::shared_ptr<PendingRequest>> pending_queue;
+  bool stop_scheduler = false;
+  bool pause_requested = false;
+  bool scheduler_paused = false;
+  std::thread scheduler_thread;
+
+  std::array<SlotState, kMaxSlots> slots;
+  int32_t next_prefill_rr = 0;
+
   std::atomic<uint32_t> active_requests{0};
+  std::atomic<uint32_t> active_batch_size{0};
   std::atomic<uint32_t> queued_requests{0};
 
   PackLoader pack;
@@ -396,10 +518,9 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_engram_stage;
   PinnedHostPool::Allocation h_pos_stage;
   PinnedHostPool::Allocation h_tok_out_stage;
-  PinnedHostPool::Allocation h_dyn_pos_stage;  // [0]=main_sp, [1]=main_sl, [2]=mtp_sp, [3]=mtp_sl
-
-  static constexpr int32_t kMaxDecodeM = 5;  // Supports K=0..4 (verify M=1..5)
-  static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+  PinnedHostPool::Allocation h_dyn_pos_stage;       // [0]=main_sp, [1]=main_sl, [2]=mtp_sp, [3]=mtp_sl
+  PinnedHostPool::Allocation h_batched_meta_stage;  // [0..3]=slot_ids, [4..7]=sp, [8..11]=sl, [12..15]=delta
+  PinnedHostPool::Allocation h_bt_shadow;           // [max_slots * max_blocks_per_slot] int32 race-free shadow
 
   struct QsaTailBackup {
     void* tail_bf16 = nullptr;
@@ -411,20 +532,27 @@ struct ModelRunner::Impl {
   };
 
   // Fixed-address Decode & MTP scratch workspace carved ONCE from the bottom of DeviceArena
-  // (0.00 GiB extra VRAM!) so CUDA Graphs bind permanent device pointers and MTP partial-accept
-  // rollback replays ONLY recurrent states (~0.65 ms) instead of all 40 layers (~16.5 ms)!
+  // (0.00 GiB extra VRAM!) so CUDA Graphs bind permanent device pointers for BOTH B=1 (M=1..5)
+  // and Batched B=2..4!
   struct DecodeScratch {
     bool allocated = false;
     void* ws = nullptr;
     size_t ws_bytes = 0;
 
-    // Device-resident dynamic position scalars for 1-launch Decode/MTP CUDA Graphs
+    // Device-resident dynamic position scalars for B=1 Decode/MTP CUDA Graphs
     int32_t* d_dyn_start_pos = nullptr;
     int32_t* d_dyn_seq_len = nullptr;
     int32_t* d_mtp_dyn_start_pos = nullptr;
     int32_t* d_mtp_dyn_seq_len = nullptr;
 
-    // Fixed main 40-layer decode scratch (max M = kMaxDecodeM)
+    // Device-resident per-step batched metadata block (16 contiguous int32s, 1-copy H2D in Graph!)
+    int32_t* d_batched_meta = nullptr;
+    int32_t* d_slot_ids = nullptr;              // [4]
+    int32_t* d_start_pos_per_slot = nullptr;    // [4]
+    int32_t* d_seq_len_per_slot = nullptr;      // [4]
+    int32_t* d_mrope_delta_per_slot = nullptr;  // [4]
+
+    // Fixed main 40-layer decode scratch (max M = kMaxDecodeM = 5)
     TensorView d_hc;
     TensorView d_hc_ple;
     TensorView d_x;
@@ -457,27 +585,30 @@ struct ModelRunner::Impl {
     TensorView d_final;
     TensorView d_local_logits;
     TensorView d_logits;
-    TensorView d_h39;
-    TensorView d_h39_verify;
+    TensorView d_h39_pool;    // [kMaxSlots=4, HC_DIM] per-slot last pre-mixer H_39
+    TensorView d_h39_verify;  // [kMaxDecodeM=5, HC_DIM]
 
     // Fixed MTP draft & sync scratch
     TensorView d_mtp_h_cur;
     TensorView d_mtp_emb;
     TensorView d_mtp_hc;
     TensorView d_mtp_h_in;
-    TensorView d_tok_out;
+    TensorView d_tok_out;  // [kMaxDecodeM=5] int32
     TensorView d_draft_in;
     TensorView d_acc_out;
     TensorView d_num_acc_out;
 
-    // Lightweight MTP Verify Replay Cache (~1.9 MiB inside existing DeviceArena):
-    // Written directly during verify (0 extra D2D copies for DeltaNet & QSA idx_k!)
+    // Lightweight MTP Verify Replay Cache (~1.9 MiB inside existing DeviceArena)
     std::vector<TensorView> verify_dn_qkv;
     std::vector<TensorView> verify_dn_z;
     std::vector<TensorView> verify_dn_a;
     std::vector<TensorView> verify_dn_b;
     TensorView verify_ple_hc_in;
     std::vector<TensorView> verify_qsa_idx_k;
+
+    TensorView d_h39_for_slot(int32_t slot_id) const {
+      return d_h39_pool.slice_dim0(slot_id, 1);
+    }
   };
 
   struct PerGpuDevice {
@@ -506,34 +637,120 @@ struct ModelRunner::Impl {
     QuantLinearDesc lm_head;
     MtpDeviceWeights mtp_weights;
 
+    // 4-slot isolated 30L DeltaNet pools + 1-slot MTP rollback backup
     void* deltanet_state_buf = nullptr;
     size_t deltanet_state_bytes = 0;
     void* deltanet_backup_buf = nullptr;
-    std::vector<kernels::deltanet::DeltaNetLayerState> dn_states;
+    size_t deltanet_single_slot_bytes = 0;
+    std::vector<TensorView> dn_ssm_pools;   // [n_dn], each [max_slots, v_local, 128, 128] FP32
+    std::vector<TensorView> dn_conv_pools;  // [n_dn], each [max_slots, conv_dim_local, 3] BF16
 
+    // 4-slot isolated Layer-1 PLE conv state pool + 1-slot MTP backup
     void* ple_conv_state_buf = nullptr;
+    size_t ple_conv_single_slot_bytes = 0;
     void* ple_conv_backup_buf = nullptr;
-    TensorView ple_conv_state;
+    TensorView ple_conv_states_pool;  // [max_slots, 8192, 9] BF16
 
+    // Shared 256K QSA pools + per-slot paged block tables & tails (ZERO extra KV/Indexer VRAM!)
+    void* d_all_indexer_bt_buf = nullptr;
+    int32_t* d_all_indexer_block_tables = nullptr;  // [max_slots * max_blocks] int32
     std::vector<void*> qsa_kv_allocs;
     std::vector<kernels::qsa::QsaLayerCacheView> qsa_caches;
+    std::vector<TensorView> qsa_indexer_tails_pool;   // [n_qsa], each [max_slots, 4, 1, 128] BF16
+    std::vector<int32_t*> qsa_indexer_tail_pos_pool;  // [n_qsa], each [max_slots * 3] int32
+    std::vector<int32_t*> qsa_indexer_tail_len_pool;  // [n_qsa], each [max_slots] int32
+    std::vector<int32_t*> d_layer_block_tables;       // [n_qsa], non-null only in tiered mode
     std::vector<QsaTailBackup> qsa_tail_backups;
     size_t qsa_indexer_bytes = 0;
     size_t qsa_kv_bytes = 0;
     size_t qsa_block_kv_bytes = 0;
     int32_t qsa_gpu_slots = 0;
 
-    // Captured CUDA Graphs: decode_graphs[m] for M=1..5 main 40L decode, plus mtp_draft_graph (M=1)
-    std::array<CudaGraph, 6> decode_graphs;
-    std::array<bool, 6> graph_captured = {false, false, false, false, false, false};
-    std::array<bool, 6> graph_warmed_up = {false, false, false, false, false, false};
-    std::array<bool, 6> graph_failed = {false, false, false, false, false, false};
-    CudaGraph mtp_draft_graph;
-    bool mtp_graph_captured = false;
-    bool mtp_graph_warmed_up = false;
-    bool mtp_graph_failed = false;
+    // Captured CUDA Graphs:
+    //   - Single-slot B=1: decode_graphs[slot][m] (m=1..5) + mtp_draft_graphs[slot]
+    //   - Batched B=2..4:  batched_decode_graphs[B] (dynamic d_slot_ids[B] on device!)
+    std::array<std::array<CudaGraph, 6>, kMaxSlots> decode_graphs;
+    std::array<std::array<bool, 6>, kMaxSlots> graph_captured{};
+    std::array<std::array<bool, 6>, kMaxSlots> graph_warmed_up{};
+    std::array<std::array<bool, 6>, kMaxSlots> graph_failed{};
+    std::array<CudaGraph, kMaxSlots> mtp_draft_graphs;
+    std::array<bool, kMaxSlots> mtp_graph_captured{};
+    std::array<bool, kMaxSlots> mtp_graph_warmed_up{};
+    std::array<bool, kMaxSlots> mtp_graph_failed{};
+
+    std::array<CudaGraph, kMaxSlots + 1> batched_decode_graphs;
+    std::array<bool, kMaxSlots + 1> batched_graph_captured{};
+    std::array<bool, kMaxSlots + 1> batched_graph_warmed_up{};
+    std::array<bool, kMaxSlots + 1> batched_graph_failed{};
 
     GpuVramBreakdown vram_bd;
+
+    kernels::deltanet::DeltaNetLayerState dn_slot_state(int32_t dn_idx, int32_t slot_id) const {
+      kernels::deltanet::DeltaNetLayerState st;
+      st.ssm_state = dn_ssm_pools[static_cast<size_t>(dn_idx)].slice_dim0(slot_id, 1);
+      st.conv_state = dn_conv_pools[static_cast<size_t>(dn_idx)].slice_dim0(slot_id, 1);
+      return st;
+    }
+
+    TensorView ple_slot_state(int32_t slot_id) const {
+      return ple_conv_states_pool.slice_dim0(slot_id, 1);
+    }
+
+    kernels::qsa::QsaLayerCacheView make_slot_qsa_view(int32_t q,
+                                                       int32_t slot_id,
+                                                       int32_t seq_len,
+                                                       int32_t max_blocks_stride,
+                                                       bool is_tiered,
+                                                       const int32_t* dyn_sp = nullptr,
+                                                       const int32_t* dyn_sl = nullptr) const {
+      auto c = qsa_caches[static_cast<size_t>(q)];
+      const int8_t dev_id = static_cast<int8_t>(device_id);
+      c.seq_len = seq_len;
+      c.indexer_tail_len = seq_len % std::max<int32_t>(1, c.block_size);
+      c.indexer_k_tail_bf16 = qsa_indexer_tails_pool[static_cast<size_t>(q)].slice_dim0(slot_id, 1);
+      c.indexer_tail_start_pos = TensorView::make_contiguous(
+          qsa_indexer_tail_pos_pool[static_cast<size_t>(q)] + slot_id * 3, {3, 1}, DType::INT32,
+          MemorySpace::Device, dev_id);
+      int32_t* kv_bt_base = is_tiered ? d_layer_block_tables[static_cast<size_t>(q)]
+                                      : d_all_indexer_block_tables;
+      if (kv_bt_base) {
+        c.block_table = TensorView::make_contiguous(
+            kv_bt_base + static_cast<int64_t>(slot_id) * max_blocks_stride, {max_blocks_stride},
+            DType::INT32, MemorySpace::Device, dev_id);
+      }
+      if (d_all_indexer_block_tables) {
+        c.indexer_block_table = TensorView::make_contiguous(
+            d_all_indexer_block_tables + static_cast<int64_t>(slot_id) * max_blocks_stride,
+            {max_blocks_stride}, DType::INT32, MemorySpace::Device, dev_id);
+      }
+      c.d_start_pos = dyn_sp;
+      c.d_seq_len = dyn_sl;
+      return c;
+    }
+
+    kernels::qsa::QsaBatchedSlotViews make_batched_qsa_views(int32_t q,
+                                                             int32_t batch_size,
+                                                             int32_t total_slots,
+                                                             int32_t max_blocks_stride,
+                                                             bool is_tiered) const {
+      kernels::qsa::QsaBatchedSlotViews sv;
+      sv.batch_size = batch_size;
+      sv.max_slots = total_slots;
+      sv.max_blocks_per_slot = max_blocks_stride;
+      sv.d_slot_ids = dec.d_slot_ids;
+      sv.d_start_pos_per_slot = dec.d_start_pos_per_slot;
+      sv.d_seq_len_per_slot = dec.d_seq_len_per_slot;
+      sv.d_mrope_delta_per_slot = dec.d_mrope_delta_per_slot;
+      sv.d_all_block_tables = is_tiered ? d_layer_block_tables[static_cast<size_t>(q)]
+                                        : d_all_indexer_block_tables;
+      sv.d_all_indexer_block_tables = is_tiered ? d_all_indexer_block_tables : nullptr;
+      sv.indexer_k_tails_pool = qsa_indexer_tails_pool[static_cast<size_t>(q)].data;
+      sv.d_indexer_tail_start_pos_per_slot = qsa_indexer_tail_pos_pool[static_cast<size_t>(q)];
+      // Leave nullptr so batched QSA kernels always derive exact tail_len = d_start_pos_per_slot[slot] % block_size
+      // seamlessly across Prefill / B=1 / B=2..4 transitions with zero stale host/device state!
+      sv.d_indexer_tail_len_per_slot = nullptr;
+      return sv;
+    }
   };
 
   std::array<PerGpuDevice, 2> gpus;
@@ -546,6 +763,8 @@ struct ModelRunner::Impl {
   double ttft_sum_ms = 0.0;
   double last_vit_encode_ms = 0.0;
   double last_vit_stream_h2d_ms = 0.0;
+  double ema_agg_decode_tps = 0.0;
+  double ema_slot_decode_tps = 0.0;
 
   Status run_dual_gpu(const std::function<Status(int)>& fn) {
     gpus[0].worker.submit([&]() { return fn(0); });
@@ -559,17 +778,39 @@ struct ModelRunner::Impl {
   void invalidate_cuda_graphs() {
     for (int g = 0; g < 2; ++g) {
       auto& dev = gpus[static_cast<size_t>(g)];
-      for (size_t k = 0; k < dev.decode_graphs.size(); ++k) {
-        dev.decode_graphs[k].destroy();
-        dev.graph_captured[k] = false;
-        dev.graph_warmed_up[k] = false;
-        dev.graph_failed[k] = false;
+      for (int s = 0; s < kMaxSlots; ++s) {
+        for (size_t k = 0; k < dev.decode_graphs[static_cast<size_t>(s)].size(); ++k) {
+          dev.decode_graphs[static_cast<size_t>(s)][k].destroy();
+          dev.graph_captured[static_cast<size_t>(s)][k] = false;
+          dev.graph_warmed_up[static_cast<size_t>(s)][k] = false;
+          dev.graph_failed[static_cast<size_t>(s)][k] = false;
+        }
+        dev.mtp_draft_graphs[static_cast<size_t>(s)].destroy();
+        dev.mtp_graph_captured[static_cast<size_t>(s)] = false;
+        dev.mtp_graph_warmed_up[static_cast<size_t>(s)] = false;
+        dev.mtp_graph_failed[static_cast<size_t>(s)] = false;
       }
-      dev.mtp_draft_graph.destroy();
-      dev.mtp_graph_captured = false;
-      dev.mtp_graph_warmed_up = false;
-      dev.mtp_graph_failed = false;
+      for (size_t b = 0; b < dev.batched_decode_graphs.size(); ++b) {
+        dev.batched_decode_graphs[b].destroy();
+        dev.batched_graph_captured[b] = false;
+        dev.batched_graph_warmed_up[b] = false;
+        dev.batched_graph_failed[b] = false;
+      }
     }
+  }
+
+  bool any_cuda_graph_captured() const {
+    if (!rt_cfg.enable_cuda_graph) return false;
+    const auto& dev0 = gpus[0];
+    for (int b = 2; b <= kMaxSlots; ++b) {
+      if (dev0.batched_graph_captured[static_cast<size_t>(b)]) return true;
+    }
+    for (int s = 0; s < kMaxSlots; ++s) {
+      for (size_t m = 1; m < 6; ++m) {
+        if (dev0.graph_captured[static_cast<size_t>(s)][m]) return true;
+      }
+    }
+    return false;
   }
 
   // Reserve permanent fixed-address Decode & MTP scratch buffers from the bottom of DeviceArena.
@@ -600,16 +841,22 @@ struct ModelRunner::Impl {
     d.ws_bytes = kSharedWsBytes;
     d.ws = dev.arena.alloc(d.ws_bytes, 256);
 
-    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(16 * sizeof(int32_t), 256));
+    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(32 * sizeof(int32_t), 256));
     if (!d.ws || !dyn_block) {
       return Status::error("Failed to reserve fixed DecodeScratch from DeviceArena");
     }
-    memset_device_zero(dev.device_id, dyn_block, 16 * sizeof(int32_t),
+    memset_device_zero(dev.device_id, dyn_block, 32 * sizeof(int32_t),
                        dev.compute_stream.native_handle());
     d.d_dyn_start_pos = dyn_block + 0;
     d.d_dyn_seq_len = dyn_block + 1;
     d.d_mtp_dyn_start_pos = dyn_block + 2;
     d.d_mtp_dyn_seq_len = dyn_block + 3;
+
+    d.d_batched_meta = dyn_block + 16;
+    d.d_slot_ids = d.d_batched_meta + 0;
+    d.d_start_pos_per_slot = d.d_batched_meta + 4;
+    d.d_seq_len_per_slot = d.d_batched_meta + 8;
+    d.d_mrope_delta_per_slot = d.d_batched_meta + 12;
 
     d.d_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
     d.d_hc_ple = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
@@ -643,14 +890,14 @@ struct ModelRunner::Impl {
     d.d_final = dev.arena.alloc_tensor({M, H}, DType::BF16);
     d.d_local_logits = dev.arena.alloc_tensor({M, model_cfg.vocab_size / 2}, DType::BF16);
     d.d_logits = dev.arena.alloc_tensor({M, model_cfg.vocab_size}, DType::BF16);
-    d.d_h39 = dev.arena.alloc_tensor({1, HC_DIM}, DType::BF16);
+    d.d_h39_pool = dev.arena.alloc_tensor({kMaxSlots, HC_DIM}, DType::BF16);
     d.d_h39_verify = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
 
     d.d_mtp_h_cur = dev.arena.alloc_tensor({1, HC_DIM}, DType::BF16);
     d.d_mtp_emb = dev.arena.alloc_tensor({M, H}, DType::BF16);
     d.d_mtp_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
     d.d_mtp_h_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
-    d.d_tok_out = dev.arena.alloc_tensor({1}, DType::INT32);
+    d.d_tok_out = dev.arena.alloc_tensor({M}, DType::INT32);
     d.d_draft_in = dev.arena.alloc_tensor({M}, DType::INT32);
     d.d_acc_out = dev.arena.alloc_tensor({M}, DType::INT32);
     d.d_num_acc_out = dev.arena.alloc_tensor({1}, DType::INT32);
@@ -671,7 +918,8 @@ struct ModelRunner::Impl {
       d.verify_qsa_idx_k[static_cast<size_t>(q)] = dev.arena.alloc_tensor({1, M, idx_hkv, idx_hd}, DType::BF16);
     }
 
-    if (d.d_logits.empty() || d.verify_dn_qkv.back().empty() || d.verify_qsa_idx_k.back().empty()) {
+    if (d.d_logits.empty() || d.d_h39_pool.empty() || d.verify_dn_qkv.back().empty() ||
+        d.verify_qsa_idx_k.back().empty()) {
       return Status::error("DeviceArena exhausted allocating DecodeScratch");
     }
     d.allocated = true;
@@ -839,6 +1087,7 @@ struct ModelRunner::Impl {
     auto& dev = gpus[static_cast<size_t>(gpu_idx)];
     release_states_and_kv(gpu_idx);
 
+    const int32_t S = max_slots;
     const int32_t n_dn = std::max<int32_t>(1, model_cfg.num_deltanet_layers());
     const int32_t v_local = std::max<int32_t>(1, model_cfg.deltanet_num_v_heads / 2);
     const int32_t kd = model_cfg.deltanet_key_head_dim;
@@ -847,43 +1096,51 @@ struct ModelRunner::Impl {
         ((model_cfg.deltanet_num_k_heads * kd) * 2 + model_cfg.deltanet_num_v_heads * vd) / 2;
     const int32_t conv_hist = std::max<int32_t>(1, model_cfg.deltanet_conv_kernel_size - 1);
 
-    const size_t ssm_bytes_per_layer =
+    const size_t ssm_slot_bytes =
         static_cast<size_t>(v_local) * static_cast<size_t>(kd) * static_cast<size_t>(vd) * 4ULL;
-    const size_t conv_bytes_per_layer =
+    const size_t conv_slot_bytes =
         static_cast<size_t>(conv_dim_local) * static_cast<size_t>(conv_hist) * 2ULL;
-    const size_t layer_stride = ((ssm_bytes_per_layer + conv_bytes_per_layer + 255ULL) & ~255ULL);
-    dev.deltanet_state_bytes = static_cast<size_t>(n_dn) * layer_stride;
+    const size_t ssm_pool_bytes = (static_cast<size_t>(S) * ssm_slot_bytes + 255ULL) & ~255ULL;
+    const size_t conv_pool_bytes = (static_cast<size_t>(S) * conv_slot_bytes + 255ULL) & ~255ULL;
+    const size_t layer_pool_stride = ssm_pool_bytes + conv_pool_bytes;
+    const size_t single_layer_stride = ((ssm_slot_bytes + conv_slot_bytes + 255ULL) & ~255ULL);
+
+    dev.deltanet_state_bytes = static_cast<size_t>(n_dn) * layer_pool_stride;
+    dev.deltanet_single_slot_bytes = static_cast<size_t>(n_dn) * single_layer_stride;
 
     Status st = alloc_device_bytes(dev.device_id, dev.deltanet_state_bytes, dev.deltanet_state_buf);
     if (!st) return st;
-    st = alloc_device_bytes(dev.device_id, dev.deltanet_state_bytes, dev.deltanet_backup_buf);
+    // Only 1-slot backup needed for B=1 MTP rollback (saves ~92 MiB/GPU!)
+    st = alloc_device_bytes(dev.device_id, dev.deltanet_single_slot_bytes, dev.deltanet_backup_buf);
     if (!st) return st;
     memset_device_zero(dev.device_id, dev.deltanet_state_buf, dev.deltanet_state_bytes,
                        dev.compute_stream.native_handle());
 
-    dev.dn_states.resize(static_cast<size_t>(n_dn));
+    dev.dn_ssm_pools.resize(static_cast<size_t>(n_dn));
+    dev.dn_conv_pools.resize(static_cast<size_t>(n_dn));
     for (int32_t i = 0; i < n_dn; ++i) {
-      uint8_t* base =
-          static_cast<uint8_t*>(dev.deltanet_state_buf) + static_cast<size_t>(i) * layer_stride;
-      dev.dn_states[static_cast<size_t>(i)].ssm_state = TensorView::make_contiguous(
-          base, {1, v_local, kd, vd}, DType::FP32, MemorySpace::Device,
+      uint8_t* base = static_cast<uint8_t*>(dev.deltanet_state_buf) +
+                      static_cast<size_t>(i) * layer_pool_stride;
+      dev.dn_ssm_pools[static_cast<size_t>(i)] = TensorView::make_contiguous(
+          base, {S, v_local, kd, vd}, DType::FP32, MemorySpace::Device,
           static_cast<int8_t>(dev.device_id));
-      dev.dn_states[static_cast<size_t>(i)].conv_state = TensorView::make_contiguous(
-          base + ssm_bytes_per_layer, {1, conv_dim_local, conv_hist}, DType::BF16,
+      dev.dn_conv_pools[static_cast<size_t>(i)] = TensorView::make_contiguous(
+          base + ssm_pool_bytes, {S, conv_dim_local, conv_hist}, DType::BF16,
           MemorySpace::Device, static_cast<int8_t>(dev.device_id));
     }
 
-    const size_t ple_conv_bytes =
+    dev.ple_conv_single_slot_bytes =
         static_cast<size_t>(model_cfg.hc_stream_dim()) *
         static_cast<size_t>(model_cfg.engram_conv_state_len()) * 2ULL;
-    st = alloc_device_bytes(dev.device_id, ple_conv_bytes, dev.ple_conv_state_buf);
+    const size_t ple_pool_bytes = static_cast<size_t>(S) * dev.ple_conv_single_slot_bytes;
+    st = alloc_device_bytes(dev.device_id, ple_pool_bytes, dev.ple_conv_state_buf);
     if (!st) return st;
-    st = alloc_device_bytes(dev.device_id, ple_conv_bytes, dev.ple_conv_backup_buf);
+    st = alloc_device_bytes(dev.device_id, dev.ple_conv_single_slot_bytes, dev.ple_conv_backup_buf);
     if (!st) return st;
-    memset_device_zero(dev.device_id, dev.ple_conv_state_buf, ple_conv_bytes,
+    memset_device_zero(dev.device_id, dev.ple_conv_state_buf, ple_pool_bytes,
                        dev.compute_stream.native_handle());
-    dev.ple_conv_state = TensorView::make_contiguous(
-        dev.ple_conv_state_buf, {1, model_cfg.hc_stream_dim(), model_cfg.engram_conv_state_len()},
+    dev.ple_conv_states_pool = TensorView::make_contiguous(
+        dev.ple_conv_state_buf, {S, model_cfg.hc_stream_dim(), model_cfg.engram_conv_state_len()},
         DType::BF16, MemorySpace::Device, static_cast<int8_t>(dev.device_id));
 
     const int32_t n_qsa_total =
@@ -894,6 +1151,17 @@ struct ModelRunner::Impl {
         (rt_cfg.max_context + static_cast<uint32_t>(blk_sz) - 1) / static_cast<uint32_t>(blk_sz));
     const int32_t kv_heads_local = std::max<int32_t>(1, model_cfg.qsa_num_key_value_heads / 2);
     const int32_t head_dim = model_cfg.qsa_head_dim;
+
+    // Shared [max_slots, max_blocks] physical block table (reused as BOTH KV & Indexer table
+    // in Fp4Vram/Fp8Vram, and permanent GPU Indexer block table in Fp8Tiered/Bf16Tiered!).
+    const size_t all_idx_bt_bytes =
+        static_cast<size_t>(S) * static_cast<size_t>(max_blocks) * sizeof(int32_t);
+    st = alloc_device_bytes(dev.device_id, all_idx_bt_bytes, dev.d_all_indexer_bt_buf);
+    if (!st) return st;
+    dev.d_all_indexer_block_tables = static_cast<int32_t*>(dev.d_all_indexer_bt_buf);
+    st = memset_device_byte(dev.device_id, dev.d_all_indexer_bt_buf, 0xFF, all_idx_bt_bytes,
+                            dev.compute_stream.native_handle());
+    if (!st) return st;
 
     DType kv_dt = DType::FP4_E2M1;
     size_t elem_packed_dim = static_cast<size_t>(head_dim) / 2;
@@ -928,9 +1196,13 @@ struct ModelRunner::Impl {
     dev.qsa_gpu_slots = gpu_slots;
 
     dev.qsa_caches.resize(static_cast<size_t>(n_qsa_total));
+    dev.qsa_indexer_tails_pool.resize(static_cast<size_t>(n_qsa_total));
+    dev.qsa_indexer_tail_pos_pool.assign(static_cast<size_t>(n_qsa_total), nullptr);
+    dev.qsa_indexer_tail_len_pool.assign(static_cast<size_t>(n_qsa_total), nullptr);
+    dev.d_layer_block_tables.assign(static_cast<size_t>(n_qsa_total), nullptr);
     dev.qsa_tail_backups.resize(static_cast<size_t>(n_qsa_total));
     dev.qsa_indexer_bytes = 0;
-    dev.qsa_kv_bytes = 0;
+    dev.qsa_kv_bytes = all_idx_bt_bytes;
 
     for (int32_t q = 0; q < n_qsa_total; ++q) {
       auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -951,21 +1223,27 @@ struct ModelRunner::Impl {
                                  static_cast<size_t>(c.indexer_head_dim);
       const size_t idx_s_bytes =
           static_cast<size_t>(max_blocks) * static_cast<size_t>(c.indexer_kv_heads) * 2ULL;
-      const size_t idx_tail_bytes =
+      const size_t idx_tail_slot_bytes =
           static_cast<size_t>(blk_sz) * static_cast<size_t>(c.indexer_kv_heads) *
           static_cast<size_t>(c.indexer_head_dim) * 2ULL;
-      const size_t idx_tail_pos_bytes = 3ULL * sizeof(int32_t);
+      const size_t idx_tail_pool_bytes = static_cast<size_t>(S) * idx_tail_slot_bytes;
+      const size_t idx_tail_pos_slot_bytes = 3ULL * sizeof(int32_t);
+      const size_t idx_tail_pos_pool_bytes = static_cast<size_t>(S) * idx_tail_pos_slot_bytes;
+      const size_t idx_tail_len_pool_bytes = static_cast<size_t>(S) * sizeof(int32_t);
+
       const size_t kv_pool_bytes = static_cast<size_t>(gpu_slots) * block_kv_bytes;
       const size_t kv_scale_bytes = static_cast<size_t>(gpu_slots) * scale_bytes_per_block;
-      // Non-tiered modes (Fp4Vram / Fp8Vram) leave block_table empty for zero-overhead identity slot=blk_id!
-      // Tiered modes (Fp8Tiered / Bf16Tiered) allocate block_table and initialize all entries to -1 (cold).
-      const size_t bt_bytes = is_tiered ? (static_cast<size_t>(max_blocks) * sizeof(int32_t)) : 0ULL;
+      // Tiered modes allocate per-layer [max_slots, max_blocks] hot-slot block tables;
+      // Non-tiered modes share dev.d_all_indexer_block_tables (0 extra VRAM per layer!).
+      const size_t bt_bytes = is_tiered ? all_idx_bt_bytes : 0ULL;
 
-      // Include backup slots for indexer_k_tail_bf16 & indexer_tail_start_pos for exact MTP rollback
       const size_t total_layer_bytes =
           ((idx_k_bytes + 255ULL) & ~255ULL) + ((idx_s_bytes + 255ULL) & ~255ULL) +
-          2ULL * ((idx_tail_bytes + 255ULL) & ~255ULL) +
-          2ULL * ((idx_tail_pos_bytes + 255ULL) & ~255ULL) +
+          ((idx_tail_pool_bytes + 255ULL) & ~255ULL) +
+          ((idx_tail_pos_pool_bytes + 255ULL) & ~255ULL) +
+          ((idx_tail_len_pool_bytes + 255ULL) & ~255ULL) +
+          ((idx_tail_slot_bytes + 255ULL) & ~255ULL) +
+          ((idx_tail_pos_slot_bytes + 255ULL) & ~255ULL) +
           2ULL * ((kv_pool_bytes + 255ULL) & ~255ULL) +
           2ULL * ((kv_scale_bytes + 255ULL) & ~255ULL) + ((bt_bytes + 255ULL) & ~255ULL);
 
@@ -988,19 +1266,27 @@ struct ModelRunner::Impl {
       c.indexer_k_scales = TensorView::make_contiguous(
           bump(idx_s_bytes), {max_blocks, c.indexer_kv_heads}, DType::FP16, MemorySpace::Device,
           static_cast<int8_t>(dev.device_id));
-      c.indexer_k_tail_bf16 = TensorView::make_contiguous(
-          bump(idx_tail_bytes), {1, blk_sz, c.indexer_kv_heads, c.indexer_head_dim}, DType::BF16,
-          MemorySpace::Device, static_cast<int8_t>(dev.device_id));
+
+      dev.qsa_indexer_tails_pool[static_cast<size_t>(q)] = TensorView::make_contiguous(
+          bump(idx_tail_pool_bytes), {S, blk_sz, c.indexer_kv_heads, c.indexer_head_dim},
+          DType::BF16, MemorySpace::Device, static_cast<int8_t>(dev.device_id));
+      dev.qsa_indexer_tail_pos_pool[static_cast<size_t>(q)] =
+          static_cast<int32_t*>(bump(idx_tail_pos_pool_bytes));
+      dev.qsa_indexer_tail_len_pool[static_cast<size_t>(q)] =
+          static_cast<int32_t*>(bump(idx_tail_len_pool_bytes));
+
+      // Default slot-0 view on base cache descriptor (overridden per slot via make_slot_qsa_view)
+      c.indexer_k_tail_bf16 = dev.qsa_indexer_tails_pool[static_cast<size_t>(q)].slice_dim0(0, 1);
       c.indexer_tail_start_pos = TensorView::make_contiguous(
-          bump(idx_tail_pos_bytes), {3, 1}, DType::INT32, MemorySpace::Device,
-          static_cast<int8_t>(dev.device_id));
+          dev.qsa_indexer_tail_pos_pool[static_cast<size_t>(q)], {3, 1}, DType::INT32,
+          MemorySpace::Device, static_cast<int8_t>(dev.device_id));
       c.indexer_tail_len = 0;
 
       auto& tb = dev.qsa_tail_backups[static_cast<size_t>(q)];
-      tb.tail_bf16 = bump(idx_tail_bytes);
-      tb.tail_bf16_bytes = idx_tail_bytes;
-      tb.tail_pos = bump(idx_tail_pos_bytes);
-      tb.tail_pos_bytes = idx_tail_pos_bytes;
+      tb.tail_bf16 = bump(idx_tail_slot_bytes);
+      tb.tail_bf16_bytes = idx_tail_slot_bytes;
+      tb.tail_pos = bump(idx_tail_pos_slot_bytes);
+      tb.tail_pos_bytes = idx_tail_pos_slot_bytes;
 
       c.k_pool = TensorView::make_contiguous(
           bump(kv_pool_bytes),
@@ -1021,15 +1307,23 @@ struct ModelRunner::Impl {
             DType::FP16, MemorySpace::Device, static_cast<int8_t>(dev.device_id));
       }
       if (is_tiered) {
-        c.block_table = TensorView::make_contiguous(
-            bump(bt_bytes), {max_blocks}, DType::INT32, MemorySpace::Device,
-            static_cast<int8_t>(dev.device_id));
-        st = memset_device_byte(dev.device_id, c.block_table.data, 0xFF, bt_bytes,
+        int32_t* lbt = static_cast<int32_t*>(bump(bt_bytes));
+        dev.d_layer_block_tables[static_cast<size_t>(q)] = lbt;
+        st = memset_device_byte(dev.device_id, lbt, 0xFF, bt_bytes,
                                 dev.compute_stream.native_handle());
         if (!st) return st;
+        c.block_table = TensorView::make_contiguous(
+            lbt, {max_blocks}, DType::INT32, MemorySpace::Device,
+            static_cast<int8_t>(dev.device_id));
       } else {
-        c.block_table = TensorView{};
+        dev.d_layer_block_tables[static_cast<size_t>(q)] = nullptr;
+        c.block_table = TensorView::make_contiguous(
+            dev.d_all_indexer_block_tables, {max_blocks}, DType::INT32, MemorySpace::Device,
+            static_cast<int8_t>(dev.device_id));
       }
+      c.indexer_block_table = TensorView::make_contiguous(
+          dev.d_all_indexer_block_tables, {max_blocks}, DType::INT32, MemorySpace::Device,
+          static_cast<int8_t>(dev.device_id));
 
       dev.qsa_indexer_bytes += idx_k_bytes + idx_s_bytes;
       dev.qsa_kv_bytes += 2ULL * kv_pool_bytes + 2ULL * kv_scale_bytes + bt_bytes;
@@ -1038,7 +1332,8 @@ struct ModelRunner::Impl {
     constexpr double kMiB = 1024.0 * 1024.0;
     dev.vram_bd.moe_mb = static_cast<double>(dev.moe_bytes) / kMiB;
     dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / kMiB;
-    dev.vram_bd.deltanet_state_mb = static_cast<double>(dev.deltanet_state_bytes) / kMiB;
+    dev.vram_bd.deltanet_state_mb =
+        static_cast<double>(dev.deltanet_state_bytes + ple_pool_bytes) / kMiB;
     dev.vram_bd.qsa_indexer_mb = static_cast<double>(dev.qsa_indexer_bytes) / kMiB;
     dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / kMiB;
     dev.vram_bd.arena_mb = static_cast<double>(dev.arena.capacity_bytes()) / kMiB;
@@ -1052,13 +1347,20 @@ struct ModelRunner::Impl {
     free_device_bytes(dev.device_id, dev.deltanet_backup_buf);
     free_device_bytes(dev.device_id, dev.ple_conv_state_buf);
     free_device_bytes(dev.device_id, dev.ple_conv_backup_buf);
+    free_device_bytes(dev.device_id, dev.d_all_indexer_bt_buf);
+    dev.d_all_indexer_block_tables = nullptr;
     for (void*& p : dev.qsa_kv_allocs) {
       free_device_bytes(dev.device_id, p);
     }
     dev.qsa_kv_allocs.clear();
     dev.qsa_caches.clear();
+    dev.qsa_indexer_tails_pool.clear();
+    dev.qsa_indexer_tail_pos_pool.clear();
+    dev.qsa_indexer_tail_len_pool.clear();
+    dev.d_layer_block_tables.clear();
     dev.qsa_tail_backups.clear();
-    dev.dn_states.clear();
+    dev.dn_ssm_pools.clear();
+    dev.dn_conv_pools.clear();
   }
 
   void publish_telemetry() {
@@ -1070,14 +1372,13 @@ struct ModelRunner::Impl {
     eng.engram_mode = engram_mode_name(rt_cfg.engram_mode);
     eng.mtp_steps = mtp.active_steps();
     eng.max_context = rt_cfg.max_context;
+    eng.max_batch_size = static_cast<uint32_t>(max_slots);
+    eng.active_batch_size = active_batch_size.load();
     eng.p2p_enabled = comm.topology().p2p_0_to_1 && comm.topology().p2p_1_to_0;
     eng.transport = (comm.topology().active_transport == comm::CommTransport::PeerP2P)
                         ? "p2p"
                         : "pinned_wc";
-    eng.cuda_graph_active =
-        rt_cfg.enable_cuda_graph &&
-        (gpus[0].graph_captured[1] || gpus[0].graph_captured[4] || gpus[0].graph_captured[2] ||
-         gpus[0].graph_captured[3] || gpus[0].graph_captured[5]);
+    eng.cuda_graph_active = any_cuda_graph_captured();
     eng.ready = ready;
     eng.active_requests = active_requests.load();
     eng.queued_requests = queued_requests.load();
@@ -1126,6 +1427,140 @@ struct ModelRunner::Impl {
     }
   }
 
+  // Transactionally allocate physical KV/Indexer blocks for `slot_id` up to `required_tokens`
+  // and async-sync the newly mapped range to both GPUs' `d_all_indexer_block_tables`.
+  bool ensure_and_sync_slot_blocks(int32_t slot_id, int32_t required_tokens) {
+    const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+    const int32_t req_blks = (required_tokens + blk_sz - 1) / blk_sz;
+    int32_t first_new = 0;
+    int32_t new_cnt = 0;
+    if (!block_allocator.ensure_blocks(slot_id, req_blks, first_new, new_cnt)) {
+      return false;
+    }
+    if (new_cnt <= 0) return true;
+
+    const int32_t* src_tbl = block_allocator.slot_table_data(slot_id);
+    const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot + first_new;
+    auto* shadow = static_cast<int32_t*>(h_bt_shadow.host_ptr);
+    std::memcpy(shadow + row_off, src_tbl + first_new, static_cast<size_t>(new_cnt) * sizeof(int32_t));
+
+    const size_t patch_bytes = static_cast<size_t>(new_cnt) * sizeof(int32_t);
+    Status st = run_dual_gpu([&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      return cuda_memcpy_async(dev.d_all_indexer_block_tables + row_off, shadow + row_off,
+                               patch_bytes, MemorySpace::Device, MemorySpace::PinnedHost,
+                               dev.compute_stream.native_handle());
+    });
+    return st.is_ok();
+  }
+
+  // Zero ONLY `slot_id`'s recurrent & conv states, QSA tails, and tiered block table row on both GPUs.
+  void reset_slot_device_states(int32_t slot_id) {
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot;
+    const size_t row_bytes = static_cast<size_t>(max_blocks_per_slot) * sizeof(int32_t);
+    if (h_bt_shadow.host_ptr) {
+      std::memset(static_cast<int32_t*>(h_bt_shadow.host_ptr) + row_off, 0xFF, row_bytes);
+    }
+    run_dual_gpu([&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      void* cs = dev.compute_stream.native_handle();
+      for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
+        auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
+        auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
+        memset_device_zero(dev.device_id, ssm.data, ssm.nbytes(), cs);
+        memset_device_zero(dev.device_id, conv.data, conv.nbytes(), cs);
+      }
+      auto ple_s = dev.ple_slot_state(slot_id);
+      memset_device_zero(dev.device_id, ple_s.data, ple_s.nbytes(), cs);
+      if (dev.d_all_indexer_block_tables) {
+        memset_device_byte(dev.device_id, dev.d_all_indexer_block_tables + row_off, 0xFF,
+                           row_bytes, cs);
+      }
+      for (size_t q = 0; q < dev.qsa_caches.size(); ++q) {
+        auto tail_s = dev.qsa_indexer_tails_pool[q].slice_dim0(slot_id, 1);
+        memset_device_zero(dev.device_id, tail_s.data, tail_s.nbytes(), cs);
+        memset_device_zero(dev.device_id, dev.qsa_indexer_tail_pos_pool[q] + slot_id * 3,
+                           3 * sizeof(int32_t), cs);
+        memset_device_zero(dev.device_id, dev.qsa_indexer_tail_len_pool[q] + slot_id,
+                           sizeof(int32_t), cs);
+        if (is_tiered && dev.d_layer_block_tables[q]) {
+          memset_device_byte(dev.device_id, dev.d_layer_block_tables[q] + row_off, 0xFF,
+                             row_bytes, cs);
+        }
+      }
+      return dev.compute_stream.synchronize();
+    });
+  }
+
+  // Reset ONLY MTP QSA layer (qsa_caches.back()) state for `slot_id` when re-enabling B=1 MTP
+  // after a conversation participated in batched B>=2 decode.
+  void reset_slot_mtp_cache(int32_t slot_id) {
+    if (gpus[0].qsa_caches.size() <= qsa_layer_indices.size()) return;
+    const size_t mtp_q = gpus[0].qsa_caches.size() - 1;
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot;
+    const size_t row_bytes = static_cast<size_t>(max_blocks_per_slot) * sizeof(int32_t);
+    if (is_tiered) {
+      const int32_t cnt = block_allocator.slot_blocks(slot_id);
+      if (cnt > 0) {
+        const int32_t* tbl = block_allocator.slot_table_data(slot_id);
+        host::kv_tier_release_phys_blocks(kv_tier, 0, static_cast<int32_t>(mtp_q), tbl, cnt);
+        host::kv_tier_release_phys_blocks(kv_tier, 1, static_cast<int32_t>(mtp_q), tbl, cnt);
+      }
+    }
+    run_dual_gpu([&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      void* cs = dev.compute_stream.native_handle();
+      auto tail_s = dev.qsa_indexer_tails_pool[mtp_q].slice_dim0(slot_id, 1);
+      memset_device_zero(dev.device_id, tail_s.data, tail_s.nbytes(), cs);
+      memset_device_zero(dev.device_id, dev.qsa_indexer_tail_pos_pool[mtp_q] + slot_id * 3,
+                         3 * sizeof(int32_t), cs);
+      memset_device_zero(dev.device_id, dev.qsa_indexer_tail_len_pool[mtp_q] + slot_id,
+                         sizeof(int32_t), cs);
+      if (is_tiered && dev.d_layer_block_tables[mtp_q]) {
+        memset_device_byte(dev.device_id, dev.d_layer_block_tables[mtp_q] + row_off, 0xFF,
+                           row_bytes, cs);
+      }
+      return dev.compute_stream.synchronize();
+    });
+  }
+
+  // Immediately release a completed/cancelled slot's physical blocks & tiered KV hot slots!
+  void release_slot_resources(int32_t slot_id) {
+    std::vector<int32_t> freed_phys;
+    block_allocator.free_slot(slot_id, &freed_phys);
+
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (is_tiered && !freed_phys.empty()) {
+      const int32_t n_qsa = static_cast<int32_t>(gpus[0].qsa_caches.size());
+      for (int g = 0; g < 2; ++g) {
+        for (int32_t q = 0; q < n_qsa; ++q) {
+          host::kv_tier_release_phys_blocks(kv_tier, g, q, freed_phys.data(),
+                                            static_cast<int32_t>(freed_phys.size()));
+        }
+      }
+      // Clear device tiered block table row for this slot so no stale hot slot pointers remain
+      const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot;
+      const size_t row_bytes = static_cast<size_t>(max_blocks_per_slot) * sizeof(int32_t);
+      run_dual_gpu([&](int g) -> Status {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        void* cs = dev.compute_stream.native_handle();
+        for (int32_t q = 0; q < n_qsa; ++q) {
+          if (dev.d_layer_block_tables[static_cast<size_t>(q)]) {
+            memset_device_byte(dev.device_id,
+                               dev.d_layer_block_tables[static_cast<size_t>(q)] + row_off, 0xFF,
+                               row_bytes, cs);
+          }
+        }
+        return dev.compute_stream.synchronize();
+      });
+    }
+  }
+
   // Gather BF16 token embeddings from Tier-1 Pinned RAM, splicing Vision embeddings at
   // <|image_pad|> / <|video_pad|> positions before repeating 4x into HC-4 stream [T, 8192]!
   void gather_hc4_embeddings(const int32_t* token_ids,
@@ -1163,13 +1598,10 @@ struct ModelRunner::Impl {
     }
   }
 
-  // Execute one QSA attention block (used by both main QSA layers 0..9 and MTP layer 10!).
-  // - `kv_only`: MTP cache prefill / post-verify sync (only K, V, and compressed Indexer K).
-  // - `graph_capture_mode`: inside CUDA Graph capture (uses fixed DecodeScratch tensors & device-side
-  //   cache.d_start_pos/d_seq_len; skips host-side tiered KV calls & host cache.seq_len mutation).
-  // - `save_verify_replay`: writes d_idx_k directly into dev.dec.verify_qsa_idx_k[qsa_cache_idx]
-  //   so partial-accept MTP rollback replays only qsa_indexer_compress_k_bf16 (~0.03 ms total!).
+  // Execute one QSA attention block for a single slot `slot_id` (used by Chunked Prefill,
+  // B=1 Decode/MTP main layers 0..9, and B=1 MTP layer 10!).
   Status run_qsa_attention_block(int g,
+                                 int32_t slot_id,
                                  int32_t qsa_cache_idx,
                                  const LayerDeviceWeights& lw,
                                  const TensorView& d_x,
@@ -1183,12 +1615,17 @@ struct ModelRunner::Impl {
                                  size_t ws_bytes,
                                  bool kv_only = false,
                                  bool graph_capture_mode = false,
-                                 bool save_verify_replay = false) {
+                                 bool save_verify_replay = false,
+                                 const int32_t* dyn_sp = nullptr,
+                                 const int32_t* dyn_sl = nullptr) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope qsa_scope(dev.arena);
     void* cs = dev.compute_stream.native_handle();
     void* xs = dev.copy_stream.native_handle();
-    auto& cache = dev.qsa_caches[static_cast<size_t>(qsa_cache_idx)];
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    auto cache = dev.make_slot_qsa_view(qsa_cache_idx, slot_id, start_pos, max_blocks_per_slot,
+                                        is_tiered, dyn_sp, dyn_sl);
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
 
     const int32_t qsa_hq_local = model_cfg.qsa_num_attention_heads / 2;   // 8
@@ -1274,10 +1711,9 @@ struct ModelRunner::Impl {
                                          cs);
     if (!st) return st;
 
-    // De-interleave [T, 640] row-major -> contiguous d_idx_q [T, 4, 128] & d_idx_k [1, T, 1, 128]!
-    const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);   // 1024 B
-    const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);  // 256 B
-    const size_t qk_pitch = q_row_bytes + k_row_bytes;                                    // 1280 B
+    const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
+    const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
+    const size_t qk_pitch = q_row_bytes + k_row_bytes;
     if (!kv_only) {
       st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
                                   static_cast<size_t>(num_tokens), dev.device_id, cs);
@@ -1288,7 +1724,6 @@ struct ModelRunner::Impl {
                                 k_row_bytes, static_cast<size_t>(num_tokens), dev.device_id, cs);
     if (!st) return st;
 
-    // Gemma (1+w) QK-Norm & Interleaved 3D mRoPE on Q/K (rotary_dim=64 on head_dim=256 -> 0.25)
     if (!kv_only) {
       st = kernels::ops::rmsnorm_bf16(d_q, lw.qsa_q_norm, d_q, model_cfg.rms_norm_eps,
                                       /*gemma_plus_one=*/true, 0, cs);
@@ -1303,7 +1738,6 @@ struct ModelRunner::Impl {
                                           model_cfg.mrope_interleaved, model_cfg.mrope_section, cs);
       if (!st) return st;
 
-      // Gemma (1+w) Indexer q_layernorm + Interleaved 3D mRoPE (rotary_dim=64 on head_dim=128 -> 0.5f!)
       st = kernels::ops::rmsnorm_bf16(d_idx_q, lw.qsa_idx_q_norm, d_idx_q, model_cfg.rms_norm_eps,
                                       /*gemma_plus_one=*/true, 0, cs);
       if (!st) return st;
@@ -1323,28 +1757,36 @@ struct ModelRunner::Impl {
       if (!st) return st;
     }
 
-    // Compress 4-token Indexer K blocks (+ 0..3 tail buffer)
+    // Compress 4-token Indexer K blocks into slot's physical indexer blocks (+ 0..3 tail buffer)
     st = kernels::qsa::qsa_indexer_compress_k_bf16(
         d_idx_k, lw.qsa_idx_k_norm, d_pos, model_cfg.rope_theta, model_cfg.mrope_section,
         model_cfg.rms_norm_eps, cache, start_pos, cs);
     if (!st) return st;
 
-    const bool is_tiered =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     const int32_t first_blk = start_pos / cache.block_size;
     const int32_t last_blk = (start_pos + num_tokens - 1) / cache.block_size;
     const int32_t num_blks = last_blk - first_blk + 1;
     std::vector<int32_t> assigned_slots;
+    std::vector<int32_t> write_phys_ids;
 
     // Tiered KV (eager mode only; graph mode handles prepare/archive around cudaGraphLaunch!)
     if (is_tiered && !graph_capture_mode) {
       if (dev.kv_copy_ev_recorded && host::kv_tier_has_evictions(kv_tier, g, qsa_cache_idx)) {
         dev.kv_copy_ev.wait_on(dev.compute_stream);
       }
+      std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(num_blks));
+      write_phys_ids.resize(static_cast<size_t>(num_blks));
+      for (int32_t i = 0; i < num_blks; ++i) {
+        const int32_t lb = first_blk + i;
+        const int32_t phys = block_allocator.get_phys(slot_id, lb);
+        refs[static_cast<size_t>(i)] = {slot_id, lb, phys, (i == 0 && (start_pos % cache.block_size) != 0)};
+        write_phys_ids[static_cast<size_t>(i)] = phys;
+      }
       bool any_evicted = false;
-      st = host::kv_tier_prepare_write_slots(
-          kv_tier, g, qsa_cache_idx, first_blk, num_blks, (start_pos % cache.block_size) != 0,
-          cache.block_table.as<int32_t>(), cache.k_pool.data, cache.v_pool.data,
+      st = host::kv_tier_prepare_write_slots_paged(
+          kv_tier, g, qsa_cache_idx, refs.data(), num_blks,
+          dev.d_layer_block_tables[static_cast<size_t>(qsa_cache_idx)], max_blocks_per_slot,
+          cache.k_pool.data, cache.v_pool.data,
           cache.k_scales.empty() ? nullptr : cache.k_scales.data,
           cache.v_scales.empty() ? nullptr : cache.v_scales.data, cs, assigned_slots, any_evicted);
       if (!st) return st;
@@ -1353,7 +1795,6 @@ struct ModelRunner::Impl {
       }
     }
 
-    // Append quantized K, V (+ scales) into QSA hot GPU pool
     st = kernels::qsa::qsa_kv_append(d_k, d_v, d_idx_k, cache, start_pos, cs);
     if (!st) return st;
     if (!graph_capture_mode) {
@@ -1361,13 +1802,13 @@ struct ModelRunner::Impl {
       cache.indexer_tail_len = cache.seq_len % cache.block_size;
     }
 
-    // Mirror newly written blocks AND k_scales/v_scales into Tier-1 Pinned RAM cold archive!
     if (is_tiered && !graph_capture_mode) {
       dev.kv_write_ev.record(dev.compute_stream);
       dev.kv_write_ev.wait_on(dev.copy_stream);
-      st = host::kv_tier_archive_blocks_with_scales(
-          kv_tier, g, qsa_cache_idx, first_blk, assigned_slots, cache.k_pool.data,
-          cache.v_pool.data, cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+      st = host::kv_tier_archive_blocks_paged(
+          kv_tier, g, qsa_cache_idx, write_phys_ids.data(), assigned_slots.data(), num_blks,
+          cache.k_pool.data, cache.v_pool.data,
+          cache.k_scales.empty() ? nullptr : cache.k_scales.data,
           cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
       if (!st) return st;
       dev.kv_copy_ev.record(dev.copy_stream);
@@ -1376,32 +1817,33 @@ struct ModelRunner::Impl {
 
     if (kv_only) return Status::ok();
 
-    // Multi-token Indexer Top-512 block selection across ALL num_tokens query rows!
     TensorView d_sel = use_fixed
                            ? TensorView::make_contiguous(
                                  dev.dec.d_sel.data, {num_tokens, model_cfg.qsa_top_k_blocks},
                                  DType::INT32, MemorySpace::Device, dev_id)
                            : dev.arena.alloc_tensor({num_tokens, model_cfg.qsa_top_k_blocks},
                                                     DType::INT32);
-    TensorView d_miss = use_fixed
-                            ? TensorView::make_contiguous(
-                                  dev.dec.d_miss.data, {num_tokens, model_cfg.qsa_top_k_blocks},
-                                  DType::INT32, MemorySpace::Device, dev_id)
-                            : dev.arena.alloc_tensor({num_tokens, model_cfg.qsa_top_k_blocks},
-                                                     DType::INT32);
-    TensorView d_miss_cnt =
-        use_fixed ? TensorView::make_contiguous(dev.dec.d_miss_cnt.data, {num_tokens},
-                                                DType::INT32, MemorySpace::Device, dev_id)
-                  : dev.arena.alloc_tensor({num_tokens}, DType::INT32);
+    TensorView d_miss;
+    TensorView d_miss_cnt;
+    if (is_tiered) {
+      d_miss = use_fixed ? TensorView::make_contiguous(
+                               dev.dec.d_miss.data, {num_tokens, model_cfg.qsa_top_k_blocks},
+                               DType::INT32, MemorySpace::Device, dev_id)
+                         : dev.arena.alloc_tensor({num_tokens, model_cfg.qsa_top_k_blocks},
+                                                  DType::INT32);
+      d_miss_cnt = use_fixed ? TensorView::make_contiguous(dev.dec.d_miss_cnt.data, {num_tokens},
+                                                           DType::INT32, MemorySpace::Device, dev_id)
+                             : dev.arena.alloc_tensor({num_tokens}, DType::INT32);
+    }
 
     st = kernels::qsa::qsa_indexer_topk(d_idx_q, cache, d_sel, d_miss, d_miss_cnt, ws, ws_bytes, cs);
     if (!st) return st;
 
-    // Resolve cold KV misses across all num_tokens queries in tiered mode (eager only).
     if (is_tiered && !graph_capture_mode) {
       if (!host::kv_tier_has_evictions(kv_tier, g, qsa_cache_idx)) {
-        host::kv_tier_resolve_misses_with_scales(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr, 0,
-                                                 nullptr, nullptr, nullptr, nullptr, nullptr, xs);
+        host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr, 0,
+                                           nullptr, max_blocks_per_slot, nullptr, nullptr, nullptr,
+                                           nullptr, xs);
       } else {
         std::vector<int32_t> h_miss_counts(static_cast<size_t>(num_tokens), 0);
         cuda_memcpy_async(h_miss_counts.data(), d_miss_cnt.data,
@@ -1421,29 +1863,36 @@ struct ModelRunner::Impl {
                             MemorySpace::Host, MemorySpace::Device, xs);
           dev.copy_stream.synchronize();
 
-          std::unordered_set<int32_t> uniq;
-          std::vector<int32_t> dedup_misses;
+          std::unordered_set<int32_t> uniq_phys;
+          std::vector<host::KvPagedBlockRef> dedup_misses;
           for (int32_t r = 0; r < num_tokens; ++r) {
             const int32_t cnt = std::clamp<int32_t>(h_miss_counts[static_cast<size_t>(r)], 0,
                                                     model_cfg.qsa_top_k_blocks);
             for (int32_t k = 0; k < cnt; ++k) {
               const int32_t bid =
                   all_misses[static_cast<size_t>(r) * model_cfg.qsa_top_k_blocks + k];
-              if (bid >= 0 && uniq.insert(bid).second) dedup_misses.push_back(bid);
+              const int32_t phys = block_allocator.get_phys(slot_id, bid);
+              if (bid >= 0 && phys >= 0 && uniq_phys.insert(phys).second) {
+                dedup_misses.push_back({slot_id, bid, phys, false});
+              }
             }
           }
-          std::vector<int32_t> protected_blocks;
-          protected_blocks.reserve(all_sel.size() + static_cast<size_t>(num_blks));
-          for (int32_t b = first_blk; b <= last_blk; ++b) protected_blocks.push_back(b);
+          std::vector<int32_t> protected_phys;
+          protected_phys.reserve(all_sel.size() + static_cast<size_t>(num_blks));
+          for (int32_t pid : write_phys_ids) {
+            if (pid >= 0) protected_phys.push_back(pid);
+          }
           for (int32_t bid : all_sel) {
-            if (bid >= 0) protected_blocks.push_back(bid);
+            const int32_t pid = block_allocator.get_phys(slot_id, bid);
+            if (pid >= 0) protected_phys.push_back(pid);
           }
 
           if (!dedup_misses.empty()) {
-            st = host::kv_tier_resolve_misses_with_scales(
+            st = host::kv_tier_resolve_misses_paged(
                 kv_tier, g, qsa_cache_idx, dedup_misses.data(),
-                static_cast<int32_t>(dedup_misses.size()), protected_blocks.data(),
-                static_cast<int32_t>(protected_blocks.size()), cache.block_table.as<int32_t>(),
+                static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                static_cast<int32_t>(protected_phys.size()),
+                dev.d_layer_block_tables[static_cast<size_t>(qsa_cache_idx)], max_blocks_per_slot,
                 cache.k_pool.data, cache.v_pool.data,
                 cache.k_scales.empty() ? nullptr : cache.k_scales.data,
                 cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
@@ -1451,9 +1900,9 @@ struct ModelRunner::Impl {
             dev.copy_stream.synchronize();
           }
         } else {
-          host::kv_tier_resolve_misses_with_scales(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr,
-                                                   0, nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                   xs);
+          host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr, 0,
+                                             nullptr, max_blocks_per_slot, nullptr, nullptr,
+                                             nullptr, nullptr, xs);
         }
       }
     }
@@ -1474,8 +1923,9 @@ struct ModelRunner::Impl {
                                            ws_bytes, cs);
   }
 
-  // Core 40-layer execution body for one GPU (shared by eager Prefill/Decode AND CUDA Graph capture!).
+  // Core 40-layer single-slot execution body for one GPU (Chunked Prefill & B=1 Decode/MTP).
   Status execute_40_layers_on_gpu(int g,
+                                  int32_t slot_id,
                                   int32_t start_pos,
                                   int32_t num_tokens,
                                   bool is_prefill,
@@ -1581,15 +2031,15 @@ struct ModelRunner::Impl {
         model_cfg.deltanet_chunk_size,
         model_cfg.rms_norm_eps,
     };
+    const int32_t* dyn_sp = graph_capture_mode ? dev.dec.d_dyn_start_pos : nullptr;
+    const int32_t* dyn_sl = graph_capture_mode ? dev.dec.d_dyn_seq_len : nullptr;
 
     for (int32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
       const auto& lw = dev.layers[static_cast<size_t>(l)];
 
-      // Layer-1 (0-indexed) PLE / Engram injection overlapping Layer 0 GPU compute!
       if (l == model_cfg.engram_layer_idx && model_cfg.engram_enabled &&
           rt_cfg.engram_mode != EngramMode::Disabled && !dev.ple.key_proj.qweight.empty()) {
         if (graph_capture_mode) {
-          // Single-stream H2D copy (RamFp8 host lookup already completed in <5 us before launch!)
           st = cuda_memcpy_async(d_engram.data, h_engram_stage.host_ptr, d_engram.nbytes(),
                                  MemorySpace::Device, MemorySpace::PinnedHost, cs);
           if (!st) return st;
@@ -1620,23 +2070,21 @@ struct ModelRunner::Impl {
           if (!st) return st;
         }
 
-        // Non-aliased output buffer d_hc_ple -> then swap into d_hc!
+        TensorView ple_slot = dev.ple_slot_state(slot_id);
         st = kernels::ops::ple_conv_gate_bf16(
             d_engram, d_hc, dev.ple.key_proj, dev.ple.value_proj, dev.ple.conv1d,
-            dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, dev.ple_conv_state, d_hc_ple,
+            dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, ple_slot, d_hc_ple,
             model_cfg.rms_norm_eps, ws, ws_bytes, cs);
         if (!st) return st;
         std::swap(d_hc, d_hc_ple);
-        mark_ev(1);  // PLE / Engram GPU
+        mark_ev(1);
       }
 
-      // 1. Attention Hyper-Connection Pre-Mix [T, 8192] -> x_in [T, 2048], inj [T, 4]
       st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
                                          ws, ws_bytes, cs);
       if (!st) return st;
-      mark_ev(2);  // HC-4
+      mark_ev(2);
 
-      // 2. Hybrid Attention: 30L Gated DeltaNet OR 10L QSA Sparse Attention
       if (model_cfg.is_deltanet_layer(l)) {
         ArenaScope dn_scope(dev.arena);
         const int32_t dn_idx = model_cfg.deltanet_sub_index(l);
@@ -1689,14 +2137,15 @@ struct ModelRunner::Impl {
         st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
         if (!st) return st;
 
+        auto dn_slot = dev.dn_slot_state(dn_idx, slot_id);
         if (is_prefill && num_tokens > 8) {
           st = kernels::deltanet::deltanet_prefill_chunkwise(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
-              dev.dn_states[static_cast<size_t>(dn_idx)], d_dn_out, dn_params, ws, ws_bytes, cs);
+              dn_slot, d_dn_out, dn_params, ws, ws_bytes, cs);
         } else {
           st = kernels::deltanet::deltanet_decode_step(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
-              dev.dn_states[static_cast<size_t>(dn_idx)], d_dn_out, dn_params, cs);
+              dn_slot, d_dn_out, dn_params, cs);
         }
         if (!st) return st;
 
@@ -1706,27 +2155,26 @@ struct ModelRunner::Impl {
         st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, use_fp16_acc,
                                              ws, ws_bytes, cs);
         if (!st) return st;
-        mark_ev(3);  // DeltaNet
+        mark_ev(3);
       } else {
         const int32_t qsa_idx = model_cfg.qsa_sub_index(l);
-        st = run_qsa_attention_block(g, qsa_idx, lw, d_x, d_pos, start_pos, num_tokens, is_prefill,
-                                     use_fp16_acc, d_partial, ws, ws_bytes, /*kv_only=*/false,
-                                     graph_capture_mode, save_verify_replay);
+        st = run_qsa_attention_block(g, slot_id, qsa_idx, lw, d_x, d_pos, start_pos, num_tokens,
+                                     is_prefill, use_fp16_acc, d_partial, ws, ws_bytes,
+                                     /*kv_only=*/false, graph_capture_mode, save_verify_replay,
+                                     dyn_sp, dyn_sl);
         if (!st) return st;
-        mark_ev(4);  // QSA + Indexer
+        mark_ev(4);
       }
 
-      // 3. Fused PHB Spin-Wait AllReduce + HC-4 Post-Inject
       st = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data, d_hc.data,
                                           num_tokens, H, model_cfg.hc_count, cs);
       if (!st) return st;
-      mark_ev(6);  // AllReduce
+      mark_ev(6);
 
-      // 4. MLP Hyper-Connection Pre-Mix -> Replicated Router -> EP=2 Marlin MoE + TP=2 Shared
       st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.mlp_hc, d_x, d_inj, model_cfg.rms_norm_eps,
                                          ws, ws_bytes, cs);
       if (!st) return st;
-      mark_ev(2);  // HC-4
+      mark_ev(2);
 
       st = kernels::ops::moe_router_topk_bf16(d_x, lw.moe.router_weight, d_topk_ids, d_topk_w,
                                               model_cfg.num_experts_per_tok,
@@ -1741,16 +2189,14 @@ struct ModelRunner::Impl {
                                                       d_partial, use_fp16_acc, ws, ws_bytes, cs);
       }
       if (!st) return st;
-      mark_ev(5);  // MoE
+      mark_ev(5);
 
-      // 5. Fused PHB Spin-Wait AllReduce + HC-4 Post-Inject for MoE
       st = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data, d_hc.data,
                                           num_tokens, H, model_cfg.hc_count, cs);
       if (!st) return st;
-      mark_ev(6);  // AllReduce
+      mark_ev(6);
     }
 
-    // Save the LAST `h39_rows` tokens of pre-mixer H_39 [T, 8192] for MTP!
     if (!d_h39_out_g.empty()) {
       const int32_t h39_rows =
           std::min<int32_t>(num_tokens, static_cast<int32_t>(d_h39_out_g.shape[0]));
@@ -1760,7 +2206,6 @@ struct ModelRunner::Impl {
       if (!st) return st;
     }
 
-    // Final Hyper-Connection Mixer -> TP=2 lm_head -> AllGather logits
     if (!d_logits_out_g.empty()) {
       const int32_t out_rows =
           std::min<int32_t>(num_tokens, static_cast<int32_t>(d_logits_out_g.shape[0]));
@@ -1772,7 +2217,7 @@ struct ModelRunner::Impl {
       st = kernels::ops::hc_final_mix_bf16(d_hc_last, dev.final_hc_mixer, d_final,
                                            model_cfg.rms_norm_eps, ws, ws_bytes, cs);
       if (!st) return st;
-      mark_ev(2);  // HC-4 final mixer
+      mark_ev(2);
 
       const int32_t local_vocab = model_cfg.vocab_size / 2;
       TensorView d_local_logits =
@@ -1783,7 +2228,6 @@ struct ModelRunner::Impl {
       st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws,
                                            ws_bytes, cs);
       if (!st) return st;
-      // AllGather per row so multi-token MTP verification logits remain row-major [out_rows, V]!
       const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
       const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
       for (int32_t r = 0; r < out_rows; ++r) {
@@ -1795,15 +2239,14 @@ struct ModelRunner::Impl {
                                   static_cast<size_t>(local_vocab), cs);
         if (!st) return st;
       }
-      mark_ev(7);  // lm_head + AllGather
+      mark_ev(7);
     }
     return Status::ok();
   }
 
-  // Execute full 40-layer Qwen4-35B-A3B forward pass on dual RTX 3060s.
-  // Automatically uses 1-launch captured CUDA Graphs during Decode/MTP (M=1..5) whenever eligible,
-  // with zero-overhead fallback for Prefill, NVMe-BF16 Engram, or tiered KV cold evictions (>=88K).
-  Status forward_40_layers(const int32_t* full_context_tokens,
+  // Execute full 40-layer single-slot forward pass (Chunked Prefill & B=1 Decode/MTP fast path).
+  Status forward_40_layers(int32_t slot_id,
+                           const int32_t* full_context_tokens,
                            int32_t total_context_len,
                            int32_t start_pos,
                            int32_t num_tokens,
@@ -1817,7 +2260,6 @@ struct ModelRunner::Impl {
     const auto fwd_wall_t0 = std::chrono::steady_clock::now();
     const bool do_time = profile_timing;
 
-    // 1. Gather embeddings in Tier-1 Pinned RAM (with Vision splice!) & start Layer-1 Engram prefetch!
     gather_hc4_embeddings(full_context_tokens + start_pos, num_tokens,
                           static_cast<uint16_t*>(h_hc_stage.host_ptr), vis_embeds_bf16, vis_cursor);
     uint64_t engram_ticket = engram.prefetch_async(
@@ -1826,7 +2268,6 @@ struct ModelRunner::Impl {
     std::memcpy(h_pos_stage.host_ptr, pos_ids_3xT,
                 static_cast<size_t>(num_tokens) * 3ULL * sizeof(int32_t));
 
-    // Check 1-launch CUDA Graph eligibility for Decode / MTP Verify!
     const bool is_tiered =
         (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
@@ -1837,7 +2278,7 @@ struct ModelRunner::Impl {
 
     bool tiered_graph_safe = !is_tiered;
     if (is_tiered && !is_prefill) {
-      tiered_graph_safe = (last_blk + 1 < gpus[0].qsa_gpu_slots);
+      tiered_graph_safe = (block_allocator.allocated_total() + num_blks < gpus[0].qsa_gpu_slots);
       for (int32_t q = 0; tiered_graph_safe && q < n_main_qsa; ++q) {
         if (host::kv_tier_has_evictions(kv_tier, 0, q) ||
             host::kv_tier_has_evictions(kv_tier, 1, q)) {
@@ -1846,28 +2287,27 @@ struct ModelRunner::Impl {
       }
     }
 
+    const size_t s_idx = static_cast<size_t>(slot_id);
     const bool graph_eligible =
         (!is_prefill && rt_cfg.enable_cuda_graph && num_tokens >= 1 && num_tokens <= kMaxDecodeM &&
          rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
-         !gpus[0].graph_failed[static_cast<size_t>(num_tokens)] &&
-         !gpus[1].graph_failed[static_cast<size_t>(num_tokens)] &&
+         !gpus[0].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
+         !gpus[1].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
          tiered_graph_safe &&
          d_logits_out[0].data == gpus[0].dec.d_logits.data &&
          d_logits_out[1].data == gpus[1].dec.d_logits.data &&
          (!d_h39_out[0].empty() ? d_h39_out[0].data == gpus[0].dec.d_h39_verify.data : true));
 
-    // 2. Fast 1-launch CUDA Graph Path (after 1 warmup eager call per M!)
-    if (graph_eligible && gpus[0].graph_warmed_up[static_cast<size_t>(num_tokens)]) {
+    if (graph_eligible && gpus[0].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)]) {
       const size_t m_idx = static_cast<size_t>(num_tokens);
       double step_engram_wait_ms = 0.0;
       double step_dispatch_ms = 0.0;
 
-      // Complete fast RamFp8 Engram lookup (< 5 us) before launching the single-stream graph!
       if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
           !gpus[0].ple.key_proj.qweight.empty()) {
         const auto ew_t0 = std::chrono::steady_clock::now();
         Status est = engram.wait_ready(engram_ticket);
-        engram_ticket = 0;  // Ticket consumed; prevents double-wait if graph capture falls back to eager!
+        engram_ticket = 0;
         if (!est) return est;
         if (do_time) {
           step_engram_wait_ms =
@@ -1880,52 +2320,56 @@ struct ModelRunner::Impl {
       dyn_host[0] = start_pos;
       dyn_host[1] = start_pos + num_tokens;
 
-      // Capture on first post-warmup step!
-      if (!gpus[0].graph_captured[m_idx] || !gpus[1].graph_captured[m_idx]) {
+      if (!gpus[0].graph_captured[s_idx][m_idx] || !gpus[1].graph_captured[s_idx][m_idx]) {
         Status cap_st = run_dual_gpu([&](int g) -> Status {
           auto& dev = gpus[static_cast<size_t>(g)];
-          for (int32_t q = 0; q < n_main_qsa; ++q) {
-            dev.qsa_caches[static_cast<size_t>(q)].d_start_pos = dev.dec.d_dyn_start_pos;
-            dev.qsa_caches[static_cast<size_t>(q)].d_seq_len = dev.dec.d_dyn_seq_len;
-          }
-          Status s = dev.decode_graphs[m_idx].begin_capture(dev.compute_stream);
+          Status s = dev.decode_graphs[s_idx][m_idx].begin_capture(dev.compute_stream);
           if (s.is_ok()) {
             TensorView cap_logits = dev.dec.d_logits.slice_dim0(0, num_tokens);
             TensorView cap_h39 = dev.dec.d_h39_verify.slice_dim0(0, num_tokens);
             size_t dummy_ev = 0;
             std::vector<uint8_t> dummy_tags;
             double dummy_ew = 0.0;
-            s = execute_40_layers_on_gpu(g, start_pos, num_tokens, /*is_prefill=*/false,
+            s = execute_40_layers_on_gpu(g, slot_id, start_pos, num_tokens, /*is_prefill=*/false,
                                          /*graph_capture_mode=*/true,
                                          /*save_verify_replay=*/(num_tokens > 1), cap_logits,
                                          cap_h39, nullptr, 0, false, dummy_ew, false, dummy_ev,
                                          dummy_tags);
-            Status end_s = dev.decode_graphs[m_idx].end_capture(dev.compute_stream);
+            Status end_s = dev.decode_graphs[s_idx][m_idx].end_capture(dev.compute_stream);
             if (s.is_ok()) s = end_s;
           }
-          for (int32_t q = 0; q < n_main_qsa; ++q) {
-            dev.qsa_caches[static_cast<size_t>(q)].d_start_pos = nullptr;
-            dev.qsa_caches[static_cast<size_t>(q)].d_seq_len = nullptr;
-          }
           if (!s) {
-            dev.decode_graphs[m_idx].destroy();
-            dev.graph_captured[m_idx] = false;
-            dev.graph_failed[m_idx] = true;
+            dev.decode_graphs[s_idx][m_idx].destroy();
+            dev.graph_captured[s_idx][m_idx] = false;
+            dev.graph_failed[s_idx][m_idx] = true;
             return s;
           }
-          dev.graph_captured[m_idx] = true;
+          dev.graph_captured[s_idx][m_idx] = true;
           return Status::ok();
         });
         if (cap_st.is_ok()) {
           publish_telemetry();
         } else {
-          std::cerr << "[ait-server] CUDA Graph capture (M=" << num_tokens
+          std::cerr << "[ait-server] CUDA Graph capture (slot=" << slot_id << ", M=" << num_tokens
                     << ") fell back to eager: " << cap_st.message << "\n";
         }
       }
 
-      // Replay captured CUDA Graph!
-      if (gpus[0].graph_captured[m_idx] && gpus[1].graph_captured[m_idx]) {
+      if (gpus[0].graph_captured[s_idx][m_idx] && gpus[1].graph_captured[s_idx][m_idx]) {
+        std::vector<host::KvPagedBlockRef> tiered_refs;
+        std::vector<int32_t> tiered_phys;
+        if (is_tiered) {
+          tiered_refs.resize(static_cast<size_t>(num_blks));
+          tiered_phys.resize(static_cast<size_t>(num_blks));
+          for (int32_t i = 0; i < num_blks; ++i) {
+            const int32_t lb = first_blk + i;
+            const int32_t phys = block_allocator.get_phys(slot_id, lb);
+            tiered_refs[static_cast<size_t>(i)] = {
+                slot_id, lb, phys, (i == 0 && (start_pos % blk_sz) != 0)};
+            tiered_phys[static_cast<size_t>(i)] = phys;
+          }
+        }
+
         Status launch_st = run_dual_gpu([&](int g) -> Status {
           auto& dev = gpus[static_cast<size_t>(g)];
           void* cs = dev.compute_stream.native_handle();
@@ -1938,9 +2382,10 @@ struct ModelRunner::Impl {
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
               bool dummy_evicted = false;
-              Status ps = host::kv_tier_prepare_write_slots(
-                  kv_tier, g, q, first_blk, num_blks, (start_pos % c.block_size) != 0,
-                  c.block_table.as<int32_t>(), c.k_pool.data, c.v_pool.data,
+              Status ps = host::kv_tier_prepare_write_slots_paged(
+                  kv_tier, g, q, tiered_refs.data(), num_blks,
+                  dev.d_layer_block_tables[static_cast<size_t>(q)], max_blocks_per_slot,
+                  c.k_pool.data, c.v_pool.data,
                   c.k_scales.empty() ? nullptr : c.k_scales.data,
                   c.v_scales.empty() ? nullptr : c.v_scales.data, cs,
                   tiered_slots[static_cast<size_t>(q)], dummy_evicted);
@@ -1952,7 +2397,7 @@ struct ModelRunner::Impl {
           const bool rec_g = (do_time && g == 0 && dev.timing_events.size() >= 2);
           if (rec_g) cudaEventRecord(dev.timing_events[0], reinterpret_cast<cudaStream_t>(cs));
 #endif
-          Status s = dev.decode_graphs[m_idx].launch(dev.compute_stream);
+          Status s = dev.decode_graphs[s_idx][m_idx].launch(dev.compute_stream);
           if (!s) return s;
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
           if (rec_g) cudaEventRecord(dev.timing_events[1], reinterpret_cast<cudaStream_t>(cs));
@@ -1963,25 +2408,20 @@ struct ModelRunner::Impl {
                     .count();
           }
 
-          for (int32_t q = 0; q < n_main_qsa; ++q) {
-            auto& c = dev.qsa_caches[static_cast<size_t>(q)];
-            c.seq_len = std::max(c.seq_len, start_pos + num_tokens);
-            c.indexer_tail_len = c.seq_len % c.block_size;
-          }
-
           if (is_tiered) {
             dev.kv_write_ev.record(dev.compute_stream);
             dev.kv_write_ev.wait_on(dev.copy_stream);
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
-              Status as = host::kv_tier_archive_blocks_with_scales(
-                  kv_tier, g, q, first_blk, tiered_slots[static_cast<size_t>(q)], c.k_pool.data,
-                  c.v_pool.data, c.k_scales.empty() ? nullptr : c.k_scales.data,
+              Status as = host::kv_tier_archive_blocks_paged(
+                  kv_tier, g, q, tiered_phys.data(), tiered_slots[static_cast<size_t>(q)].data(),
+                  num_blks, c.k_pool.data, c.v_pool.data,
+                  c.k_scales.empty() ? nullptr : c.k_scales.data,
                   c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
               if (!as) return as;
-              host::kv_tier_resolve_misses_with_scales(kv_tier, g, q, nullptr, 0, nullptr, 0,
-                                                       nullptr, nullptr, nullptr, nullptr, nullptr,
-                                                       xs);
+              host::kv_tier_resolve_misses_paged(kv_tier, g, q, nullptr, 0, nullptr, 0, nullptr,
+                                                 max_blocks_per_slot, nullptr, nullptr, nullptr,
+                                                 nullptr, xs);
             }
             dev.kv_copy_ev.record(dev.copy_stream);
             dev.kv_copy_ev_recorded = true;
@@ -2014,7 +2454,7 @@ struct ModelRunner::Impl {
       }
     }
 
-    // 3. Eager Path (Prefill, Warmup step 0, NVMe-BF16 Engram, or Tiered KV >= 88K cold evictions)
+    // Eager Path
     HostSyncGate engram_gate;
     double step_engram_wait_ms = 0.0;
     double step_dispatch_ms = 0.0;
@@ -2028,9 +2468,9 @@ struct ModelRunner::Impl {
       size_t ev_idx = 0;
 
       Status st = execute_40_layers_on_gpu(
-          g, start_pos, num_tokens, is_prefill, /*graph_capture_mode=*/false, save_verify_replay,
-          d_logits_out[g], d_h39_out[g], &engram_gate, engram_ticket, do_time, step_engram_wait_ms,
-          rec, ev_idx, ev_tags);
+          g, slot_id, start_pos, num_tokens, is_prefill, /*graph_capture_mode=*/false,
+          save_verify_replay, d_logits_out[g], d_h39_out[g], &engram_gate, engram_ticket, do_time,
+          step_engram_wait_ms, rec, ev_idx, ev_tags);
       if (!st) return st;
 
       if (rec) {
@@ -2068,8 +2508,8 @@ struct ModelRunner::Impl {
     });
 
     if (fwd_st.is_ok() && graph_eligible) {
-      gpus[0].graph_warmed_up[static_cast<size_t>(num_tokens)] = true;
-      gpus[1].graph_warmed_up[static_cast<size_t>(num_tokens)] = true;
+      gpus[0].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)] = true;
+      gpus[1].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)] = true;
     }
 
     if (do_time && fwd_st.is_ok()) {
@@ -2085,9 +2525,653 @@ struct ModelRunner::Impl {
     return fwd_st;
   }
 
-  // Prefill / sync MTP QSA layer cache (qsa_caches[10]) on tokens so MTP has exact target context!
-  // Uses kv_only=true to skip Q/TopK/Attention/O-proj (only populates K, V, and Indexer K).
-  Status prefill_mtp_layer_chunk(const int32_t* shifted_tokens,
+  // =========================================================================
+  // TRUE Batched Continuous-Batching Decode Forward Pass (B in {2, 3, 4})
+  //   - ONE unified 40-layer dual-GPU pass (M = B tokens/step)
+  //   - Zero extra KV/Indexer VRAM (shared 65,536-block pool via QsaBatchedSlotViews)
+  //   - CUDA Graphs captured per active batch size B in {2, 3, 4} (dynamic d_slot_ids[B]!)
+  // =========================================================================
+  Status run_qsa_attention_block_batched(int g,
+                                         int32_t qsa_idx,
+                                         const LayerDeviceWeights& lw,
+                                         const TensorView& d_x,
+                                         int32_t B,
+                                         const int32_t* h_slot_ids,
+                                         const int32_t* h_start_pos_per_slot,
+                                         TensorView& d_partial,
+                                         void* ws,
+                                         size_t ws_bytes,
+                                         bool graph_capture_mode) {
+    auto& dev = gpus[static_cast<size_t>(g)];
+    void* cs = dev.compute_stream.native_handle();
+    void* xs = dev.copy_stream.native_handle();
+    const int8_t dev_id = static_cast<int8_t>(dev.device_id);
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+
+    auto& cache = dev.qsa_caches[static_cast<size_t>(qsa_idx)];
+    auto slot_views = dev.make_batched_qsa_views(qsa_idx, B, max_slots, max_blocks_per_slot, is_tiered);
+
+    const int32_t qsa_hq_local = model_cfg.qsa_num_attention_heads / 2;   // 8
+    const int32_t qsa_hkv_local = model_cfg.qsa_num_key_value_heads / 2;  // 1
+    const int32_t qsa_hd = model_cfg.qsa_head_dim;                        // 256
+    const float qsa_scale = 1.0f / std::sqrt(static_cast<float>(qsa_hd));
+    const int32_t idx_hq = model_cfg.qsa_indexer_n_heads;                 // 4
+    const int32_t idx_hkv = model_cfg.qsa_indexer_kv_heads;               // 1
+    const int32_t idx_hd = model_cfg.qsa_indexer_head_dim;                // 128
+
+    TensorView d_qgate = TensorView::make_contiguous(
+        dev.dec.d_qgate.data, {B, qsa_hq_local, 2 * qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_q = TensorView::make_contiguous(
+        dev.dec.d_q.data, {B, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_gate = TensorView::make_contiguous(
+        dev.dec.d_gate.data, {B, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_k = TensorView::make_contiguous(
+        dev.dec.d_k.data, {B, qsa_hkv_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_v = TensorView::make_contiguous(
+        dev.dec.d_v.data, {B, qsa_hkv_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_idx_qk = TensorView::make_contiguous(
+        dev.dec.d_idx_qk.data, {B, (idx_hq + idx_hkv) * idx_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_idx_q = TensorView::make_contiguous(
+        dev.dec.d_idx_q.data, {B, idx_hq, idx_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_idx_k = TensorView::make_contiguous(
+        dev.dec.d_idx_k.data, {B, idx_hkv, idx_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_attn_out = TensorView::make_contiguous(
+        dev.dec.d_attn_out.data, {B, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+
+    Status st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, false, ws, ws_bytes, cs);
+    if (!st) return st;
+    st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
+    if (!st) return st;
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, false, ws, ws_bytes, cs);
+    if (!st) return st;
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, false, ws, ws_bytes, cs);
+    if (!st) return st;
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes, cs);
+    if (!st) return st;
+
+    const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
+    const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
+    const size_t qk_pitch = q_row_bytes + k_row_bytes;
+    st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
+                                static_cast<size_t>(B), dev.device_id, cs);
+    if (!st) return st;
+    st = memcpy_2d_device_async(d_idx_k.data, k_row_bytes,
+                                static_cast<const uint8_t*>(d_idx_qk.data) + q_row_bytes, qk_pitch,
+                                k_row_bytes, static_cast<size_t>(B), dev.device_id, cs);
+    if (!st) return st;
+
+    st = kernels::ops::rmsnorm_bf16(d_q, lw.qsa_q_norm, d_q, model_cfg.rms_norm_eps, true, 0, cs);
+    if (!st) return st;
+    st = kernels::ops::rmsnorm_bf16(d_k, lw.qsa_k_norm, d_k, model_cfg.rms_norm_eps, true, 0, cs);
+    if (!st) return st;
+    st = kernels::ops::apply_mrope_batched_bf16(
+        d_q, d_k, /*d_pos_ids_3d=*/nullptr, dev.dec.d_slot_ids, dev.dec.d_start_pos_per_slot,
+        dev.dec.d_mrope_delta_per_slot, B, model_cfg.rope_theta, model_cfg.partial_rotary_factor,
+        model_cfg.mrope_interleaved, model_cfg.mrope_section, cs);
+    if (!st) return st;
+
+    st = kernels::ops::rmsnorm_bf16(d_idx_q, lw.qsa_idx_q_norm, d_idx_q, model_cfg.rms_norm_eps,
+                                    true, 0, cs);
+    if (!st) return st;
+    TensorView empty_k;
+    const float idx_rotary_factor =
+        (model_cfg.partial_rotary_factor * static_cast<float>(qsa_hd)) / static_cast<float>(idx_hd);
+    st = kernels::ops::apply_mrope_batched_bf16(
+        d_idx_q, empty_k, /*d_pos_ids_3d=*/nullptr, dev.dec.d_slot_ids,
+        dev.dec.d_start_pos_per_slot, dev.dec.d_mrope_delta_per_slot, B, model_cfg.rope_theta,
+        idx_rotary_factor, model_cfg.mrope_interleaved, model_cfg.mrope_section, cs);
+    if (!st) return st;
+
+    // 1. Batched 4-token Indexer K compression into each slot's physical block table + per-slot tails
+    st = kernels::qsa::qsa_indexer_compress_k_batched_bf16(
+        d_idx_k, lw.qsa_idx_k_norm, /*pos_ids=*/TensorView{}, model_cfg.rope_theta,
+        model_cfg.mrope_section, model_cfg.rms_norm_eps, cache, slot_views, cs);
+    if (!st) return st;
+
+    // Tiered KV eager write-slot prep across all B active slots
+    std::vector<int32_t> write_phys_ids;
+    std::vector<int32_t> assigned_slots;
+    if (is_tiered && !graph_capture_mode) {
+      if (dev.kv_copy_ev_recorded && host::kv_tier_has_evictions(kv_tier, g, qsa_idx)) {
+        dev.kv_copy_ev.wait_on(dev.compute_stream);
+      }
+      std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(B));
+      write_phys_ids.resize(static_cast<size_t>(B));
+      for (int32_t b = 0; b < B; ++b) {
+        const int32_t sid = h_slot_ids[b];
+        const int32_t sp = h_start_pos_per_slot[sid];
+        const int32_t lb = sp / cache.block_size;
+        const int32_t phys = block_allocator.get_phys(sid, lb);
+        refs[static_cast<size_t>(b)] = {sid, lb, phys, (sp % cache.block_size) != 0};
+        write_phys_ids[static_cast<size_t>(b)] = phys;
+      }
+      bool any_evicted = false;
+      st = host::kv_tier_prepare_write_slots_paged(
+          kv_tier, g, qsa_idx, refs.data(), B,
+          dev.d_layer_block_tables[static_cast<size_t>(qsa_idx)], max_blocks_per_slot,
+          cache.k_pool.data, cache.v_pool.data,
+          cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+          cache.v_scales.empty() ? nullptr : cache.v_scales.data, cs, assigned_slots, any_evicted);
+      if (!st) return st;
+      if (any_evicted && dev.kv_copy_ev_recorded) {
+        dev.kv_copy_ev.wait_on(dev.compute_stream);
+      }
+    }
+
+    // 2. Batched KV Append into shared k_pool / v_pool (+ scales)
+    st = kernels::qsa::qsa_kv_append_batched(d_k, d_v, cache, slot_views, cs);
+    if (!st) return st;
+
+    if (is_tiered && !graph_capture_mode) {
+      dev.kv_write_ev.record(dev.compute_stream);
+      dev.kv_write_ev.wait_on(dev.copy_stream);
+      st = host::kv_tier_archive_blocks_paged(
+          kv_tier, g, qsa_idx, write_phys_ids.data(), assigned_slots.data(), B,
+          cache.k_pool.data, cache.v_pool.data,
+          cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+          cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
+      if (!st) return st;
+      dev.kv_copy_ev.record(dev.copy_stream);
+      dev.kv_copy_ev_recorded = true;
+    }
+
+    // 3. Batched Indexer Top-512 block selection per active slot
+    TensorView d_sel = TensorView::make_contiguous(
+        dev.dec.d_sel.data, {B, model_cfg.qsa_top_k_blocks}, DType::INT32, MemorySpace::Device, dev_id);
+    TensorView d_miss;
+    TensorView d_miss_cnt;
+    if (is_tiered) {
+      d_miss = TensorView::make_contiguous(dev.dec.d_miss.data, {B, model_cfg.qsa_top_k_blocks},
+                                           DType::INT32, MemorySpace::Device, dev_id);
+      d_miss_cnt = TensorView::make_contiguous(dev.dec.d_miss_cnt.data, {B}, DType::INT32,
+                                               MemorySpace::Device, dev_id);
+    }
+
+    st = kernels::qsa::qsa_indexer_topk_batched(d_idx_q, cache, slot_views, d_sel, d_miss,
+                                                d_miss_cnt, ws, ws_bytes, cs);
+    if (!st) return st;
+
+    // Resolve cold KV misses across ALL B active slots simultaneously without evicting any active slot's blocks!
+    if (is_tiered && !graph_capture_mode) {
+      if (!host::kv_tier_has_evictions(kv_tier, g, qsa_idx)) {
+        host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_idx, nullptr, 0, nullptr, 0, nullptr,
+                                           max_blocks_per_slot, nullptr, nullptr, nullptr, nullptr,
+                                           xs);
+      } else {
+        std::vector<int32_t> h_miss_counts(static_cast<size_t>(B), 0);
+        cuda_memcpy_async(h_miss_counts.data(), d_miss_cnt.data,
+                          h_miss_counts.size() * sizeof(int32_t), MemorySpace::Host,
+                          MemorySpace::Device, cs);
+        dev.compute_stream.synchronize();
+        int32_t max_row_miss = 0;
+        for (int32_t mc : h_miss_counts) max_row_miss = std::max(max_row_miss, mc);
+        if (max_row_miss > 0) {
+          const size_t total_sel =
+              static_cast<size_t>(B) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+          std::vector<int32_t> all_misses(total_sel, -1);
+          std::vector<int32_t> all_sel(total_sel, -1);
+          cuda_memcpy_async(all_misses.data(), d_miss.data, all_misses.size() * sizeof(int32_t),
+                            MemorySpace::Host, MemorySpace::Device, xs);
+          cuda_memcpy_async(all_sel.data(), d_sel.data, all_sel.size() * sizeof(int32_t),
+                            MemorySpace::Host, MemorySpace::Device, xs);
+          dev.copy_stream.synchronize();
+
+          std::unordered_set<int32_t> uniq_phys;
+          std::vector<host::KvPagedBlockRef> dedup_misses;
+          std::vector<int32_t> protected_phys;
+          protected_phys.reserve(total_sel + static_cast<size_t>(B));
+          for (int32_t pid : write_phys_ids) {
+            if (pid >= 0) protected_phys.push_back(pid);
+          }
+
+          for (int32_t b = 0; b < B; ++b) {
+            const int32_t sid = h_slot_ids[b];
+            const int32_t cnt = std::clamp<int32_t>(h_miss_counts[static_cast<size_t>(b)], 0,
+                                                    model_cfg.qsa_top_k_blocks);
+            for (int32_t k = 0; k < cnt; ++k) {
+              const int32_t bid =
+                  all_misses[static_cast<size_t>(b) * model_cfg.qsa_top_k_blocks + k];
+              const int32_t phys = block_allocator.get_phys(sid, bid);
+              if (bid >= 0 && phys >= 0 && uniq_phys.insert(phys).second) {
+                dedup_misses.push_back({sid, bid, phys, false});
+              }
+            }
+            for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+              const int32_t bid = all_sel[static_cast<size_t>(b) * model_cfg.qsa_top_k_blocks + k];
+              if (bid < 0) continue;
+              const int32_t phys = block_allocator.get_phys(sid, bid);
+              if (phys >= 0) protected_phys.push_back(phys);
+            }
+          }
+
+          if (!dedup_misses.empty()) {
+            st = host::kv_tier_resolve_misses_paged(
+                kv_tier, g, qsa_idx, dedup_misses.data(),
+                static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                static_cast<int32_t>(protected_phys.size()),
+                dev.d_layer_block_tables[static_cast<size_t>(qsa_idx)], max_blocks_per_slot,
+                cache.k_pool.data, cache.v_pool.data,
+                cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+                cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
+            if (!st) return st;
+            dev.copy_stream.synchronize();
+          }
+        } else {
+          host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_idx, nullptr, 0, nullptr, 0, nullptr,
+                                             max_blocks_per_slot, nullptr, nullptr, nullptr, nullptr,
+                                             xs);
+        }
+      }
+    }
+
+    // 4. Batched Sparse FlashDecoding across all B isolated conversations!
+    st = kernels::qsa::qsa_sparse_decode_attn_batched(d_q, d_gate, cache, slot_views, d_sel,
+                                                      d_attn_out, qsa_scale, ws, ws_bytes, cs);
+    if (!st) return st;
+
+    TensorView d_attn_flat = TensorView::make_contiguous(
+        d_attn_out.data, {B, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+    return kernels::ops::quant_linear_bf16(d_attn_flat, lw.qsa_o_proj, d_partial, false, ws,
+                                           ws_bytes, cs);
+  }
+
+  // Core 40-layer Batched Decode body for one GPU (shared by eager B=2..4 AND Graph capture!).
+  Status execute_40_layers_batched_on_gpu(int g,
+                                          int32_t B,
+                                          const int32_t* h_slot_ids,
+                                          const int32_t* h_start_pos_per_slot,
+                                          bool graph_capture_mode,
+                                          HostSyncGate* engram_gate,
+                                          uint64_t engram_ticket) {
+    auto& dev = gpus[static_cast<size_t>(g)];
+    void* cs = dev.compute_stream.native_handle();
+    void* xs = dev.copy_stream.native_handle();
+    const int8_t dev_id = static_cast<int8_t>(dev.device_id);
+    const int32_t H = model_cfg.hidden_size;            // 2048
+    const int32_t HC_DIM = model_cfg.hc_stream_dim();   // 8192
+    void* ws = dev.dec.ws;
+    const size_t ws_bytes = dev.dec.ws_bytes;
+
+    TensorView d_hc = TensorView::make_contiguous(dev.dec.d_hc.data, {B, HC_DIM}, DType::BF16,
+                                                  MemorySpace::Device, dev_id);
+    TensorView d_hc_ple = TensorView::make_contiguous(dev.dec.d_hc_ple.data, {B, HC_DIM},
+                                                      DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_x = TensorView::make_contiguous(dev.dec.d_x.data, {B, H}, DType::BF16,
+                                                 MemorySpace::Device, dev_id);
+    TensorView d_inj = TensorView::make_contiguous(dev.dec.d_inj.data, {B, model_cfg.hc_count},
+                                                   DType::FP32, MemorySpace::Device, dev_id);
+    TensorView d_partial = TensorView::make_contiguous(dev.dec.d_partial.data, {B, H}, DType::BF16,
+                                                       MemorySpace::Device, dev_id);
+    TensorView d_engram = TensorView::make_contiguous(
+        dev.dec.d_engram.data, {B, model_cfg.engram_embed_dim}, DType::BF16, MemorySpace::Device, dev_id);
+    TensorView d_topk_ids = TensorView::make_contiguous(
+        dev.dec.d_topk_ids.data, {B, model_cfg.num_experts_per_tok}, DType::INT32,
+        MemorySpace::Device, dev_id);
+    TensorView d_topk_w = TensorView::make_contiguous(
+        dev.dec.d_topk_w.data, {B, model_cfg.num_experts_per_tok}, DType::FP32,
+        MemorySpace::Device, dev_id);
+
+    // 1 single 64-byte H2D copy loads d_slot_ids[4], d_start_pos_per_slot[4], d_seq_len_per_slot[4], d_mrope_delta_per_slot[4]!
+    Status st = cuda_memcpy_async(dev.dec.d_batched_meta, h_batched_meta_stage.host_ptr,
+                                  16 * sizeof(int32_t), MemorySpace::Device,
+                                  MemorySpace::PinnedHost, cs);
+    if (!st) return st;
+    st = cuda_memcpy_async(d_hc.data, h_hc_stage.host_ptr, d_hc.nbytes(),
+                           MemorySpace::Device, MemorySpace::PinnedHost, cs);
+    if (!st) return st;
+
+    const kernels::deltanet::DeltaNetParams dn_params{
+        model_cfg.deltanet_num_k_heads / 2,
+        model_cfg.deltanet_num_v_heads / 2,
+        model_cfg.deltanet_key_head_dim,
+        model_cfg.deltanet_value_head_dim,
+        model_cfg.deltanet_conv_kernel_size,
+        model_cfg.deltanet_chunk_size,
+        model_cfg.rms_norm_eps,
+    };
+
+    for (int32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
+      const auto& lw = dev.layers[static_cast<size_t>(l)];
+
+      // Layer-1 Batched PLE / Engram (overlapped with Layer 0 in eager/NVMe mode, direct H2D in Graph mode!)
+      if (l == model_cfg.engram_layer_idx && model_cfg.engram_enabled &&
+          rt_cfg.engram_mode != EngramMode::Disabled && !dev.ple.key_proj.qweight.empty()) {
+        if (graph_capture_mode || !engram_gate) {
+          st = cuda_memcpy_async(d_engram.data, h_engram_stage.host_ptr, d_engram.nbytes(),
+                                 MemorySpace::Device, MemorySpace::PinnedHost, cs);
+          if (!st) return st;
+        } else {
+          if (g == 0) {
+            engram_gate->complete(engram.wait_ready(engram_ticket));
+          }
+          st = engram_gate->wait();
+          if (!st) return st;
+          st = cuda_memcpy_async(d_engram.data, h_engram_stage.host_ptr, d_engram.nbytes(),
+                                 MemorySpace::Device, MemorySpace::PinnedHost, xs);
+          if (!st) return st;
+          dev.engram_h2d_ev.record(dev.copy_stream);
+          dev.engram_h2d_ev.wait_on(dev.compute_stream);
+        }
+
+        st = kernels::ops::ple_conv_gate_batched_bf16(
+            d_engram, d_hc, dev.ple.key_proj, dev.ple.value_proj, dev.ple.conv1d,
+            dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, dev.ple_conv_states_pool,
+            dev.dec.d_slot_ids, B, d_hc_ple, model_cfg.rms_norm_eps, ws, ws_bytes, cs);
+        if (!st) return st;
+        std::swap(d_hc, d_hc_ple);
+      }
+
+      // 1. Attention HC-4 Pre-Mix [B, 8192] -> d_x [B, 2048], d_inj [B, 4]
+      st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
+                                         ws, ws_bytes, cs);
+      if (!st) return st;
+
+      // 2. Hybrid Batched Attention: 30L DeltaNet OR 10L QSA
+      if (model_cfg.is_deltanet_layer(l)) {
+        const int32_t dn_idx = model_cfg.deltanet_sub_index(l);
+        const int32_t qkv_dim_local =
+            lw.dn_in_qkv.out_features > 0 ? lw.dn_in_qkv.out_features : 4096;
+        const int32_t z_dim_local = lw.dn_in_z.out_features > 0 ? lw.dn_in_z.out_features : 2048;
+        const int32_t ab_dim_local = dn_params.num_v_heads_local;
+
+        TensorView d_qkv = TensorView::make_contiguous(
+            dev.dec.d_dn_qkv.data, {B, qkv_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+        TensorView d_z = TensorView::make_contiguous(
+            dev.dec.d_dn_z.data, {B, z_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+        TensorView d_a = TensorView::make_contiguous(
+            dev.dec.d_dn_a.data, {B, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+        TensorView d_b = TensorView::make_contiguous(
+            dev.dec.d_dn_b.data, {B, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+        TensorView d_dn_out = TensorView::make_contiguous(
+            dev.dec.d_dn_out.data, {B, dn_params.num_v_heads_local, dn_params.val_head_dim},
+            DType::BF16, MemorySpace::Device, dev_id);
+
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, false, ws, ws_bytes, cs);
+        if (!st) return st;
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, false, ws, ws_bytes, cs);
+        if (!st) return st;
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs);
+        if (!st) return st;
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
+        if (!st) return st;
+
+        st = kernels::deltanet::deltanet_decode_batched(
+            d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
+            dev.dn_ssm_pools[static_cast<size_t>(dn_idx)],
+            dev.dn_conv_pools[static_cast<size_t>(dn_idx)],
+            dev.dec.d_slot_ids, B, d_dn_out, dn_params, cs);
+        if (!st) return st;
+
+        TensorView d_dn_flat = TensorView::make_contiguous(
+            d_dn_out.data, {B, dn_params.num_v_heads_local * dn_params.val_head_dim}, DType::BF16,
+            MemorySpace::Device, dev_id);
+        st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, false, ws,
+                                             ws_bytes, cs);
+        if (!st) return st;
+      } else {
+        const int32_t qsa_idx = model_cfg.qsa_sub_index(l);
+        st = run_qsa_attention_block_batched(g, qsa_idx, lw, d_x, B, h_slot_ids,
+                                             h_start_pos_per_slot, d_partial, ws, ws_bytes,
+                                             graph_capture_mode);
+        if (!st) return st;
+      }
+
+      // 3. Single Batched PHB AllReduce (B * 4 KB) + HC-4 Post-Inject
+      st = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data, d_hc.data,
+                                          B, H, model_cfg.hc_count, cs);
+      if (!st) return st;
+
+      // 4. MLP HC-4 Pre-Mix -> Replicated Router -> Batched EP=2 Marlin MoE (M = B)
+      st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.mlp_hc, d_x, d_inj, model_cfg.rms_norm_eps,
+                                         ws, ws_bytes, cs);
+      if (!st) return st;
+      st = kernels::ops::moe_router_topk_bf16(d_x, lw.moe.router_weight, d_topk_ids, d_topk_w,
+                                              model_cfg.num_experts_per_tok,
+                                              model_cfg.norm_topk_prob, cs);
+      if (!st) return st;
+      st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
+                                                 ws, ws_bytes, cs);
+      if (!st) return st;
+
+      // 5. Single Batched PHB AllReduce (B * 4 KB) + HC-4 Post-Inject
+      st = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data, d_hc.data,
+                                          B, H, model_cfg.hc_count, cs);
+      if (!st) return st;
+    }
+
+    // Save all B pre-mixer H_39 rows into fixed d_h39_verify [B, 8192] (for MTP handoff if B drops to 1!)
+    st = cuda_memcpy_async(dev.dec.d_h39_verify.data, d_hc.data, d_hc.nbytes(),
+                           MemorySpace::Device, MemorySpace::Device, cs);
+    if (!st) return st;
+
+    // Final HC-4 Mixer -> TP=2 lm_head -> AllGather logits [B, V]
+    TensorView d_final = TensorView::make_contiguous(dev.dec.d_final.data, {B, H}, DType::BF16,
+                                                     MemorySpace::Device, dev_id);
+    st = kernels::ops::hc_final_mix_bf16(d_hc, dev.final_hc_mixer, d_final, model_cfg.rms_norm_eps,
+                                         ws, ws_bytes, cs);
+    if (!st) return st;
+
+    const int32_t local_vocab = model_cfg.vocab_size / 2;
+    TensorView d_local_logits = TensorView::make_contiguous(
+        dev.dec.d_local_logits.data, {B, local_vocab}, DType::BF16, MemorySpace::Device, dev_id);
+    st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws, ws_bytes,
+                                         cs);
+    if (!st) return st;
+
+    const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
+    const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
+    for (int32_t b = 0; b < B; ++b) {
+      const uint8_t* src_row =
+          static_cast<const uint8_t*>(d_local_logits.data) + static_cast<size_t>(b) * local_row_bytes;
+      uint8_t* dst_row =
+          static_cast<uint8_t*>(dev.dec.d_logits.data) + static_cast<size_t>(b) * full_row_bytes;
+      st = comm.all_gather_bf16(dev.device_id, src_row, dst_row, static_cast<size_t>(local_vocab),
+                                cs);
+      if (!st) return st;
+    }
+    return Status::ok();
+  }
+
+  Status forward_40_layers_batched(const std::vector<int32_t>& active_slot_ids) {
+    const int32_t B = static_cast<int32_t>(active_slot_ids.size());
+    if (B < 2 || B > kMaxSlots) {
+      return Status::error("forward_40_layers_batched: invalid batch size");
+    }
+
+    // 1. Stage B HC-4 embeddings, batched metadata, and B Engram 3-token windows on host!
+    std::array<int32_t, kMaxSlots> tok_ids_b = {0, 0, 0, 0};
+    std::array<host::EngramBatchedTokenWindow, kMaxSlots> engram_wins;
+    auto* meta = static_cast<int32_t*>(h_batched_meta_stage.host_ptr);
+    std::memset(meta, 0, 16 * sizeof(int32_t));
+
+    for (int32_t s = 0; s < kMaxSlots; ++s) {
+      const auto& sl = slots[static_cast<size_t>(s)];
+      if (sl.phase != SlotState::Phase::Free) {
+        meta[4 + s] = sl.qsa_seq_len;
+        meta[8 + s] = sl.qsa_seq_len + 1;
+        meta[12 + s] = sl.mrope_delta;
+      }
+    }
+    for (int32_t b = 0; b < B; ++b) {
+      const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
+      const auto& sl = slots[static_cast<size_t>(sid)];
+      meta[b] = sid;
+      const int32_t cur_idx = static_cast<int32_t>(sl.context.size()) - 1;
+      tok_ids_b[static_cast<size_t>(b)] = sl.context[static_cast<size_t>(cur_idx)];
+      engram_wins[static_cast<size_t>(b)].cur = sl.context[static_cast<size_t>(cur_idx)];
+      engram_wins[static_cast<size_t>(b)].prev1 =
+          (cur_idx >= 1) ? sl.context[static_cast<size_t>(cur_idx - 1)] : model_cfg.eos_token_id;
+      engram_wins[static_cast<size_t>(b)].prev2 =
+          (cur_idx >= 2) ? sl.context[static_cast<size_t>(cur_idx - 2)] : model_cfg.eos_token_id;
+    }
+
+    gather_hc4_embeddings(tok_ids_b.data(), B, static_cast<uint16_t*>(h_hc_stage.host_ptr));
+
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    const int32_t n_main_qsa = static_cast<int32_t>(qsa_layer_indices.size());
+    const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+
+    bool tiered_graph_safe = !is_tiered;
+    if (is_tiered) {
+      tiered_graph_safe = (block_allocator.allocated_total() + B < gpus[0].qsa_gpu_slots);
+      for (int32_t q = 0; tiered_graph_safe && q < n_main_qsa; ++q) {
+        if (host::kv_tier_has_evictions(kv_tier, 0, q) ||
+            host::kv_tier_has_evictions(kv_tier, 1, q)) {
+          tiered_graph_safe = false;
+        }
+      }
+    }
+
+    const size_t b_idx = static_cast<size_t>(B);
+    const bool graph_eligible =
+        (rt_cfg.enable_cuda_graph && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
+         gpus[0].dec.allocated && !gpus[0].batched_graph_failed[b_idx] &&
+         !gpus[1].batched_graph_failed[b_idx] && tiered_graph_safe);
+
+    auto copy_h39_rows_to_slots = [&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      void* cs = dev.compute_stream.native_handle();
+      const size_t row_bytes = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
+      for (int32_t b = 0; b < B; ++b) {
+        const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
+        TensorView src = dev.dec.d_h39_verify.slice_dim0(b, 1);
+        TensorView dst = dev.dec.d_h39_for_slot(sid);
+        Status cs_st = cuda_memcpy_async(dst.data, src.data, row_bytes, MemorySpace::Device,
+                                         MemorySpace::Device, cs);
+        if (!cs_st) return cs_st;
+      }
+      return Status::ok();
+    };
+
+    // 2. Fast 1-launch Batched CUDA Graph Path (B=2, 3, 4)!
+    if (graph_eligible && gpus[0].batched_graph_warmed_up[b_idx]) {
+      if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
+          !gpus[0].ple.key_proj.qweight.empty()) {
+        Status est = host::engram_lookup_batched_sync(engram, engram_wins.data(), B,
+                                                      h_engram_stage.host_ptr);
+        if (!est) return est;
+      }
+
+      if (!gpus[0].batched_graph_captured[b_idx] || !gpus[1].batched_graph_captured[b_idx]) {
+        Status cap_st = run_dual_gpu([&](int g) -> Status {
+          auto& dev = gpus[static_cast<size_t>(g)];
+          Status s = dev.batched_decode_graphs[b_idx].begin_capture(dev.compute_stream);
+          if (s.is_ok()) {
+            s = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4, /*graph_capture_mode=*/true,
+                                                 nullptr, 0);
+            Status end_s = dev.batched_decode_graphs[b_idx].end_capture(dev.compute_stream);
+            if (s.is_ok()) s = end_s;
+          }
+          if (!s) {
+            dev.batched_decode_graphs[b_idx].destroy();
+            dev.batched_graph_captured[b_idx] = false;
+            dev.batched_graph_failed[b_idx] = true;
+            return s;
+          }
+          dev.batched_graph_captured[b_idx] = true;
+          return Status::ok();
+        });
+        if (cap_st.is_ok()) {
+          publish_telemetry();
+        } else {
+          std::cerr << "[ait-server] Batched CUDA Graph capture (B=" << B
+                    << ") fell back to eager: " << cap_st.message << "\n";
+        }
+      }
+
+      if (gpus[0].batched_graph_captured[b_idx] && gpus[1].batched_graph_captured[b_idx]) {
+        std::vector<host::KvPagedBlockRef> tiered_refs;
+        std::vector<int32_t> tiered_phys;
+        if (is_tiered) {
+          tiered_refs.resize(static_cast<size_t>(B));
+          tiered_phys.resize(static_cast<size_t>(B));
+          for (int32_t b = 0; b < B; ++b) {
+            const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
+            const int32_t sp = meta[4 + sid];
+            const int32_t lb = sp / blk_sz;
+            const int32_t phys = block_allocator.get_phys(sid, lb);
+            tiered_refs[static_cast<size_t>(b)] = {sid, lb, phys, (sp % blk_sz) != 0};
+            tiered_phys[static_cast<size_t>(b)] = phys;
+          }
+        }
+
+        return run_dual_gpu([&](int g) -> Status {
+          auto& dev = gpus[static_cast<size_t>(g)];
+          void* cs = dev.compute_stream.native_handle();
+          void* xs = dev.copy_stream.native_handle();
+
+          std::vector<std::vector<int32_t>> tiered_slots;
+          if (is_tiered) {
+            tiered_slots.resize(static_cast<size_t>(n_main_qsa));
+            for (int32_t q = 0; q < n_main_qsa; ++q) {
+              auto& c = dev.qsa_caches[static_cast<size_t>(q)];
+              bool dummy_evicted = false;
+              Status ps = host::kv_tier_prepare_write_slots_paged(
+                  kv_tier, g, q, tiered_refs.data(), B,
+                  dev.d_layer_block_tables[static_cast<size_t>(q)], max_blocks_per_slot,
+                  c.k_pool.data, c.v_pool.data,
+                  c.k_scales.empty() ? nullptr : c.k_scales.data,
+                  c.v_scales.empty() ? nullptr : c.v_scales.data, cs,
+                  tiered_slots[static_cast<size_t>(q)], dummy_evicted);
+              if (!ps) return ps;
+            }
+          }
+
+          Status s = dev.batched_decode_graphs[b_idx].launch(dev.compute_stream);
+          if (!s) return s;
+          s = copy_h39_rows_to_slots(g);
+          if (!s) return s;
+
+          if (is_tiered) {
+            dev.kv_write_ev.record(dev.compute_stream);
+            dev.kv_write_ev.wait_on(dev.copy_stream);
+            for (int32_t q = 0; q < n_main_qsa; ++q) {
+              auto& c = dev.qsa_caches[static_cast<size_t>(q)];
+              Status as = host::kv_tier_archive_blocks_paged(
+                  kv_tier, g, q, tiered_phys.data(), tiered_slots[static_cast<size_t>(q)].data(),
+                  B, c.k_pool.data, c.v_pool.data,
+                  c.k_scales.empty() ? nullptr : c.k_scales.data,
+                  c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
+              if (!as) return as;
+              host::kv_tier_resolve_misses_paged(kv_tier, g, q, nullptr, 0, nullptr, 0, nullptr,
+                                                 max_blocks_per_slot, nullptr, nullptr, nullptr,
+                                                 nullptr, xs);
+            }
+            dev.kv_copy_ev.record(dev.copy_stream);
+            dev.kv_copy_ev_recorded = true;
+          }
+          return dev.compute_stream.synchronize();
+        });
+      }
+    }
+
+    // 3. Eager Batched Decode Path (warmup step 0, NVMe-BF16 Engram overlapped with Layer 0, or tiered evictions!)
+    uint64_t engram_ticket = host::engram_prefetch_batched_async(
+        engram, engram_wins.data(), B, h_engram_stage.host_ptr);
+    HostSyncGate engram_gate;
+
+    Status fwd_st = run_dual_gpu([&](int g) -> Status {
+      Status st = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4,
+                                                   /*graph_capture_mode=*/false, &engram_gate,
+                                                   engram_ticket);
+      if (!st) return st;
+      st = copy_h39_rows_to_slots(g);
+      if (!st) return st;
+      return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
+    });
+
+    if (fwd_st.is_ok() && graph_eligible) {
+      gpus[0].batched_graph_warmed_up[b_idx] = true;
+      gpus[1].batched_graph_warmed_up[b_idx] = true;
+    }
+    return fwd_st;
+  }
+
+  // Prefill / sync MTP QSA layer cache (qsa_caches[10]) on tokens for `slot_id`!
+  Status prefill_mtp_layer_chunk(int32_t slot_id,
+                                 const int32_t* shifted_tokens,
                                  int32_t start_pos,
                                  int32_t num_tokens,
                                  const int32_t* pos_ids_3xT,
@@ -2101,7 +3185,6 @@ struct ModelRunner::Impl {
     const size_t num_vis =
         vis_embeds_bf16 ? (vis_embeds_bf16->size() / static_cast<size_t>(H)) : 0;
 
-    // Gather shifted token embeddings [T, 2048] into h_hc_stage (splicing vision embeds if present)
     auto* dst = static_cast<uint16_t*>(h_hc_stage.host_ptr);
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
     for (int32_t t = 0; t < num_tokens; ++t) {
@@ -2156,7 +3239,7 @@ struct ModelRunner::Impl {
                                           model_cfg.rms_norm_eps, ws, ws_bytes, cs);
         if (!s) return s;
         const int32_t mtp_qsa_idx = static_cast<int32_t>(dev.qsa_caches.size()) - 1;
-        s = run_qsa_attention_block(g, mtp_qsa_idx, mlw, d_x, d_pos, start_pos, num_tokens,
+        s = run_qsa_attention_block(g, slot_id, mtp_qsa_idx, mlw, d_x, d_pos, start_pos, num_tokens,
                                     /*is_prefill=*/(num_tokens > 8), use_fp16_acc, d_partial, ws,
                                     ws_bytes, /*kv_only=*/true);
         if (!s) return s;
@@ -2165,9 +3248,10 @@ struct ModelRunner::Impl {
     });
   }
 
-  // Execute 1 chained MTP draft step on one GPU (shared by eager AND mtp_draft_graph capture!).
+  // Execute 1 chained MTP draft step on one GPU for `slot_id` (shared by eager AND mtp_draft_graphs[slot_id]!).
   Status execute_mtp_draft_step_on_gpu(int g,
-                                       int32_t mtp_pos,
+                                       int32_t slot_id,
+                                       int32_t mtp_cache_pos,
                                        bool graph_capture_mode) {
     auto& dev = gpus[static_cast<size_t>(g)];
     void* cs = dev.compute_stream.native_handle();
@@ -2214,7 +3298,6 @@ struct ModelRunner::Impl {
                           MemorySpace::Device, MemorySpace::PinnedHost, cs);
     if (!s) return s;
 
-    // Input fusion using chained dev.dec.d_mtp_h_cur (H_39 on step 0, H_mtp_out on step k>0!)
     s = kernels::ops::mtp_input_fuse_bf16(
         d_emb, dev.dec.d_mtp_h_cur, dev.mtp_weights.pre_fc_norm_embedding,
         dev.mtp_weights.pre_fc_norm_hidden, dev.mtp_weights.fc_embedding,
@@ -2227,9 +3310,11 @@ struct ModelRunner::Impl {
                                         model_cfg.rms_norm_eps, ws, ws_bytes, cs);
       if (!s) return s;
       const int32_t mtp_qsa_idx = static_cast<int32_t>(dev.qsa_caches.size()) - 1;
-      s = run_qsa_attention_block(g, mtp_qsa_idx, mlw, d_x, d_pos, mtp_pos, 1,
+      const int32_t* dyn_sp = graph_capture_mode ? dev.dec.d_mtp_dyn_start_pos : nullptr;
+      const int32_t* dyn_sl = graph_capture_mode ? dev.dec.d_mtp_dyn_seq_len : nullptr;
+      s = run_qsa_attention_block(g, slot_id, mtp_qsa_idx, mlw, d_x, d_pos, mtp_cache_pos, 1,
                                   /*is_prefill=*/false, false, d_partial, ws, ws_bytes,
-                                  /*kv_only=*/false, graph_capture_mode, false);
+                                  /*kv_only=*/false, graph_capture_mode, false, dyn_sp, dyn_sl);
       if (!s) return s;
       s = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data,
                                          d_hc_mtp.data, 1, H, model_cfg.hc_count, cs);
@@ -2256,7 +3341,6 @@ struct ModelRunner::Impl {
       if (!s) return s;
     }
 
-    // Save pre-mixer H_mtp_out [1, 8192] into d_mtp_h_cur for next draft step k+1!
     s = cuda_memcpy_async(dev.dec.d_mtp_h_cur.data, d_hc_mtp.data, dev.dec.d_mtp_h_cur.nbytes(),
                           MemorySpace::Device, MemorySpace::Device, cs);
     if (!s) return s;
@@ -2273,22 +3357,24 @@ struct ModelRunner::Impl {
     if (g == 0) {
       kernels::ops::SamplingParams greedy;
       greedy.temperature = 0.0f;
-      s = kernels::ops::sample_tokens(d_logits, greedy, dev.dec.d_tok_out, cs);
+      TensorView tok_out_1 = dev.dec.d_tok_out.slice_dim0(0, 1);
+      s = kernels::ops::sample_tokens(d_logits, greedy, tok_out_1, cs);
       if (!s) return s;
       auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
-      s = cuda_memcpy_async(h_stage_i32 + 17, dev.dec.d_tok_out.data, sizeof(int32_t),
+      s = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
                             MemorySpace::PinnedHost, MemorySpace::Device, cs);
       if (!s) return s;
     }
     return Status::ok();
   }
 
-  // Run K chained speculative draft steps on MTP layer (mtp.layers.0 + shared lm_head).
-  // Uses 1-launch captured mtp_draft_graph per step whenever CUDA Graphs are enabled!
-  // Expects save_rollback_checkpoints() to have already seeded dev.dec.d_mtp_h_cur from d_h39!
-  Status run_mtp_draft_steps(int32_t seed_token,
-                             int32_t seq_pos,
-                             int32_t mrope_delta,
+  // Run K chained speculative draft steps on MTP layer for `slot_id` (B=1 fast path).
+  // `mtp_cache_pos` is the logical cache write position in qsa_caches[10] (equals `mtp_rope_base - mrope_delta`
+  // when full-synced from prefill, or starts at 0 after B>=2 -> B=1 re-enablement!).
+  Status run_mtp_draft_steps(int32_t slot_id,
+                             int32_t seed_token,
+                             int32_t mtp_cache_pos,
+                             int32_t mtp_rope_base,
                              uint32_t k_steps,
                              std::vector<int32_t>& out_draft_tokens) {
     out_draft_tokens.clear();
@@ -2300,17 +3386,17 @@ struct ModelRunner::Impl {
         (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     const int32_t mtp_qsa_idx = static_cast<int32_t>(gpus[0].qsa_caches.size()) - 1;
     const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+    const size_t s_idx = static_cast<size_t>(slot_id);
 
     auto* dyn_host = static_cast<int32_t*>(h_dyn_pos_stage.host_ptr);
     auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
 
     int32_t cur_tok = seed_token;
     for (uint32_t step = 0; step < k_steps; ++step) {
-      const int32_t mtp_pos = seq_pos + static_cast<int32_t>(step);
-      const int32_t pos_val = mtp_pos + mrope_delta;
+      const int32_t cache_pos = mtp_cache_pos + static_cast<int32_t>(step);
+      const int32_t pos_val = mtp_rope_base + static_cast<int32_t>(step);
       const int32_t pos3[3] = {pos_val, pos_val, pos_val};
 
-      // Gather single-token [1, 2048] embedding directly into h_hc_stage
       if (embed_table_bf16 && cur_tok >= 0 && cur_tok < embed_vocab_size) {
         std::memcpy(h_hc_stage.host_ptr,
                     embed_table_bf16 + static_cast<size_t>(cur_tok) * static_cast<size_t>(H),
@@ -2319,74 +3405,70 @@ struct ModelRunner::Impl {
         std::memset(h_hc_stage.host_ptr, 0, emb_row_bytes);
       }
       std::memcpy(h_pos_stage.host_ptr, pos3, sizeof(pos3));
-      dyn_host[2] = mtp_pos;
-      dyn_host[3] = mtp_pos + 1;
+      dyn_host[2] = cache_pos;
+      dyn_host[3] = cache_pos + 1;
 
-      const int32_t blk_id = mtp_pos / blk_sz;
+      const int32_t blk_id = cache_pos / blk_sz;
       const bool tiered_graph_safe =
-          !is_tiered || ((blk_id + 1 < gpus[0].qsa_gpu_slots) &&
+          !is_tiered || ((block_allocator.allocated_total() + 1 < gpus[0].qsa_gpu_slots) &&
                          !host::kv_tier_has_evictions(kv_tier, 0, mtp_qsa_idx) &&
                          !host::kv_tier_has_evictions(kv_tier, 1, mtp_qsa_idx));
       const bool graph_eligible =
-          (rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed && !gpus[1].mtp_graph_failed &&
-           tiered_graph_safe);
+          (rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
+           !gpus[1].mtp_graph_failed[s_idx] && tiered_graph_safe);
 
-      if (graph_eligible && gpus[0].mtp_graph_warmed_up) {
-        if (!gpus[0].mtp_graph_captured || !gpus[1].mtp_graph_captured) {
+      if (graph_eligible && gpus[0].mtp_graph_warmed_up[s_idx]) {
+        if (!gpus[0].mtp_graph_captured[s_idx] || !gpus[1].mtp_graph_captured[s_idx]) {
           Status cap_st = run_dual_gpu([&](int g) -> Status {
             auto& dev = gpus[static_cast<size_t>(g)];
-            auto& mc = dev.qsa_caches[static_cast<size_t>(mtp_qsa_idx)];
-            mc.d_start_pos = dev.dec.d_mtp_dyn_start_pos;
-            mc.d_seq_len = dev.dec.d_mtp_dyn_seq_len;
-            Status s = dev.mtp_draft_graph.begin_capture(dev.compute_stream);
+            Status s = dev.mtp_draft_graphs[s_idx].begin_capture(dev.compute_stream);
             if (s.is_ok()) {
-              s = execute_mtp_draft_step_on_gpu(g, mtp_pos, /*graph_capture_mode=*/true);
-              Status end_s = dev.mtp_draft_graph.end_capture(dev.compute_stream);
+              s = execute_mtp_draft_step_on_gpu(g, slot_id, cache_pos, /*graph_capture_mode=*/true);
+              Status end_s = dev.mtp_draft_graphs[s_idx].end_capture(dev.compute_stream);
               if (s.is_ok()) s = end_s;
             }
-            mc.d_start_pos = nullptr;
-            mc.d_seq_len = nullptr;
             if (!s) {
-              dev.mtp_draft_graph.destroy();
-              dev.mtp_graph_captured = false;
-              dev.mtp_graph_failed = true;
+              dev.mtp_draft_graphs[s_idx].destroy();
+              dev.mtp_graph_captured[s_idx] = false;
+              dev.mtp_graph_failed[s_idx] = true;
               return s;
             }
-            dev.mtp_graph_captured = true;
+            dev.mtp_graph_captured[s_idx] = true;
             return Status::ok();
           });
           if (!cap_st) {
-            std::cerr << "[ait-server] MTP draft CUDA Graph capture fell back to eager: "
-                      << cap_st.message << "\n";
+            std::cerr << "[ait-server] MTP draft CUDA Graph capture (slot=" << slot_id
+                      << ") fell back to eager: " << cap_st.message << "\n";
           }
         }
 
-        if (gpus[0].mtp_graph_captured && gpus[1].mtp_graph_captured) {
+        if (gpus[0].mtp_graph_captured[s_idx] && gpus[1].mtp_graph_captured[s_idx]) {
+          const int32_t phys_blk = block_allocator.get_phys(slot_id, blk_id);
+          const host::KvPagedBlockRef mtp_ref{slot_id, blk_id, phys_blk, (cache_pos % blk_sz) != 0};
           Status st = run_dual_gpu([&](int g) -> Status {
             auto& dev = gpus[static_cast<size_t>(g)];
             auto& mc = dev.qsa_caches[static_cast<size_t>(mtp_qsa_idx)];
             void* cs = dev.compute_stream.native_handle();
             void* xs = dev.copy_stream.native_handle();
-            std::vector<int32_t> slots;
+            std::vector<int32_t> hot_slots;
             if (is_tiered) {
               bool dummy_ev = false;
-              Status ps = host::kv_tier_prepare_write_slots(
-                  kv_tier, g, mtp_qsa_idx, blk_id, 1, (mtp_pos % mc.block_size) != 0,
-                  mc.block_table.as<int32_t>(), mc.k_pool.data, mc.v_pool.data,
+              Status ps = host::kv_tier_prepare_write_slots_paged(
+                  kv_tier, g, mtp_qsa_idx, &mtp_ref, 1,
+                  dev.d_layer_block_tables[static_cast<size_t>(mtp_qsa_idx)], max_blocks_per_slot,
+                  mc.k_pool.data, mc.v_pool.data,
                   mc.k_scales.empty() ? nullptr : mc.k_scales.data,
-                  mc.v_scales.empty() ? nullptr : mc.v_scales.data, cs, slots, dummy_ev);
+                  mc.v_scales.empty() ? nullptr : mc.v_scales.data, cs, hot_slots, dummy_ev);
               if (!ps) return ps;
             }
-            Status s = dev.mtp_draft_graph.launch(dev.compute_stream);
+            Status s = dev.mtp_draft_graphs[s_idx].launch(dev.compute_stream);
             if (!s) return s;
-            mc.seq_len = std::max(mc.seq_len, mtp_pos + 1);
-            mc.indexer_tail_len = mc.seq_len % mc.block_size;
             if (is_tiered) {
               dev.kv_write_ev.record(dev.compute_stream);
               dev.kv_write_ev.wait_on(dev.copy_stream);
-              Status as = host::kv_tier_archive_blocks_with_scales(
-                  kv_tier, g, mtp_qsa_idx, blk_id, slots, mc.k_pool.data, mc.v_pool.data,
-                  mc.k_scales.empty() ? nullptr : mc.k_scales.data,
+              Status as = host::kv_tier_archive_blocks_paged(
+                  kv_tier, g, mtp_qsa_idx, &phys_blk, hot_slots.data(), 1, mc.k_pool.data,
+                  mc.v_pool.data, mc.k_scales.empty() ? nullptr : mc.k_scales.data,
                   mc.v_scales.empty() ? nullptr : mc.v_scales.data, xs);
               if (!as) return as;
               dev.kv_copy_ev.record(dev.copy_stream);
@@ -2402,16 +3484,15 @@ struct ModelRunner::Impl {
         }
       }
 
-      // Eager fallback (warmup step 0 or tiered >= 88K)
       Status st = run_dual_gpu([&](int g) -> Status {
-        Status s = execute_mtp_draft_step_on_gpu(g, mtp_pos, /*graph_capture_mode=*/false);
+        Status s = execute_mtp_draft_step_on_gpu(g, slot_id, cache_pos, /*graph_capture_mode=*/false);
         if (!s) return s;
         return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
       if (!st) return st;
       if (graph_eligible) {
-        gpus[0].mtp_graph_warmed_up = true;
-        gpus[1].mtp_graph_warmed_up = true;
+        gpus[0].mtp_graph_warmed_up[s_idx] = true;
+        gpus[1].mtp_graph_warmed_up[s_idx] = true;
       }
       const int32_t next_draft = h_stage_i32[17];
       out_draft_tokens.push_back(next_draft);
@@ -2420,47 +3501,56 @@ struct ModelRunner::Impl {
     return Status::ok();
   }
 
-  // Snapshot DeltaNet + PLE + all 11 QSA tails AND seed d_mtp_h_cur <- d_h39 in one dual-GPU pass!
-  Status save_rollback_checkpoints() {
+  // Snapshot `slot_id`'s DeltaNet + PLE + all 11 QSA tails AND seed d_mtp_h_cur <- d_h39[slot_id]!
+  Status save_rollback_checkpoints(int32_t slot_id, int32_t main_seq_len, int32_t mtp_seq_len) {
     return run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       void* cs = dev.compute_stream.native_handle();
-      Status st = cuda_memcpy_async(dev.deltanet_backup_buf, dev.deltanet_state_buf,
-                                    dev.deltanet_state_bytes, MemorySpace::Device,
-                                    MemorySpace::Device, cs);
-      if (!st) return st;
-      st = cuda_memcpy_async(dev.ple_conv_backup_buf, dev.ple_conv_state_buf,
-                             dev.ple_conv_state.nbytes(), MemorySpace::Device,
-                             MemorySpace::Device, cs);
+      uint8_t* bak = static_cast<uint8_t*>(dev.deltanet_backup_buf);
+      for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
+        auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
+        auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
+        const size_t sb = ssm.nbytes();
+        const size_t cb = conv.nbytes();
+        const size_t stride = (sb + cb + 255ULL) & ~255ULL;
+        Status st = cuda_memcpy_async(bak, ssm.data, sb, MemorySpace::Device, MemorySpace::Device, cs);
+        if (!st) return st;
+        st = cuda_memcpy_async(bak + sb, conv.data, cb, MemorySpace::Device, MemorySpace::Device, cs);
+        if (!st) return st;
+        bak += stride;
+      }
+      auto ple_s = dev.ple_slot_state(slot_id);
+      Status st = cuda_memcpy_async(dev.ple_conv_backup_buf, ple_s.data, ple_s.nbytes(),
+                                    MemorySpace::Device, MemorySpace::Device, cs);
       if (!st) return st;
       if (dev.dec.allocated) {
-        st = cuda_memcpy_async(dev.dec.d_mtp_h_cur.data, dev.dec.d_h39.data,
-                               dev.dec.d_h39.nbytes(), MemorySpace::Device,
-                               MemorySpace::Device, cs);
+        auto h39_s = dev.dec.d_h39_for_slot(slot_id);
+        st = cuda_memcpy_async(dev.dec.d_mtp_h_cur.data, h39_s.data, h39_s.nbytes(),
+                               MemorySpace::Device, MemorySpace::Device, cs);
         if (!st) return st;
       }
+      const size_t mtp_q = dev.qsa_caches.size() - 1;
       for (size_t q = 0; q < dev.qsa_caches.size(); ++q) {
         const auto& c = dev.qsa_caches[q];
         auto& b = dev.qsa_tail_backups[q];
-        b.seq_len = c.seq_len;
-        b.tail_len = c.indexer_tail_len;
-        cuda_memcpy_async(b.tail_bf16, c.indexer_k_tail_bf16.data, b.tail_bf16_bytes,
-                          MemorySpace::Device, MemorySpace::Device, cs);
-        cuda_memcpy_async(b.tail_pos, c.indexer_tail_start_pos.data, b.tail_pos_bytes,
-                          MemorySpace::Device, MemorySpace::Device, cs);
+        const int32_t sl = (q == mtp_q) ? mtp_seq_len : main_seq_len;
+        b.seq_len = sl;
+        b.tail_len = sl % std::max<int32_t>(1, c.block_size);
+        auto tail_s = dev.qsa_indexer_tails_pool[q].slice_dim0(slot_id, 1);
+        cuda_memcpy_async(b.tail_bf16, tail_s.data, b.tail_bf16_bytes, MemorySpace::Device,
+                          MemorySpace::Device, cs);
+        cuda_memcpy_async(b.tail_pos, dev.qsa_indexer_tail_pos_pool[q] + slot_id * 3,
+                          b.tail_pos_bytes, MemorySpace::Device, MemorySpace::Device, cs);
       }
       return Status::ok();
     });
   }
 
-  // ZERO-40L-REPLAY MTP Finalization + Unified qsa_caches[10] Sync in ONE dual-GPU pass!
-  // - Partial accept (`h_num_acc < n_verify`): restores DeltaNet/PLE/QSA-tail checkpoints and
-  //   replays ONLY recurrent states (Layer-1 PLE conv + 30L deltanet_decode_step + 10L QSA
-  //   indexer compress_k) using activations captured directly during verify (~0.65 ms vs 16.5 ms!).
-  // - Full accept (`h_num_acc == n_verify`): rewinds ONLY qsa_caches[10] checkpoint.
-  // - Both cases: updates d_h39 = verify_h39[h_num_acc-1] and syncs qsa_caches[10] with true H_39!
-  Status finalize_mtp_step(int32_t step_start_pos,
-                           int32_t mtp_start_pos,
+  // ZERO-40L-REPLAY MTP Finalization + Unified qsa_caches[10] Sync for `slot_id` in ONE dual-GPU pass!
+  Status finalize_mtp_step(int32_t slot_id,
+                           int32_t step_start_pos,
+                           int32_t mtp_cache_pos,
+                           int32_t mtp_rope_base,
                            int32_t h_num_acc,
                            int32_t n_verify,
                            int32_t mrope_delta,
@@ -2468,8 +3558,9 @@ struct ModelRunner::Impl {
     const int32_t H = model_cfg.hidden_size;
     const int32_t HC_DIM = model_cfg.hc_stream_dim();
     const bool partial_accept = (h_num_acc < n_verify);
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
 
-    // Stage MTP shifted token embeddings [h_num_acc, 2048] into h_hc_stage
     auto* emb_dst = static_cast<uint16_t*>(h_hc_stage.host_ptr);
     const size_t emb_row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
     for (int32_t t = 0; t < h_num_acc; ++t) {
@@ -2483,14 +3574,13 @@ struct ModelRunner::Impl {
       }
     }
 
-    // Stage main positions at h_pos_stage[0..3*h_num_acc-1] and MTP positions at [16..16+3*h_num_acc-1]
     auto* pos_dst = static_cast<int32_t*>(h_pos_stage.host_ptr);
     for (int32_t i = 0; i < h_num_acc; ++i) {
       const int32_t p_main = step_start_pos + i + mrope_delta;
       pos_dst[i] = p_main;
       pos_dst[h_num_acc + i] = p_main;
       pos_dst[2 * h_num_acc + i] = p_main;
-      const int32_t p_mtp = mtp_start_pos + i + mrope_delta;
+      const int32_t p_mtp = mtp_rope_base + i;
       pos_dst[16 + i] = p_mtp;
       pos_dst[16 + h_num_acc + i] = p_mtp;
       pos_dst[16 + 2 * h_num_acc + i] = p_mtp;
@@ -2516,27 +3606,34 @@ struct ModelRunner::Impl {
       Status st;
 
       if (partial_accept) {
-        // 1. Restore pre-step DeltaNet, PLE conv, and all 11 QSA Indexer tail checkpoints
-        st = cuda_memcpy_async(dev.deltanet_state_buf, dev.deltanet_backup_buf,
-                               dev.deltanet_state_bytes, MemorySpace::Device,
-                               MemorySpace::Device, cs);
-        if (!st) return st;
-        st = cuda_memcpy_async(dev.ple_conv_state_buf, dev.ple_conv_backup_buf,
-                               dev.ple_conv_state.nbytes(), MemorySpace::Device,
-                               MemorySpace::Device, cs);
+        // 1. Restore pre-step DeltaNet, PLE conv, and all 11 QSA Indexer tail checkpoints for `slot_id`
+        const uint8_t* bak = static_cast<const uint8_t*>(dev.deltanet_backup_buf);
+        for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
+          auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
+          auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
+          const size_t sb = ssm.nbytes();
+          const size_t cb = conv.nbytes();
+          const size_t stride = (sb + cb + 255ULL) & ~255ULL;
+          st = cuda_memcpy_async(ssm.data, bak, sb, MemorySpace::Device, MemorySpace::Device, cs);
+          if (!st) return st;
+          st = cuda_memcpy_async(conv.data, bak + sb, cb, MemorySpace::Device, MemorySpace::Device, cs);
+          if (!st) return st;
+          bak += stride;
+        }
+        auto ple_s = dev.ple_slot_state(slot_id);
+        st = cuda_memcpy_async(ple_s.data, dev.ple_conv_backup_buf, ple_s.nbytes(),
+                               MemorySpace::Device, MemorySpace::Device, cs);
         if (!st) return st;
         for (size_t q = 0; q < dev.qsa_caches.size(); ++q) {
-          auto& c = dev.qsa_caches[q];
           const auto& b = dev.qsa_tail_backups[q];
-          c.seq_len = b.seq_len;
-          c.indexer_tail_len = b.tail_len;
-          cuda_memcpy_async(c.indexer_k_tail_bf16.data, b.tail_bf16, b.tail_bf16_bytes,
-                            MemorySpace::Device, MemorySpace::Device, cs);
-          cuda_memcpy_async(c.indexer_tail_start_pos.data, b.tail_pos, b.tail_pos_bytes,
-                            MemorySpace::Device, MemorySpace::Device, cs);
+          auto tail_s = dev.qsa_indexer_tails_pool[q].slice_dim0(slot_id, 1);
+          cuda_memcpy_async(tail_s.data, b.tail_bf16, b.tail_bf16_bytes, MemorySpace::Device,
+                            MemorySpace::Device, cs);
+          cuda_memcpy_async(dev.qsa_indexer_tail_pos_pool[q] + slot_id * 3, b.tail_pos,
+                            b.tail_pos_bytes, MemorySpace::Device, MemorySpace::Device, cs);
         }
 
-        // 2. Replay ONLY Layer-1 PLE dilated conv1d state on [0..h_num_acc-1] (~0.05 ms!)
+        // 2. Replay ONLY Layer-1 PLE dilated conv1d state on [0..h_num_acc-1]
         if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
             !dev.ple.key_proj.qweight.empty()) {
           TensorView d_eng_s = TensorView::make_contiguous(
@@ -2550,12 +3647,12 @@ struct ModelRunner::Impl {
               MemorySpace::Device, dev_id);
           st = kernels::ops::ple_conv_gate_bf16(
               d_eng_s, d_hc_in_s, dev.ple.key_proj, dev.ple.value_proj, dev.ple.conv1d,
-              dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, dev.ple_conv_state,
-              d_hc_dummy, model_cfg.rms_norm_eps, ws, ws_bytes, cs);
+              dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, ple_s, d_hc_dummy,
+              model_cfg.rms_norm_eps, ws, ws_bytes, cs);
           if (!st) return st;
         }
 
-        // 3. Replay ONLY 30L DeltaNet recurrent step on saved verify activations (~0.40 ms!)
+        // 3. Replay ONLY 30L DeltaNet recurrent step on saved verify activations
         TensorView d_dn_out_s = TensorView::make_contiguous(
             dev.dec.d_dn_out.data,
             {1, h_num_acc, dn_params.num_v_heads_local, dn_params.val_head_dim}, DType::BF16,
@@ -2576,14 +3673,14 @@ struct ModelRunner::Impl {
           TensorView d_b = TensorView::make_contiguous(
               dev.dec.verify_dn_b[dn_idx].data, {1, h_num_acc, dn_params.num_v_heads_local},
               DType::BF16, MemorySpace::Device, dev_id);
+          auto dn_slot = dev.dn_slot_state(static_cast<int32_t>(dn_idx), slot_id);
           st = kernels::deltanet::deltanet_decode_step(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
-              dev.dn_states[dn_idx], d_dn_out_s, dn_params, cs);
+              dn_slot, d_dn_out_s, dn_params, cs);
           if (!st) return st;
         }
 
-        // 4. Replay ONLY 10L QSA Indexer 4-token compression & seq_len (~0.03 ms!)
-        //    (k_pool/v_pool/k_scales/v_scales ALREADY hold exact KV for [step_start_pos .. +h_num_acc)!)
+        // 4. Replay ONLY 10L QSA Indexer 4-token compression into slot's physical indexer blocks
         TensorView d_main_pos = TensorView::make_contiguous(
             dev.dec.d_pos.data, {3, h_num_acc}, DType::INT32, MemorySpace::Device, dev_id);
         st = cuda_memcpy_async(d_main_pos.data, pos_dst, d_main_pos.nbytes(),
@@ -2591,7 +3688,8 @@ struct ModelRunner::Impl {
         if (!st) return st;
         for (size_t q = 0; q < qsa_layer_indices.size(); ++q) {
           const auto& lw = dev.layers[static_cast<size_t>(qsa_layer_indices[q])];
-          auto& cache = dev.qsa_caches[q];
+          auto cache = dev.make_slot_qsa_view(static_cast<int32_t>(q), slot_id, step_start_pos,
+                                              max_blocks_per_slot, is_tiered);
           TensorView d_idx_k = TensorView::make_contiguous(
               dev.dec.verify_qsa_idx_k[q].data,
               {1, h_num_acc, model_cfg.qsa_indexer_kv_heads, model_cfg.qsa_indexer_head_dim},
@@ -2600,26 +3698,23 @@ struct ModelRunner::Impl {
               d_idx_k, lw.qsa_idx_k_norm, d_main_pos, model_cfg.rope_theta,
               model_cfg.mrope_section, model_cfg.rms_norm_eps, cache, step_start_pos, cs);
           if (!st) return st;
-          cache.seq_len = step_start_pos + h_num_acc;
-          cache.indexer_tail_len = cache.seq_len % cache.block_size;
         }
       } else {
-        // Full acceptance: main 40L states are already exact; rewind ONLY qsa_caches[10]!
-        auto& mc = dev.qsa_caches[mtp_qsa_idx];
+        // Full acceptance: rewind ONLY qsa_caches[10] tail checkpoint for `slot_id`
         const auto& mb = dev.qsa_tail_backups[mtp_qsa_idx];
-        mc.seq_len = mb.seq_len;
-        mc.indexer_tail_len = mb.tail_len;
-        cuda_memcpy_async(mc.indexer_k_tail_bf16.data, mb.tail_bf16, mb.tail_bf16_bytes,
-                          MemorySpace::Device, MemorySpace::Device, cs);
-        cuda_memcpy_async(mc.indexer_tail_start_pos.data, mb.tail_pos, mb.tail_pos_bytes,
-                          MemorySpace::Device, MemorySpace::Device, cs);
+        auto tail_s = dev.qsa_indexer_tails_pool[mtp_qsa_idx].slice_dim0(slot_id, 1);
+        cuda_memcpy_async(tail_s.data, mb.tail_bf16, mb.tail_bf16_bytes, MemorySpace::Device,
+                          MemorySpace::Device, cs);
+        cuda_memcpy_async(dev.qsa_indexer_tail_pos_pool[mtp_qsa_idx] + slot_id * 3, mb.tail_pos,
+                          mb.tail_pos_bytes, MemorySpace::Device, MemorySpace::Device, cs);
       }
 
-      // 5. Unified exact MTP qsa_caches[10] sync + d_h39 seed update (for BOTH partial & full!)
+      // 5. Unified exact MTP qsa_caches[10] sync + d_h39[slot_id] seed update
       const size_t hc_row_bytes = static_cast<size_t>(HC_DIM) * sizeof(uint16_t);
+      auto h39_slot = dev.dec.d_h39_for_slot(slot_id);
       TensorView d_mtp_h_in = TensorView::make_contiguous(
           dev.dec.d_mtp_h_in.data, {h_num_acc, HC_DIM}, DType::BF16, MemorySpace::Device, dev_id);
-      st = cuda_memcpy_async(d_mtp_h_in.data, dev.dec.d_h39.data, hc_row_bytes,
+      st = cuda_memcpy_async(d_mtp_h_in.data, h39_slot.data, hc_row_bytes,
                              MemorySpace::Device, MemorySpace::Device, cs);
       if (!st) return st;
       if (h_num_acc > 1) {
@@ -2629,9 +3724,8 @@ struct ModelRunner::Impl {
                                MemorySpace::Device, MemorySpace::Device, cs);
         if (!st) return st;
       }
-      // Update d_h39 <- verify_h39[h_num_acc - 1] (exact seed H_39 for next round!)
       TensorView last_h = dev.dec.d_h39_verify.slice_dim0(h_num_acc - 1, 1);
-      st = cuda_memcpy_async(dev.dec.d_h39.data, last_h.data, hc_row_bytes,
+      st = cuda_memcpy_async(h39_slot.data, last_h.data, hc_row_bytes,
                              MemorySpace::Device, MemorySpace::Device, cs);
       if (!st) return st;
 
@@ -2666,30 +3760,48 @@ struct ModelRunner::Impl {
         st = kernels::ops::hc_pre_mix_bf16(d_hc_mtp, mlw.attn_hc, d_x, d_inj,
                                            model_cfg.rms_norm_eps, ws, ws_bytes, cs);
         if (!st) return st;
-        st = run_qsa_attention_block(g, static_cast<int32_t>(mtp_qsa_idx), mlw, d_x, d_mtp_pos,
-                                     mtp_start_pos, h_num_acc, /*is_prefill=*/false, false,
-                                     d_partial, ws, ws_bytes, /*kv_only=*/true);
+        st = run_qsa_attention_block(g, slot_id, static_cast<int32_t>(mtp_qsa_idx), mlw, d_x,
+                                     d_mtp_pos, mtp_cache_pos, h_num_acc, /*is_prefill=*/false,
+                                     false, d_partial, ws, ws_bytes, /*kv_only=*/true);
         if (!st) return st;
       }
       return dev.compute_stream.synchronize();
     });
   }
 
-  // Serialize / deserialize full persistent prefix state (DeltaNet + PLE conv + last H_39 + QSA KV/Indexer)
-  // for RadixPrefixCache so cache hits restore 100% of recurrent + sparse attention + MTP boundary state!
-  void pack_radix_snapshot(int32_t seq_len,
+  // Canonical logical-order Radix Prefix Snapshot pack/unpack (slot-independent & fragmentation-safe!)
+  bool pack_radix_snapshot(int32_t slot_id,
+                           int32_t seq_len,
+                           int32_t mtp_seq_len,
                            const TensorView d_h39_last[2],
                            std::vector<uint8_t>& out_dn_ple,
                            std::vector<uint8_t>& out_qsa) {
-    const size_t dn_b = gpus[0].deltanet_state_bytes;
-    const size_t ple_b = gpus[0].ple_conv_state.nbytes();
+    const size_t dn_b = gpus[0].deltanet_single_slot_bytes;
+    const size_t ple_b = gpus[0].ple_conv_single_slot_bytes;
     const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
     out_dn_ple.resize(2ULL * (dn_b + ple_b + h39_b));
 
     const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
     const int32_t num_blocks = (seq_len + blk_sz - 1) / blk_sz;
     const int32_t n_qsa = static_cast<int32_t>(gpus[0].qsa_caches.size());
-    const int32_t active_slots = std::min<int32_t>(num_blocks, gpus[0].qsa_gpu_slots);
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (block_allocator.slot_blocks(slot_id) < num_blocks) return false;
+    const int32_t* slot_phys = block_allocator.slot_table_data(slot_id);
+
+    // In tiered mode, verify all `num_blocks` are resident hot in GPU before snapshotting
+    if (is_tiered) {
+      if (num_blocks > gpus[0].qsa_gpu_slots) return false;
+      for (int g = 0; g < 2; ++g) {
+        for (int32_t q = 0; q < n_qsa; ++q) {
+          const int32_t layer_blks =
+              (q == n_qsa - 1) ? ((mtp_seq_len + blk_sz - 1) / blk_sz) : num_blocks;
+          for (int32_t lb = 0; lb < layer_blks; ++lb) {
+            if (host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) < 0) return false;
+          }
+        }
+      }
+    }
 
     QsaRadixSnapHeader hdr{};
     hdr.kv_mode = static_cast<uint32_t>(rt_cfg.kv_mode);
@@ -2698,32 +3810,65 @@ struct ModelRunner::Impl {
     hdr.num_layers = n_qsa;
 
     const auto& c0 = gpus[0].qsa_caches[0];
-    const size_t idx_k_slice = static_cast<size_t>(num_blocks) * c0.indexer_kv_heads * c0.indexer_head_dim;
-    const size_t idx_s_slice = static_cast<size_t>(num_blocks) * c0.indexer_kv_heads * 2ULL;
-    const size_t tail_b = c0.indexer_k_tail_bf16.nbytes();
-    const size_t tail_p_b = c0.indexer_tail_start_pos.nbytes();
-    const size_t kv_slice = static_cast<size_t>(active_slots) * gpus[0].qsa_block_kv_bytes;
-    const size_t scale_slice =
+    const size_t idx_k_blk = static_cast<size_t>(c0.indexer_kv_heads) * c0.indexer_head_dim;
+    const size_t idx_s_blk = static_cast<size_t>(c0.indexer_kv_heads) * 2ULL;
+    const size_t idx_k_slice = static_cast<size_t>(num_blocks) * idx_k_blk;
+    const size_t idx_s_slice = static_cast<size_t>(num_blocks) * idx_s_blk;
+    const size_t tail_b = gpus[0].qsa_tail_backups[0].tail_bf16_bytes;
+    const size_t tail_p_b = gpus[0].qsa_tail_backups[0].tail_pos_bytes;
+    const size_t kv_blk_b = gpus[0].qsa_block_kv_bytes;
+    const size_t kv_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t scale_blk_b =
         c0.k_scales.empty()
             ? 0
-            : (c0.k_scales.nbytes() * static_cast<size_t>(active_slots) /
-               static_cast<size_t>(std::max<int32_t>(1, gpus[0].qsa_gpu_slots)));
-    const size_t bt_slice =
-        c0.block_table.empty() ? 0ULL : (static_cast<size_t>(num_blocks) * sizeof(int32_t));
+            : (c0.k_scales.nbytes() / static_cast<size_t>(std::max<int32_t>(1, gpus[0].qsa_gpu_slots)));
+    const size_t scale_slice = static_cast<size_t>(num_blocks) * scale_blk_b;
+    const size_t bt_slice = is_tiered ? (static_cast<size_t>(num_blocks) * sizeof(int32_t)) : 0ULL;
     const size_t per_layer_bytes = 2ULL * sizeof(int32_t) + idx_k_slice + idx_s_slice + tail_b +
                                    tail_p_b + 2ULL * kv_slice + 2ULL * scale_slice + bt_slice;
 
     out_qsa.resize(sizeof(hdr) + 2ULL * static_cast<size_t>(n_qsa) * per_layer_bytes);
     std::memcpy(out_qsa.data(), &hdr, sizeof(hdr));
 
+    auto gather_runs_d2h = [](uint8_t* dst, const void* src_pool, const int32_t* phys_ids,
+                              int32_t count, size_t blk_bytes, void* cs) {
+      if (blk_bytes == 0 || count <= 0) return;
+      const auto* src = static_cast<const uint8_t*>(src_pool);
+      int32_t lb = 0;
+      while (lb < count) {
+        const int32_t p0 = phys_ids[lb];
+        if (p0 < 0) {
+          std::memset(dst + static_cast<size_t>(lb) * blk_bytes, 0, blk_bytes);
+          ++lb;
+          continue;
+        }
+        int32_t run = 1;
+        while (lb + run < count && phys_ids[lb + run] == p0 + run) ++run;
+        cuda_memcpy_async(dst + static_cast<size_t>(lb) * blk_bytes,
+                          src + static_cast<size_t>(p0) * blk_bytes,
+                          static_cast<size_t>(run) * blk_bytes, MemorySpace::Host,
+                          MemorySpace::Device, cs);
+        lb += run;
+      }
+    };
+
     run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       void* cs = dev.compute_stream.native_handle();
       uint8_t* dn_dst = out_dn_ple.data() + static_cast<size_t>(g) * (dn_b + ple_b + h39_b);
-      cuda_memcpy_async(dn_dst, dev.deltanet_state_buf, dn_b, MemorySpace::Host,
-                        MemorySpace::Device, cs);
-      cuda_memcpy_async(dn_dst + dn_b, dev.ple_conv_state_buf, ple_b, MemorySpace::Host,
-                        MemorySpace::Device, cs);
+      uint8_t* dn_cur = dn_dst;
+      for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
+        auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
+        auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
+        const size_t sb = ssm.nbytes();
+        const size_t cb = conv.nbytes();
+        const size_t stride = (sb + cb + 255ULL) & ~255ULL;
+        cuda_memcpy_async(dn_cur, ssm.data, sb, MemorySpace::Host, MemorySpace::Device, cs);
+        cuda_memcpy_async(dn_cur + sb, conv.data, cb, MemorySpace::Host, MemorySpace::Device, cs);
+        dn_cur += stride;
+      }
+      auto ple_s = dev.ple_slot_state(slot_id);
+      cuda_memcpy_async(dn_dst + dn_b, ple_s.data, ple_b, MemorySpace::Host, MemorySpace::Device, cs);
       if (!d_h39_last[g].empty()) {
         cuda_memcpy_async(dn_dst + dn_b + ple_b, d_h39_last[g].data, h39_b, MemorySpace::Host,
                           MemorySpace::Device, cs);
@@ -2733,59 +3878,66 @@ struct ModelRunner::Impl {
 
       uint8_t* q_dst = out_qsa.data() + sizeof(hdr) +
                        static_cast<size_t>(g) * static_cast<size_t>(n_qsa) * per_layer_bytes;
+      std::vector<int32_t> kv_src_slots(static_cast<size_t>(num_blocks), -1);
       for (int32_t q = 0; q < n_qsa; ++q) {
         const auto& c = dev.qsa_caches[static_cast<size_t>(q)];
+        const int32_t layer_sl = (q == n_qsa - 1) ? mtp_seq_len : seq_len;
+        const int32_t layer_tail = layer_sl % blk_sz;
         uint8_t* p = q_dst + static_cast<size_t>(q) * per_layer_bytes;
-        std::memcpy(p, &c.seq_len, sizeof(int32_t));
+        std::memcpy(p, &layer_sl, sizeof(int32_t));
         p += sizeof(int32_t);
-        std::memcpy(p, &c.indexer_tail_len, sizeof(int32_t));
+        std::memcpy(p, &layer_tail, sizeof(int32_t));
         p += sizeof(int32_t);
-        if (idx_k_slice > 0) {
-          cuda_memcpy_async(p, c.indexer_k_fp8.data, idx_k_slice, MemorySpace::Host,
-                            MemorySpace::Device, cs);
-          p += idx_k_slice;
-        }
-        if (idx_s_slice > 0) {
-          cuda_memcpy_async(p, c.indexer_k_scales.data, idx_s_slice, MemorySpace::Host,
-                            MemorySpace::Device, cs);
-          p += idx_s_slice;
-        }
-        cuda_memcpy_async(p, c.indexer_k_tail_bf16.data, tail_b, MemorySpace::Host,
-                          MemorySpace::Device, cs);
+
+        gather_runs_d2h(p, c.indexer_k_fp8.data, slot_phys, num_blocks, idx_k_blk, cs);
+        p += idx_k_slice;
+        gather_runs_d2h(p, c.indexer_k_scales.data, slot_phys, num_blocks, idx_s_blk, cs);
+        p += idx_s_slice;
+
+        auto tail_s = dev.qsa_indexer_tails_pool[static_cast<size_t>(q)].slice_dim0(slot_id, 1);
+        cuda_memcpy_async(p, tail_s.data, tail_b, MemorySpace::Host, MemorySpace::Device, cs);
         p += tail_b;
-        cuda_memcpy_async(p, c.indexer_tail_start_pos.data, tail_p_b, MemorySpace::Host,
-                          MemorySpace::Device, cs);
+        cuda_memcpy_async(p, dev.qsa_indexer_tail_pos_pool[static_cast<size_t>(q)] + slot_id * 3,
+                          tail_p_b, MemorySpace::Host, MemorySpace::Device, cs);
         p += tail_p_b;
-        if (kv_slice > 0) {
-          cuda_memcpy_async(p, c.k_pool.data, kv_slice, MemorySpace::Host, MemorySpace::Device, cs);
-          p += kv_slice;
-          cuda_memcpy_async(p, c.v_pool.data, kv_slice, MemorySpace::Host, MemorySpace::Device, cs);
-          p += kv_slice;
+
+        for (int32_t lb = 0; lb < num_blocks; ++lb) {
+          kv_src_slots[static_cast<size_t>(lb)] =
+              is_tiered ? host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) : slot_phys[lb];
         }
+        gather_runs_d2h(p, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        p += kv_slice;
+        gather_runs_d2h(p, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        p += kv_slice;
         if (scale_slice > 0) {
-          cuda_memcpy_async(p, c.k_scales.data, scale_slice, MemorySpace::Host, MemorySpace::Device,
-                            cs);
+          gather_runs_d2h(p, c.k_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
           p += scale_slice;
-          cuda_memcpy_async(p, c.v_scales.data, scale_slice, MemorySpace::Host, MemorySpace::Device,
-                            cs);
+          gather_runs_d2h(p, c.v_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
           p += scale_slice;
         }
-        if (bt_slice > 0 && !c.block_table.empty()) {
-          cuda_memcpy_async(p, c.block_table.data, bt_slice, MemorySpace::Host, MemorySpace::Device,
-                            cs);
+        if (bt_slice > 0) {
+          auto* bt_out = reinterpret_cast<int32_t*>(p);
+          for (int32_t lb = 0; lb < num_blocks; ++lb) {
+            bt_out[lb] = (kv_src_slots[static_cast<size_t>(lb)] >= 0) ? lb : -1;
+          }
         }
       }
       return dev.compute_stream.synchronize();
     });
+    return true;
   }
 
-  bool unpack_radix_snapshot(const std::vector<uint8_t>& dn_ple,
+  bool unpack_radix_snapshot(int32_t slot_id,
+                             const std::vector<uint8_t>& dn_ple,
                              const std::vector<uint8_t>& qsa_buf,
-                             TensorView d_h39_out[2]) {
-    const size_t dn_b = gpus[0].deltanet_state_bytes;
-    const size_t ple_b = gpus[0].ple_conv_state.nbytes();
+                             TensorView d_h39_out[2],
+                             int32_t& out_qsa_seq_len,
+                             int32_t& out_mtp_seq_len) {
+    const size_t dn_b = gpus[0].deltanet_single_slot_bytes;
+    const size_t ple_b = gpus[0].ple_conv_single_slot_bytes;
     const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
-    if (dn_ple.size() < 2ULL * (dn_b + ple_b + h39_b) || qsa_buf.size() < sizeof(QsaRadixSnapHeader)) {
+    if (dn_ple.size() < 2ULL * (dn_b + ple_b + h39_b) ||
+        qsa_buf.size() < sizeof(QsaRadixSnapHeader)) {
       return false;
     }
     QsaRadixSnapHeader hdr{};
@@ -2796,38 +3948,77 @@ struct ModelRunner::Impl {
     }
     const int32_t num_blocks = hdr.num_blocks;
     const int32_t n_qsa = hdr.num_layers;
-    const int32_t active_slots = std::min<int32_t>(num_blocks, gpus[0].qsa_gpu_slots);
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (is_tiered && num_blocks > gpus[0].qsa_gpu_slots) return false;
+
     const auto& c0 = gpus[0].qsa_caches[0];
-    const size_t idx_k_slice = static_cast<size_t>(num_blocks) * c0.indexer_kv_heads * c0.indexer_head_dim;
-    const size_t idx_s_slice = static_cast<size_t>(num_blocks) * c0.indexer_kv_heads * 2ULL;
-    const size_t tail_b = c0.indexer_k_tail_bf16.nbytes();
-    const size_t tail_p_b = c0.indexer_tail_start_pos.nbytes();
-    const size_t kv_slice = static_cast<size_t>(active_slots) * gpus[0].qsa_block_kv_bytes;
-    const size_t scale_slice =
+    const size_t idx_k_blk = static_cast<size_t>(c0.indexer_kv_heads) * c0.indexer_head_dim;
+    const size_t idx_s_blk = static_cast<size_t>(c0.indexer_kv_heads) * 2ULL;
+    const size_t idx_k_slice = static_cast<size_t>(num_blocks) * idx_k_blk;
+    const size_t idx_s_slice = static_cast<size_t>(num_blocks) * idx_s_blk;
+    const size_t tail_b = gpus[0].qsa_tail_backups[0].tail_bf16_bytes;
+    const size_t tail_p_b = gpus[0].qsa_tail_backups[0].tail_pos_bytes;
+    const size_t kv_blk_b = gpus[0].qsa_block_kv_bytes;
+    const size_t kv_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t scale_blk_b =
         c0.k_scales.empty()
             ? 0
-            : (c0.k_scales.nbytes() * static_cast<size_t>(active_slots) /
-               static_cast<size_t>(std::max<int32_t>(1, gpus[0].qsa_gpu_slots)));
-    const size_t bt_slice =
-        c0.block_table.empty() ? 0ULL : (static_cast<size_t>(num_blocks) * sizeof(int32_t));
+            : (c0.k_scales.nbytes() / static_cast<size_t>(std::max<int32_t>(1, gpus[0].qsa_gpu_slots)));
+    const size_t scale_slice = static_cast<size_t>(num_blocks) * scale_blk_b;
+    const size_t bt_slice = is_tiered ? (static_cast<size_t>(num_blocks) * sizeof(int32_t)) : 0ULL;
     const size_t per_layer_bytes = 2ULL * sizeof(int32_t) + idx_k_slice + idx_s_slice + tail_b +
                                    tail_p_b + 2ULL * kv_slice + 2ULL * scale_slice + bt_slice;
     if (qsa_buf.size() < sizeof(hdr) + 2ULL * static_cast<size_t>(n_qsa) * per_layer_bytes) {
       return false;
     }
 
-    const bool is_tiered =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    // Allocate physical blocks for slot_id and sync to GPU block tables BEFORE scattering!
+    if (!ensure_and_sync_slot_blocks(slot_id, hdr.seq_len)) return false;
+    const int32_t* slot_phys = block_allocator.slot_table_data(slot_id);
+
+    auto scatter_runs_h2d = [](void* dst_pool, const uint8_t* src, const int32_t* phys_ids,
+                               int32_t count, size_t blk_bytes, void* cs) {
+      if (blk_bytes == 0 || count <= 0) return;
+      auto* dst = static_cast<uint8_t*>(dst_pool);
+      int32_t lb = 0;
+      while (lb < count) {
+        const int32_t p0 = phys_ids[lb];
+        if (p0 < 0) {
+          ++lb;
+          continue;
+        }
+        int32_t run = 1;
+        while (lb + run < count && phys_ids[lb + run] == p0 + run) ++run;
+        cuda_memcpy_async(dst + static_cast<size_t>(p0) * blk_bytes,
+                          src + static_cast<size_t>(lb) * blk_bytes,
+                          static_cast<size_t>(run) * blk_bytes, MemorySpace::Device,
+                          MemorySpace::Host, cs);
+        lb += run;
+      }
+    };
+
+    out_qsa_seq_len = hdr.seq_len;
+    out_mtp_seq_len = std::max<int32_t>(0, hdr.seq_len - 1);
 
     Status st = run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       void* cs = dev.compute_stream.native_handle();
       void* xs = dev.copy_stream.native_handle();
       const uint8_t* dn_src = dn_ple.data() + static_cast<size_t>(g) * (dn_b + ple_b + h39_b);
-      cuda_memcpy_async(dev.deltanet_state_buf, dn_src, dn_b, MemorySpace::Device,
-                        MemorySpace::Host, cs);
-      cuda_memcpy_async(dev.ple_conv_state_buf, dn_src + dn_b, ple_b, MemorySpace::Device,
-                        MemorySpace::Host, cs);
+      const uint8_t* dn_cur = dn_src;
+      for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
+        auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
+        auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
+        const size_t sb = ssm.nbytes();
+        const size_t cb = conv.nbytes();
+        const size_t stride = (sb + cb + 255ULL) & ~255ULL;
+        cuda_memcpy_async(ssm.data, dn_cur, sb, MemorySpace::Device, MemorySpace::Host, cs);
+        cuda_memcpy_async(conv.data, dn_cur + sb, cb, MemorySpace::Device, MemorySpace::Host, cs);
+        dn_cur += stride;
+      }
+      auto ple_s = dev.ple_slot_state(slot_id);
+      cuda_memcpy_async(ple_s.data, dn_src + dn_b, ple_b, MemorySpace::Device, MemorySpace::Host, cs);
       if (!d_h39_out[g].empty()) {
         cuda_memcpy_async(d_h39_out[g].data, dn_src + dn_b + ple_b, h39_b, MemorySpace::Device,
                           MemorySpace::Host, cs);
@@ -2838,52 +4029,65 @@ struct ModelRunner::Impl {
       for (int32_t q = 0; q < n_qsa; ++q) {
         auto& c = dev.qsa_caches[static_cast<size_t>(q)];
         const uint8_t* p = q_src + static_cast<size_t>(q) * per_layer_bytes;
-        std::memcpy(&c.seq_len, p, sizeof(int32_t));
+        int32_t layer_sl = 0;
+        int32_t layer_tail = 0;
+        std::memcpy(&layer_sl, p, sizeof(int32_t));
         p += sizeof(int32_t);
-        std::memcpy(&c.indexer_tail_len, p, sizeof(int32_t));
+        std::memcpy(&layer_tail, p, sizeof(int32_t));
         p += sizeof(int32_t);
-        if (idx_k_slice > 0) {
-          cuda_memcpy_async(c.indexer_k_fp8.data, p, idx_k_slice, MemorySpace::Device,
-                            MemorySpace::Host, cs);
-          p += idx_k_slice;
+        if (g == 0) {
+          if (q == 0) out_qsa_seq_len = layer_sl;
+          if (q == n_qsa - 1) out_mtp_seq_len = layer_sl;
         }
-        if (idx_s_slice > 0) {
-          cuda_memcpy_async(c.indexer_k_scales.data, p, idx_s_slice, MemorySpace::Device,
-                            MemorySpace::Host, cs);
-          p += idx_s_slice;
-        }
-        cuda_memcpy_async(c.indexer_k_tail_bf16.data, p, tail_b, MemorySpace::Device,
-                          MemorySpace::Host, cs);
+
+        scatter_runs_h2d(c.indexer_k_fp8.data, p, slot_phys, num_blocks, idx_k_blk, cs);
+        p += idx_k_slice;
+        scatter_runs_h2d(c.indexer_k_scales.data, p, slot_phys, num_blocks, idx_s_blk, cs);
+        p += idx_s_slice;
+
+        auto tail_s = dev.qsa_indexer_tails_pool[static_cast<size_t>(q)].slice_dim0(slot_id, 1);
+        cuda_memcpy_async(tail_s.data, p, tail_b, MemorySpace::Device, MemorySpace::Host, cs);
         p += tail_b;
-        cuda_memcpy_async(c.indexer_tail_start_pos.data, p, tail_p_b, MemorySpace::Device,
-                          MemorySpace::Host, cs);
+        cuda_memcpy_async(dev.qsa_indexer_tail_pos_pool[static_cast<size_t>(q)] + slot_id * 3, p,
+                          tail_p_b, MemorySpace::Device, MemorySpace::Host, cs);
         p += tail_p_b;
-        if (kv_slice > 0) {
-          cuda_memcpy_async(c.k_pool.data, p, kv_slice, MemorySpace::Device, MemorySpace::Host, cs);
-          p += kv_slice;
-          cuda_memcpy_async(c.v_pool.data, p, kv_slice, MemorySpace::Device, MemorySpace::Host, cs);
-          p += kv_slice;
-        }
-        if (scale_slice > 0) {
-          cuda_memcpy_async(c.k_scales.data, p, scale_slice, MemorySpace::Device, MemorySpace::Host,
-                            cs);
-          p += scale_slice;
-          cuda_memcpy_async(c.v_scales.data, p, scale_slice, MemorySpace::Device, MemorySpace::Host,
-                            cs);
-          p += scale_slice;
-        }
-        if (bt_slice > 0 && !c.block_table.empty()) {
-          memset_device_byte(dev.device_id, c.block_table.data, 0xFF, c.block_table.nbytes(), cs);
-          cuda_memcpy_async(c.block_table.data, p, bt_slice, MemorySpace::Device, MemorySpace::Host,
-                            cs);
-          if (is_tiered) {
-            dev.compute_stream.synchronize();
-            host::kv_tier_restore_from_block_table(
-                kv_tier, g, q, reinterpret_cast<const int32_t*>(p), num_blocks, c.k_pool.data,
-                c.v_pool.data, c.k_scales.empty() ? nullptr : c.k_scales.data,
-                c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
-            dev.copy_stream.synchronize();
+
+        std::vector<int32_t> kv_dst_slots(static_cast<size_t>(num_blocks), -1);
+        if (is_tiered) {
+          std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(num_blocks));
+          for (int32_t lb = 0; lb < num_blocks; ++lb) {
+            refs[static_cast<size_t>(lb)] = {slot_id, lb, slot_phys[lb], false};
           }
+          bool dummy_ev = false;
+          Status ps = host::kv_tier_prepare_write_slots_paged(
+              kv_tier, g, q, refs.data(), num_blocks,
+              dev.d_layer_block_tables[static_cast<size_t>(q)], max_blocks_per_slot, c.k_pool.data,
+              c.v_pool.data, c.k_scales.empty() ? nullptr : c.k_scales.data,
+              c.v_scales.empty() ? nullptr : c.v_scales.data, cs, kv_dst_slots, dummy_ev);
+          if (!ps) return ps;
+        } else {
+          for (int32_t lb = 0; lb < num_blocks; ++lb) {
+            kv_dst_slots[static_cast<size_t>(lb)] = slot_phys[lb];
+          }
+        }
+
+        scatter_runs_h2d(c.k_pool.data, p, kv_dst_slots.data(), num_blocks, kv_blk_b, cs);
+        p += kv_slice;
+        scatter_runs_h2d(c.v_pool.data, p, kv_dst_slots.data(), num_blocks, kv_blk_b, cs);
+        p += kv_slice;
+        if (scale_slice > 0) {
+          scatter_runs_h2d(c.k_scales.data, p, kv_dst_slots.data(), num_blocks, scale_blk_b, cs);
+          p += scale_slice;
+          scatter_runs_h2d(c.v_scales.data, p, kv_dst_slots.data(), num_blocks, scale_blk_b, cs);
+          p += scale_slice;
+        }
+        if (is_tiered) {
+          dev.compute_stream.synchronize();
+          host::kv_tier_archive_blocks_paged(
+              kv_tier, g, q, slot_phys, kv_dst_slots.data(), num_blocks, c.k_pool.data,
+              c.v_pool.data, c.k_scales.empty() ? nullptr : c.k_scales.data,
+              c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
+          dev.copy_stream.synchronize();
         }
       }
       return dev.compute_stream.synchronize();
@@ -2892,24 +4096,11 @@ struct ModelRunner::Impl {
   }
 
   void reset_all_sequence_states() {
+    block_allocator.reset_all();
     kv_tier.reset_sequence(0);
-    run_dual_gpu([&](int g) -> Status {
-      auto& dev = gpus[static_cast<size_t>(g)];
-      dev.kv_copy_ev_recorded = false;
-      void* cs = dev.compute_stream.native_handle();
-      memset_device_zero(dev.device_id, dev.deltanet_state_buf, dev.deltanet_state_bytes, cs);
-      memset_device_zero(dev.device_id, dev.ple_conv_state_buf, dev.ple_conv_state.nbytes(), cs);
-      for (auto& c : dev.qsa_caches) {
-        c.seq_len = 0;
-        c.indexer_tail_len = 0;
-        memset_device_zero(dev.device_id, c.indexer_k_tail_bf16.data, c.indexer_k_tail_bf16.nbytes(),
-                           cs);
-        if (!c.block_table.empty()) {
-          memset_device_byte(dev.device_id, c.block_table.data, 0xFF, c.block_table.nbytes(), cs);
-        }
-      }
-      return dev.compute_stream.synchronize();
-    });
+    for (int32_t s = 0; s < max_slots; ++s) {
+      reset_slot_device_states(s);
+    }
   }
 
   void print_timing_report() const {
@@ -2940,13 +4131,11 @@ struct ModelRunner::Impl {
                 << " | lm_head=" << (a.lm_head_ms / n)
                 << " | sum=" << (sum_gpu / n) << "\n";
     };
-    const bool cg_active =
-        rt_cfg.enable_cuda_graph &&
-        (gpus[0].graph_captured[1] || gpus[0].graph_captured[4] || gpus[0].graph_captured[2] ||
-         gpus[0].graph_captured[3] || gpus[0].graph_captured[5]);
+    const bool cg_active = any_cuda_graph_captured();
     std::cerr << "[AIT-TIMING] ===== Profile=" << profile_name(rt_cfg.profile)
               << " KV=" << kv_mode_name(rt_cfg.kv_mode)
               << " MTP_K=" << mtp.active_steps()
+              << " MAX_BATCH=" << max_slots
               << " CUDA_GRAPH=" << (cg_active ? "ON" : "OFF")
               << " gen_toks=" << r.generated_tokens << " =====\n";
     dump_bucket("PREFILL", r.prefill);
@@ -2972,6 +4161,978 @@ struct ModelRunner::Impl {
     }
     std::cerr << std::flush;
   }
+
+  // =========================================================================
+  // Continuous Batching Scheduler Helpers (B = 1..4)
+  // =========================================================================
+
+  bool is_stop_token(const SlotState& sl, int32_t tid) const {
+    for (int32_t e : model_cfg.eos_token_ids) {
+      if (tid == e) return true;
+    }
+    if (sl.req) {
+      for (int32_t s : sl.req->req.stop_token_ids) {
+        if (tid == s) return true;
+      }
+    }
+    return false;
+  }
+
+  uint32_t count_active_slots_unlocked() const {
+    uint32_t n = 0;
+    for (int32_t s = 0; s < max_slots; ++s) {
+      if (slots[static_cast<size_t>(s)].phase != SlotState::Phase::Free) ++n;
+    }
+    return n;
+  }
+
+  uint32_t sum_active_context_tokens() const {
+    uint32_t total = 0;
+    for (int32_t s = 0; s < max_slots; ++s) {
+      const auto& sl = slots[static_cast<size_t>(s)];
+      if (sl.phase != SlotState::Phase::Free) {
+        total += static_cast<uint32_t>(sl.context.size());
+      }
+    }
+    return total;
+  }
+
+  void complete_and_free_slot(SlotState& sl, Status st) {
+    const int32_t sid = sl.slot_id;
+    auto req_ptr = sl.req;
+    release_slot_resources(sid);
+    sl.clear_for_free();
+    if (req_ptr) {
+      req_ptr->finish(std::move(st));
+    }
+    const uint32_t act = count_active_slots_unlocked();
+    active_requests.store(act);
+    active_batch_size.store(act);
+    {
+      std::lock_guard<std::mutex> slock(stats_mu);
+      inf_stats.active_context_len = sum_active_context_tokens();
+    }
+    publish_telemetry();
+    if (act == 0 && profile_timing) {
+      print_timing_report();
+    }
+  }
+
+  void emit_slot_token(SlotState& sl,
+                       int32_t tid,
+                       bool finished,
+                       const std::string& reason,
+                       double agg_decode_tps,
+                       double per_slot_tps,
+                       double raw_tps) {
+    const double dec_sec = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - sl.first_tok_time)
+                               .count();
+    const double own_decode_tps =
+        (sl.generated_count > 1 && dec_sec > 1e-6)
+            ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
+            : per_slot_tps;
+    const double own_raw_tps =
+        (sl.decode_steps > 0 && dec_sec > 1e-6)
+            ? (static_cast<double>(sl.decode_steps) / dec_sec)
+            : own_decode_tps;
+
+    StreamedToken st_tok;
+    st_tok.token_id = tid;
+    st_tok.is_finished = finished;
+    st_tok.finish_reason = reason;
+    st_tok.ttft_ms = sl.ttft_ms;
+    st_tok.decode_tps = own_decode_tps;
+    st_tok.raw_tps_no_mtp = own_raw_tps;
+    st_tok.mtp_accept_rate = mtp.acceptance_rate();
+    st_tok.prefix_cache_hit_tokens = static_cast<uint32_t>(sl.prefix_hit_tokens);
+    st_tok.qsa_hot_hit_rate = kv_tier.stats().hot_hit_rate;
+    st_tok.vit_encode_ms = sl.vit_encode_ms;
+
+    {
+      std::lock_guard<std::mutex> slock(stats_mu);
+      if (agg_decode_tps > 0.0) {
+        inf_stats.decode_tps = agg_decode_tps;
+        inf_stats.aggregate_decode_tps = agg_decode_tps;
+        inf_stats.per_slot_decode_tps = per_slot_tps;
+        inf_stats.raw_tps_no_mtp = raw_tps;
+      }
+      inf_stats.prefill_tps = sl.prefill_tps;
+      inf_stats.last_ttft_ms = sl.ttft_ms;
+      inf_stats.active_context_len = sum_active_context_tokens();
+      inf_stats.total_tokens_generated += 1;
+    }
+
+    if (sl.req) {
+      sl.req->push_token(st_tok);
+    }
+  }
+
+  Status initialize_admitted_slot(SlotState& sl, uint32_t current_active_count) {
+    const auto& greq = sl.req->req;
+    const int32_t sid = sl.slot_id;
+
+    reset_slot_device_states(sid);
+
+    // 1. Native Multimodal Vision Streaming (ArenaScope releases immediately after encode!)
+    std::vector<int32_t> img_grids;
+    std::vector<int32_t> vid_grids;
+    if (!greq.media_inputs.empty() && rt_cfg.enable_vision) {
+      host::PreparedVisionBatch vbatch;
+      Status st = vision_preproc.preprocess(greq.media_inputs, vbatch);
+      if (!st) return st;
+      for (size_t i = 0; i < greq.media_inputs.size() && i * 3 + 2 < vbatch.grid_thw.size(); ++i) {
+        const bool is_vid = (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
+                             greq.media_inputs[i].kind == host::MediaInput::Kind::VideoFile);
+        auto& dst = is_vid ? vid_grids : img_grids;
+        dst.push_back(vbatch.grid_thw[i * 3]);
+        dst.push_back(vbatch.grid_thw[i * 3 + 1]);
+        dst.push_back(vbatch.grid_thw[i * 3 + 2]);
+      }
+      ArenaScope vit_out_scope0(gpus[0].arena);
+      ArenaScope vit_out_scope1(gpus[1].arena);
+      DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
+      CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
+      TensorView vis_emb0, vis_emb1;
+      st = vision_streamer.encode(vbatch, arenas, streams, comm, vis_emb0, vis_emb1,
+                                  sl.vit_encode_ms, sl.vit_h2d_ms);
+      if (!st) return st;
+      {
+        std::lock_guard<std::mutex> slock(stats_mu);
+        last_vit_encode_ms = sl.vit_encode_ms;
+        last_vit_stream_h2d_ms = sl.vit_h2d_ms;
+      }
+      publish_telemetry();
+      if (!vis_emb0.empty()) {
+        sl.h_vis_embeddings.resize(vis_emb0.nbytes() / sizeof(uint16_t));
+        st = cuda_memcpy_async(sl.h_vis_embeddings.data(), vis_emb0.data, vis_emb0.nbytes(),
+                               MemorySpace::Host, MemorySpace::Device,
+                               gpus[0].compute_stream.native_handle());
+        if (!st) return st;
+        st = gpus[0].compute_stream.synchronize();
+        if (!st) return st;
+      }
+    }
+
+    // 2. Compute exact 3D mRoPE position IDs for full prompt
+    sl.context = greq.prompt_tokens;
+    sl.prompt_len = static_cast<int32_t>(greq.prompt_tokens.size());
+    host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
+                                     sl.prompt_pos_3xT, sl.mrope_delta);
+
+    const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
+    // Only prefill MTP layer 10 when running solo (B==1); concurrent slots activate local MTP cleanly if B drops to 1!
+    sl.mtp_full_synced = (current_active_count == 1 && use_mtp);
+    sl.mtp_ready_for_draft = sl.mtp_full_synced;
+    sl.qsa_seq_len = 0;
+    sl.mtp_seq_len = 0;
+
+    // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore
+    TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
+    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.h_vis_embeddings.empty()) {
+      const auto match = radix_cache.lookup(greq.prompt_tokens.data(), sl.prompt_len - 1);
+      if (match.snapshot_id != 0 && match.matched_tokens > 0) {
+        const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
+        const size_t dn_ple_size = 2ULL * (gpus[0].deltanet_single_slot_bytes +
+                                           gpus[0].ple_conv_single_slot_bytes + h39_b);
+        const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+        const int32_t m_blks = (match.matched_tokens + blk_sz - 1) / blk_sz;
+        const size_t est_qsa_size =
+            sizeof(QsaRadixSnapHeader) +
+            2ULL * gpus[0].qsa_caches.size() *
+                (static_cast<size_t>(m_blks) * (gpus[0].qsa_block_kv_bytes * 2ULL + 1024ULL) +
+                 65536ULL);
+        std::vector<uint8_t> dn_ple_buf(dn_ple_size);
+        std::vector<uint8_t> qsa_buf(est_qsa_size);
+        int32_t restored_qsa_sl = 0;
+        int32_t restored_mtp_sl = 0;
+        if (radix_cache
+                .restore_snapshot(match.snapshot_id, dn_ple_buf.data(), dn_ple_buf.size(),
+                                  qsa_buf.data(), qsa_buf.size())
+                .is_ok() &&
+            unpack_radix_snapshot(sid, dn_ple_buf, qsa_buf, d_h39_slot, restored_qsa_sl,
+                                  restored_mtp_sl)) {
+          sl.prefix_hit_tokens = match.matched_tokens;
+          sl.qsa_seq_len = restored_qsa_sl;
+          sl.mtp_seq_len = restored_mtp_sl;
+          if (sl.mtp_full_synced && sl.prefix_hit_tokens > 0 &&
+              sl.prefix_hit_tokens < sl.prompt_len) {
+            const int32_t bpos = sl.prefix_hit_tokens - 1;
+            const int32_t bpos3[3] = {
+                sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
+                sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
+                sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+            Status mst = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.prefix_hit_tokens,
+                                                 bpos, 1, bpos3, d_h39_slot);
+            if (!mst) return mst;
+            sl.mtp_seq_len = bpos + 1;
+          }
+        }
+      }
+    }
+
+    // Advance vision cursors past any prefix-cached visual tokens
+    sl.vis_cursor = 0;
+    for (int32_t i = 0; i < sl.prefix_hit_tokens; ++i) {
+      const int32_t tid = greq.prompt_tokens[static_cast<size_t>(i)];
+      if (tid == model_cfg.image_token_id || tid == model_cfg.video_token_id) {
+        ++sl.vis_cursor;
+      }
+    }
+    sl.mtp_vis_cursor = sl.vis_cursor;
+    if (sl.prefix_hit_tokens < sl.prompt_len) {
+      const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
+      if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
+        ++sl.mtp_vis_cursor;
+      }
+    }
+
+    sl.prefill_pos = sl.prefix_hit_tokens;
+    const int32_t snap_len = sl.prompt_len - 1;
+    const bool is_tiered_kv =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+    const int32_t snap_blks = (snap_len + blk_sz - 1) / blk_sz;
+    const bool should_snapshot =
+        (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.prefix_hit_tokens < snap_len &&
+         sl.h_vis_embeddings.empty() && (!is_tiered_kv || snap_blks <= gpus[0].qsa_gpu_slots));
+    sl.snapshot_target_len = should_snapshot ? snap_len : -1;
+    sl.radix_snapshot_saved = false;
+    sl.initialized = true;
+    return Status::ok();
+  }
+
+  // Execute ONE interleaved prefill chunk for `sl`.
+  // When `has_decoding_peers == true`, caps chunk <= 1024 tokens so active streaming chats
+  // continue emitting tokens smoothly without multi-second stalls!
+  Status step_prefill_chunk(SlotState& sl, bool has_decoding_peers) {
+    const int32_t sid = sl.slot_id;
+    const int32_t base_chunk =
+        std::max<int32_t>(1, static_cast<int32_t>(rt_cfg.prefill_chunk_size));
+    const int32_t max_chunk = has_decoding_peers ? std::min<int32_t>(base_chunk, 1024) : base_chunk;
+
+    TensorView d_logits[2] = {gpus[0].dec.d_logits, gpus[1].dec.d_logits};
+    TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
+
+    auto exec_one_slice = [&](int32_t pos, int32_t cur_len, int32_t mtp_end,
+                              bool need_final_logits, bool need_final_h39) -> Status {
+      if (!ensure_and_sync_slot_blocks(sid, pos + cur_len)) {
+        return Status::error("SharedPagedBlockAllocator exhausted during prefill");
+      }
+
+      std::vector<int32_t> chunk_pos(static_cast<size_t>(cur_len) * 3ULL);
+      for (int d = 0; d < 3; ++d) {
+        std::memcpy(chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
+                    sl.prompt_pos_3xT.data() +
+                        static_cast<size_t>(d) * static_cast<size_t>(sl.prompt_len) +
+                        static_cast<size_t>(pos),
+                    static_cast<size_t>(cur_len) * sizeof(int32_t));
+      }
+
+      TensorView step_logits[2];
+      if (need_final_logits) {
+        step_logits[0] = d_logits[0].slice_dim0(0, 1);
+        step_logits[1] = d_logits[1].slice_dim0(0, 1);
+      }
+
+      const int32_t mtp_n =
+          sl.mtp_full_synced ? std::max<int32_t>(0, std::min<int32_t>(cur_len, mtp_end - pos)) : 0;
+
+      ArenaScope chunk_h_scope0(gpus[0].arena);
+      ArenaScope chunk_h_scope1(gpus[1].arena);
+      TensorView chunk_h39[2];
+      if (mtp_n > 0) {
+        chunk_h39[0] = gpus[0].arena.alloc_tensor({cur_len, model_cfg.hc_stream_dim()}, DType::BF16);
+        chunk_h39[1] = gpus[1].arena.alloc_tensor({cur_len, model_cfg.hc_stream_dim()}, DType::BF16);
+      }
+
+      TensorView no_h39[2];
+      TensorView* h39_target = (mtp_n > 0) ? chunk_h39 : (need_final_h39 ? d_h39_slot : no_h39);
+      Status st = forward_40_layers(
+          sid, sl.context.data(), sl.prompt_len, pos, cur_len, chunk_pos.data(),
+          /*is_prefill=*/true, step_logits, h39_target,
+          sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+          sl.h_vis_embeddings.empty() ? nullptr : &sl.vis_cursor);
+      if (!st) return st;
+      sl.qsa_seq_len = std::max(sl.qsa_seq_len, pos + cur_len);
+
+      if (mtp_n > 0) {
+        TensorView mtp_h_in[2] = {chunk_h39[0].slice_dim0(0, mtp_n),
+                                  chunk_h39[1].slice_dim0(0, mtp_n)};
+        std::vector<int32_t> mtp_pos(static_cast<size_t>(mtp_n) * 3ULL);
+        for (int d = 0; d < 3; ++d) {
+          std::memcpy(mtp_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(mtp_n),
+                      chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
+                      static_cast<size_t>(mtp_n) * sizeof(int32_t));
+        }
+        st = prefill_mtp_layer_chunk(
+            sid, sl.context.data() + pos + 1, pos, mtp_n, mtp_pos.data(), mtp_h_in,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+        if (!st) return st;
+        sl.mtp_seq_len = std::max(sl.mtp_seq_len, pos + mtp_n);
+        if (need_final_h39) {
+          st = run_dual_gpu([&](int g) -> Status {
+            TensorView last_h = chunk_h39[g].slice_dim0(cur_len - 1, 1);
+            return cuda_memcpy_async(
+                d_h39_slot[g].data, last_h.data, last_h.nbytes(), MemorySpace::Device,
+                MemorySpace::Device,
+                gpus[static_cast<size_t>(g)].compute_stream.native_handle());
+          });
+          if (!st) return st;
+        }
+      }
+      sl.prefill_pos = pos + cur_len;
+      return Status::ok();
+    };
+
+    const bool waiting_for_snap = (sl.snapshot_target_len > 0 && !sl.radix_snapshot_saved);
+    const int32_t target_end = waiting_for_snap ? sl.snapshot_target_len : sl.prompt_len;
+    const int32_t cur_len = std::min<int32_t>(max_chunk, target_end - sl.prefill_pos);
+
+    if (cur_len > 0) {
+      const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == sl.snapshot_target_len);
+      const bool reaches_end = (!waiting_for_snap && sl.prefill_pos + cur_len == sl.prompt_len);
+      const int32_t mtp_end = waiting_for_snap ? (sl.snapshot_target_len - 1) : (sl.prompt_len - 1);
+      Status st = exec_one_slice(sl.prefill_pos, cur_len, mtp_end,
+                                 /*need_final_logits=*/reaches_end,
+                                 /*need_final_h39=*/(reaches_snap || reaches_end));
+      if (!st) return st;
+
+      if (reaches_snap) {
+        std::vector<uint8_t> dn_ple_buf;
+        std::vector<uint8_t> qsa_buf;
+        if (pack_radix_snapshot(sid, sl.snapshot_target_len, sl.mtp_seq_len, d_h39_slot,
+                                dn_ple_buf, qsa_buf)) {
+          radix_cache.insert_snapshot(sl.req->req.prompt_tokens.data(), sl.snapshot_target_len,
+                                      dn_ple_buf.data(), dn_ple_buf.size(), qsa_buf.data(),
+                                      qsa_buf.size());
+        }
+        if (sl.mtp_full_synced && sl.snapshot_target_len > 0) {
+          const int32_t bpos = sl.snapshot_target_len - 1;
+          const int32_t bpos3[3] = {
+              sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
+              sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
+              sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+          st = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.snapshot_target_len, bpos, 1,
+                                       bpos3, d_h39_slot);
+          if (!st) return st;
+          sl.mtp_seq_len = bpos + 1;
+        }
+        sl.radix_snapshot_saved = true;
+
+        // Immediately run the final 1 prompt token [prompt_len - 1] in the same turn (<3 ms!)
+        st = exec_one_slice(sl.snapshot_target_len, 1, sl.snapshot_target_len,
+                            /*need_final_logits=*/true, /*need_final_h39=*/true);
+        if (!st) return st;
+      }
+    }
+
+    if (sl.prefill_pos < sl.prompt_len) {
+      return Status::ok();  // More prefill chunks remain; yield to interleaved decode!
+    }
+
+    // Prompt complete! Sample first output token immediately and emit!
+    int32_t first_tok = model_cfg.eos_token_id;
+    {
+      auto& dev0 = gpus[0];
+      TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
+      TensorView logits_1 = d_logits[0].slice_dim0(0, 1);
+      auto sp = sl.req->req.sampling;
+      if (sp.temperature > 0.0f) {
+        sp.seed ^= (static_cast<uint64_t>(sid + 1) * 0xbf58476d1ce4e5b9ULL);
+      }
+      Status st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
+                                              dev0.compute_stream.native_handle());
+      if (!st) return st;
+      cuda_memcpy_async(h_tok_out_stage.host_ptr, tok_out_1.data, sizeof(int32_t),
+                        MemorySpace::PinnedHost, MemorySpace::Device,
+                        dev0.compute_stream.native_handle());
+      dev0.compute_stream.synchronize();
+      std::memcpy(&first_tok, h_tok_out_stage.host_ptr, sizeof(int32_t));
+    }
+
+    sl.first_tok_time = std::chrono::steady_clock::now();
+    sl.ttft_ms =
+        std::chrono::duration<double, std::milli>(sl.first_tok_time - sl.req->enqueue_time).count();
+    const int32_t computed_prompt = std::max<int32_t>(1, sl.prompt_len - sl.prefix_hit_tokens);
+    sl.prefill_tps =
+        (sl.ttft_ms > 0.0) ? (static_cast<double>(computed_prompt) * 1000.0 / sl.ttft_ms) : 0.0;
+    {
+      std::lock_guard<std::mutex> slock(stats_mu);
+      ttft_samples += 1;
+      ttft_sum_ms += sl.ttft_ms;
+      inf_stats.avg_ttft_ms = ttft_sum_ms / static_cast<double>(ttft_samples);
+      inf_stats.total_prompt_tokens += static_cast<uint64_t>(sl.prompt_len);
+    }
+
+    sl.context.push_back(first_tok);
+    sl.last_tok = first_tok;
+    sl.generated_count = 1;
+    req_timing.generated_tokens = sl.generated_count;
+
+    const bool first_stop = is_stop_token(sl, first_tok) ||
+                            sl.generated_count >= sl.req->req.max_new_tokens ||
+                            sl.context.size() >= rt_cfg.max_context;
+    emit_slot_token(sl, first_tok, first_stop, is_stop_token(sl, first_tok) ? "stop" : "length",
+                    0.0, 0.0, 0.0);
+    if (first_stop) {
+      complete_and_free_slot(sl, Status::ok());
+    } else {
+      sl.phase = SlotState::Phase::Decoding;
+      publish_telemetry();
+    }
+    return Status::ok();
+  }
+
+  // Fast Path B == 1: 100% preserved MTP K=3 + CUDA Graph single-slot decode step!
+  Status step_single_slot_decode(SlotState& sl) {
+    const int32_t sid = sl.slot_id;
+    const auto& greq = sl.req->req;
+    const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
+    const bool do_time = profile_timing;
+
+    // Seamlessly re-enable MTP K=3 if this slot previously stepped in batched B>=2 mode!
+    if (use_mtp && !sl.mtp_ready_for_draft) {
+      reset_slot_mtp_cache(sid);
+      sl.mtp_seq_len = 0;
+      sl.mtp_full_synced = false;
+      sl.mtp_ready_for_draft = true;
+    }
+
+    const uint32_t rem_tokens = greq.max_new_tokens - sl.generated_count;
+    const uint32_t ctx_rem = rt_cfg.max_context - static_cast<uint32_t>(sl.context.size());
+    const uint32_t max_step_tokens = std::min<uint32_t>(rem_tokens, ctx_rem);
+    const uint32_t k_mtp = (use_mtp && max_step_tokens > 1)
+                               ? std::min<uint32_t>(mtp.active_steps(), max_step_tokens - 1)
+                               : 0U;
+    const int32_t step_start_pos = static_cast<int32_t>(sl.context.size()) - 1;
+    const int32_t mtp_cache_pos = sl.mtp_seq_len;
+    const int32_t mtp_rope_base = (step_start_pos - 1) + sl.mrope_delta;
+
+    // Pre-allocate physical blocks for full verify window [0 .. step_start_pos + k_mtp + 1)
+    if (!ensure_and_sync_slot_blocks(sid, step_start_pos + static_cast<int32_t>(k_mtp) + 1)) {
+      emit_slot_token(sl, sl.last_tok, true, "length", 0.0, 0.0, 0.0);
+      complete_and_free_slot(sl, Status::ok());
+      return Status::ok();
+    }
+
+    if (use_mtp && k_mtp > 0) {
+      const auto t0 = std::chrono::steady_clock::now();
+      save_rollback_checkpoints(sid, sl.qsa_seq_len, sl.mtp_seq_len);
+      if (do_time) {
+        req_timing.mtp_save_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+      }
+    }
+
+    std::vector<int32_t> draft_toks;
+    draft_toks.reserve(8);
+    if (use_mtp && k_mtp > 0) {
+      const auto t0 = std::chrono::steady_clock::now();
+      Status dst = run_mtp_draft_steps(sid, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
+                                       draft_toks);
+      if (!dst) draft_toks.clear();
+      if (do_time) {
+        req_timing.mtp_draft_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        req_timing.mtp_draft_steps += draft_toks.size();
+      }
+    }
+
+    const int32_t n_verify = 1 + static_cast<int32_t>(draft_toks.size());
+    if (n_verify > 1) {
+      for (int32_t dt : draft_toks) sl.context.push_back(dt);
+    }
+
+    std::vector<int32_t> step_pos(static_cast<size_t>(n_verify) * 3ULL);
+    for (int32_t i = 0; i < n_verify; ++i) {
+      const int32_t p = step_start_pos + i + sl.mrope_delta;
+      step_pos[static_cast<size_t>(i)] = p;
+      step_pos[static_cast<size_t>(n_verify + i)] = p;
+      step_pos[static_cast<size_t>(2 * n_verify + i)] = p;
+    }
+
+    TensorView verify_logits[2] = {gpus[0].dec.d_logits.slice_dim0(0, n_verify),
+                                   gpus[1].dec.d_logits.slice_dim0(0, n_verify)};
+    TensorView verify_h39[2] = {gpus[0].dec.d_h39_verify.slice_dim0(0, n_verify),
+                                gpus[1].dec.d_h39_verify.slice_dim0(0, n_verify)};
+    Status st = forward_40_layers(sid, sl.context.data(), static_cast<int32_t>(sl.context.size()),
+                                  step_start_pos, n_verify, step_pos.data(),
+                                  /*is_prefill=*/false, verify_logits, verify_h39, nullptr,
+                                  nullptr, /*save_verify_replay=*/(n_verify > 1));
+    if (!st) return st;
+    sl.decode_steps += 1;
+
+    auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
+    auto sp = greq.sampling;
+    if (sp.temperature > 0.0f) {
+      sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL);
+    }
+
+    std::vector<int32_t> accepted;
+    accepted.reserve(8);
+    if (n_verify == 1) {
+      const auto samp_t0 = std::chrono::steady_clock::now();
+      auto& dev0 = gpus[0];
+      TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
+      st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
+                                       dev0.compute_stream.native_handle());
+      if (!st) return st;
+      cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
+                        MemorySpace::PinnedHost, MemorySpace::Device,
+                        dev0.compute_stream.native_handle());
+      dev0.compute_stream.synchronize();
+      accepted.push_back(h_stage_i32[17]);
+      sl.qsa_seq_len = step_start_pos + 1;
+      if (do_time) {
+        req_timing.sampling_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - samp_t0)
+                .count();
+      }
+      TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
+      if (use_mtp) {
+        const int32_t p3[3] = {mtp_rope_base, mtp_rope_base, mtp_rope_base};
+        st = prefill_mtp_layer_chunk(sid, &sl.last_tok, mtp_cache_pos, 1, p3, d_h39_slot);
+        if (!st) return st;
+        sl.mtp_seq_len = mtp_cache_pos + 1;
+      }
+      run_dual_gpu([&](int g) -> Status {
+        return cuda_memcpy_async(
+            d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
+            MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
+      });
+    } else {
+      const auto ver_t0 = std::chrono::steady_clock::now();
+      auto& dev0 = gpus[0];
+      void* cs0 = dev0.compute_stream.native_handle();
+      const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
+      std::memcpy(h_stage_i32 + 0, draft_toks.data(),
+                  static_cast<size_t>(k_drafts) * sizeof(int32_t));
+      TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
+      TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
+      cuda_memcpy_async(d_draft.data, h_stage_i32 + 0,
+                        static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
+                        MemorySpace::PinnedHost, cs0);
+      st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
+                                           dev0.dec.d_num_acc_out, cs0);
+      if (!st) return st;
+      cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
+                        MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+      cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
+                        static_cast<size_t>(n_verify) * sizeof(int32_t), MemorySpace::PinnedHost,
+                        MemorySpace::Device, cs0);
+      dev0.compute_stream.synchronize();
+      if (do_time) {
+        req_timing.mtp_verify_sample_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
+                .count();
+      }
+
+      const int32_t h_num_acc = std::clamp<int32_t>(h_stage_i32[16], 1, n_verify);
+      const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
+      mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
+
+      sl.context.resize(static_cast<size_t>(step_start_pos + 1));
+      for (int32_t i = 0; i < h_num_acc; ++i) accepted.push_back(h_stage_i32[8 + i]);
+
+      std::vector<int32_t> mtp_sync_toks;
+      mtp_sync_toks.reserve(static_cast<size_t>(h_num_acc));
+      mtp_sync_toks.push_back(sl.last_tok);
+      for (int32_t i = 0; i + 1 < h_num_acc; ++i) {
+        mtp_sync_toks.push_back(accepted[static_cast<size_t>(i)]);
+      }
+
+      const auto fin_t0 = std::chrono::steady_clock::now();
+      st = finalize_mtp_step(sid, step_start_pos, mtp_cache_pos, mtp_rope_base, h_num_acc,
+                             n_verify, sl.mrope_delta, mtp_sync_toks.data());
+      if (!st) return st;
+      sl.qsa_seq_len = step_start_pos + h_num_acc;
+      sl.mtp_seq_len = mtp_cache_pos + h_num_acc;
+      if (do_time) {
+        const double fin_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0)
+                .count();
+        if (h_num_acc < n_verify) {
+          req_timing.mtp_rollback_replay_ms += fin_ms;
+          req_timing.mtp_rollbacks += 1;
+        } else {
+          req_timing.mtp_cache_sync_ms += fin_ms;
+        }
+      }
+    }
+
+    const double dec_sec = std::chrono::duration<double>(
+                               std::chrono::steady_clock::now() - sl.first_tok_time)
+                               .count();
+    for (size_t i = 0; i < accepted.size(); ++i) {
+      const int32_t tok = accepted[i];
+      sl.context.push_back(tok);
+      sl.last_tok = tok;
+      sl.generated_count += 1;
+      req_timing.generated_tokens = sl.generated_count;
+      const double cur_tps =
+          (sl.generated_count > 1 && dec_sec > 1e-6)
+              ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
+              : 0.0;
+      const double cur_raw =
+          (sl.decode_steps > 0 && dec_sec > 1e-6)
+              ? (static_cast<double>(sl.decode_steps) / dec_sec)
+              : cur_tps;
+      const bool stop_now = is_stop_token(sl, tok) || sl.generated_count >= greq.max_new_tokens ||
+                            sl.context.size() >= rt_cfg.max_context ||
+                            (sl.req && sl.req->cancelled.load());
+      emit_slot_token(sl, tok, stop_now, is_stop_token(sl, tok) ? "stop" : "length", cur_tps,
+                      cur_tps, cur_raw);
+      if (stop_now) {
+        complete_and_free_slot(sl, Status::ok());
+        return Status::ok();
+      }
+    }
+    if (sl.generated_count % 8 == 0) publish_telemetry();
+    return Status::ok();
+  }
+
+  // True Batched Decode Step for B in {2, 3, 4} active slots!
+  Status step_batched_decode(std::vector<int32_t> decoding_slots) {
+    // 1. Ensure physical blocks exist for every active slot's next token (and invalidate MTP sync)
+    std::vector<int32_t> active_ids;
+    active_ids.reserve(decoding_slots.size());
+    for (int32_t sid : decoding_slots) {
+      auto& sl = slots[static_cast<size_t>(sid)];
+      sl.mtp_full_synced = false;
+      sl.mtp_ready_for_draft = false;
+      const int32_t req_toks = sl.qsa_seq_len + 1;
+      if (!ensure_and_sync_slot_blocks(sid, req_toks)) {
+        // Pool completely full across concurrent conversations -> gracefully finish this slot
+        emit_slot_token(sl, sl.last_tok, true, "length", 0.0, 0.0, 0.0);
+        complete_and_free_slot(sl, Status::ok());
+        continue;
+      }
+      active_ids.push_back(sid);
+    }
+
+    const int32_t B = static_cast<int32_t>(active_ids.size());
+    if (B == 0) return Status::ok();
+    if (B == 1) return step_single_slot_decode(slots[static_cast<size_t>(active_ids[0])]);
+
+    // 2. ONE unified 40-layer dual-GPU batched forward pass (M = B)!
+    const auto step_t0 = std::chrono::steady_clock::now();
+    Status st = forward_40_layers_batched(active_ids);
+    if (!st) return st;
+
+    // 3. Per-slot sampling on GPU 0 (fast batched call if all greedy; per-row if heterogeneous!)
+    auto& dev0 = gpus[0];
+    void* cs0 = dev0.compute_stream.native_handle();
+    bool all_greedy = true;
+    for (int32_t sid : active_ids) {
+      if (slots[static_cast<size_t>(sid)].req->req.sampling.temperature > 0.0f) {
+        all_greedy = false;
+        break;
+      }
+    }
+
+    TensorView d_tok_b = dev0.dec.d_tok_out.slice_dim0(0, B);
+    if (all_greedy) {
+      kernels::ops::SamplingParams greedy;
+      greedy.temperature = 0.0f;
+      st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(0, B), greedy, d_tok_b, cs0);
+      if (!st) return st;
+    } else {
+      for (int32_t b = 0; b < B; ++b) {
+        const auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
+        auto sp = sl.req->req.sampling;
+        if (sp.temperature > 0.0f) {
+          sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL) ^
+                     (static_cast<uint64_t>(sl.slot_id + 1) * 0xbf58476d1ce4e5b9ULL);
+        }
+        TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
+        st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);
+        if (!st) return st;
+      }
+    }
+
+    auto* h_toks = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
+    st = cuda_memcpy_async(h_toks, d_tok_b.data, static_cast<size_t>(B) * sizeof(int32_t),
+                           MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+    if (!st) return st;
+    st = dev0.compute_stream.synchronize();
+    if (!st) return st;
+
+    const double step_sec =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count();
+    const double inst_agg_tps =
+        (step_sec > 1e-6) ? (static_cast<double>(B) / step_sec) : 0.0;
+    const double inst_slot_tps = inst_agg_tps / static_cast<double>(B);
+    if (inst_agg_tps > 0.0) {
+      if (ema_agg_decode_tps <= 0.0) {
+        ema_agg_decode_tps = inst_agg_tps;
+        ema_slot_decode_tps = inst_slot_tps;
+      } else {
+        constexpr double kAlpha = 0.25;
+        ema_agg_decode_tps = kAlpha * inst_agg_tps + (1.0 - kAlpha) * ema_agg_decode_tps;
+        ema_slot_decode_tps = kAlpha * inst_slot_tps + (1.0 - kAlpha) * ema_slot_decode_tps;
+      }
+    }
+
+    // 4. Advance all B slots and stream tokens live to each HTTP SSE thread immediately!
+    bool any_finished = false;
+    uint32_t max_gen = 0;
+    for (int32_t b = 0; b < B; ++b) {
+      auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
+      const int32_t tok = h_toks[b];
+      sl.qsa_seq_len += 1;
+      sl.context.push_back(tok);
+      sl.last_tok = tok;
+      sl.generated_count += 1;
+      sl.decode_steps += 1;
+      max_gen = std::max(max_gen, sl.generated_count);
+
+      const bool stop_now = is_stop_token(sl, tok) ||
+                            sl.generated_count >= sl.req->req.max_new_tokens ||
+                            sl.context.size() >= rt_cfg.max_context ||
+                            (sl.req && sl.req->cancelled.load());
+      emit_slot_token(sl, tok, stop_now, is_stop_token(sl, tok) ? "stop" : "length",
+                      ema_agg_decode_tps, ema_slot_decode_tps, ema_agg_decode_tps);
+      if (stop_now) {
+        complete_and_free_slot(sl, Status::ok());
+        any_finished = true;
+      }
+    }
+    if (!any_finished && (max_gen % 4 == 0)) {
+      publish_telemetry();
+    }
+    return Status::ok();
+  }
+
+  void scheduler_loop() {
+    while (true) {
+      // 1. Reap cancelled slots, handle pause/shutdown, and admit FIFO pending requests
+      std::vector<int32_t> newly_admitted;
+      {
+        std::unique_lock<std::mutex> lock(sched_mu);
+        for (int32_t s = 0; s < max_slots; ++s) {
+          auto& sl = slots[static_cast<size_t>(s)];
+          if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->cancelled.load()) {
+            lock.unlock();
+            complete_and_free_slot(sl, Status::ok());
+            lock.lock();
+          }
+        }
+
+        if (stop_scheduler) {
+          for (int32_t s = 0; s < max_slots; ++s) {
+            auto& sl = slots[static_cast<size_t>(s)];
+            if (sl.phase != SlotState::Phase::Free) {
+              lock.unlock();
+              complete_and_free_slot(sl, Status::error("ModelRunner shutting down"));
+              lock.lock();
+            }
+          }
+          while (!pending_queue.empty()) {
+            auto r = pending_queue.front();
+            pending_queue.pop_front();
+            r->finish(Status::error("ModelRunner shutting down"));
+          }
+          queued_requests.store(0);
+          active_requests.store(0);
+          active_batch_size.store(0);
+          break;
+        }
+
+        uint32_t cur_active = count_active_slots_unlocked();
+
+        // Pause drain for safe switch_profile()
+        if (pause_requested && cur_active == 0) {
+          scheduler_paused = true;
+          pause_cv.notify_all();
+          sched_cv.wait(lock, [this]() { return !pause_requested || stop_scheduler; });
+          scheduler_paused = false;
+          continue;
+        }
+
+        // Admit next FIFO pending requests while slots & shared physical blocks are available!
+        const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+        while (!pause_requested && cur_active < static_cast<uint32_t>(max_slots) &&
+               !pending_queue.empty()) {
+          auto front = pending_queue.front();
+          if (front->cancelled.load()) {
+            pending_queue.pop_front();
+            front->finish(Status::ok());
+            queued_requests.store(static_cast<uint32_t>(pending_queue.size()));
+            continue;
+          }
+          const int32_t prompt_blks =
+              static_cast<int32_t>((front->req.prompt_tokens.size() + static_cast<size_t>(blk_sz) - 1) /
+                                   static_cast<size_t>(blk_sz));
+          // Account for unallocated prompt blocks already committed to currently Prefilling slots
+          // so simultaneous huge prompts never over-admit past the 65,536-block pool!
+          int32_t prefill_deficit = 0;
+          for (int32_t s = 0; s < max_slots; ++s) {
+            const auto& active_sl = slots[static_cast<size_t>(s)];
+            if (active_sl.phase == SlotState::Phase::Prefilling && active_sl.prompt_len > 0) {
+              const int32_t need_b = (active_sl.prompt_len + blk_sz - 1) / blk_sz;
+              const int32_t have_b = block_allocator.slot_blocks(s);
+              if (need_b > have_b) prefill_deficit += (need_b - have_b);
+            }
+          }
+          const int32_t eff_free = block_allocator.free_blocks() - prefill_deficit;
+          const int32_t eff_headroom =
+              (cur_active == 0)
+                  ? 0
+                  : std::min<int32_t>(64, std::max<int32_t>(0, max_blocks_per_slot - prompt_blks));
+          if (!block_allocator.can_admit(prompt_blks, static_cast<int32_t>(cur_active), 64) ||
+              eff_free < (prompt_blks + eff_headroom)) {
+            break;  // Wait until active conversations release enough shared physical blocks
+          }
+          // Pick lowest free slot ID (ensures solo B=1 always prefers slot 0!)
+          int32_t free_sid = -1;
+          for (int32_t s = 0; s < max_slots; ++s) {
+            if (slots[static_cast<size_t>(s)].phase == SlotState::Phase::Free) {
+              free_sid = s;
+              break;
+            }
+          }
+          if (free_sid < 0) break;
+
+          pending_queue.pop_front();
+          auto& sl = slots[static_cast<size_t>(free_sid)];
+          sl.clear_for_free();
+          sl.slot_id = free_sid;
+          sl.phase = SlotState::Phase::Prefilling;
+          sl.prompt_len = static_cast<int32_t>(front->req.prompt_tokens.size());
+          sl.req = std::move(front);
+          sl.admit_time = std::chrono::steady_clock::now();
+          newly_admitted.push_back(free_sid);
+          ++cur_active;
+
+          active_requests.store(cur_active);
+          active_batch_size.store(cur_active);
+          queued_requests.store(static_cast<uint32_t>(pending_queue.size()));
+          if (telemetry) host::telemetry_record_request(*telemetry);
+        }
+
+        if (cur_active == 0) {
+          ema_agg_decode_tps = 0.0;
+          ema_slot_decode_tps = 0.0;
+          sched_cv.wait(lock, [this]() {
+            return stop_scheduler || pause_requested || !pending_queue.empty();
+          });
+          continue;
+        }
+      }
+
+      if (!newly_admitted.empty()) {
+        if (count_active_slots_unlocked() == newly_admitted.size()) {
+          req_timing.reset();
+        }
+        publish_telemetry();
+      }
+
+      // 2. Initialize any newly admitted slots (Vision encode + mRoPE + Radix restore)
+      const uint32_t cur_active_now = count_active_slots_unlocked();
+      for (int32_t sid : newly_admitted) {
+        auto& sl = slots[static_cast<size_t>(sid)];
+        if (sl.phase == SlotState::Phase::Free) continue;
+        Status ist = initialize_admitted_slot(sl, cur_active_now);
+        if (!ist) {
+          complete_and_free_slot(sl, std::move(ist));
+        }
+      }
+
+      // 3. Interleaved Chunked Prefill: run at most ONE chunk on one prefilling slot per turn!
+      std::vector<int32_t> decoding_slots;
+      std::vector<int32_t> prefilling_slots;
+      for (int32_t s = 0; s < max_slots; ++s) {
+        const auto ph = slots[static_cast<size_t>(s)].phase;
+        if (ph == SlotState::Phase::Decoding) decoding_slots.push_back(s);
+        else if (ph == SlotState::Phase::Prefilling) prefilling_slots.push_back(s);
+      }
+
+      if (!prefilling_slots.empty()) {
+        // Round-robin pick among prefilling slots so simultaneous arrivals all hit TTFT rapidly
+        int32_t chosen_pf = prefilling_slots[0];
+        for (int32_t off = 0; off < max_slots; ++off) {
+          int32_t cand = (next_prefill_rr + off) % max_slots;
+          if (slots[static_cast<size_t>(cand)].phase == SlotState::Phase::Prefilling) {
+            chosen_pf = cand;
+            next_prefill_rr = (cand + 1) % max_slots;
+            break;
+          }
+        }
+        auto& sl = slots[static_cast<size_t>(chosen_pf)];
+        Status pst = step_prefill_chunk(sl, !decoding_slots.empty());
+        if (!pst) {
+          complete_and_free_slot(sl, std::move(pst));
+        }
+      }
+
+      // 4. Decode Step across all currently Decoding slots (B==1 fast MTP/Graph OR B=2..4 Batched!)
+      decoding_slots.clear();
+      for (int32_t s = 0; s < max_slots; ++s) {
+        if (slots[static_cast<size_t>(s)].phase == SlotState::Phase::Decoding) {
+          decoding_slots.push_back(s);
+        }
+      }
+      if (decoding_slots.size() == 1) {
+        auto& sl = slots[static_cast<size_t>(decoding_slots[0])];
+        Status dst = step_single_slot_decode(sl);
+        if (!dst) {
+          complete_and_free_slot(sl, std::move(dst));
+        }
+      } else if (decoding_slots.size() >= 2) {
+        Status dst = step_batched_decode(decoding_slots);
+        if (!dst) {
+          for (int32_t sid : decoding_slots) {
+            if (slots[static_cast<size_t>(sid)].phase != SlotState::Phase::Free) {
+              complete_and_free_slot(slots[static_cast<size_t>(sid)], dst);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  void start_scheduler() {
+    if (scheduler_thread.joinable()) return;
+    stop_scheduler = false;
+    pause_requested = false;
+    scheduler_paused = false;
+    for (int32_t s = 0; s < kMaxSlots; ++s) {
+      slots[static_cast<size_t>(s)].clear_for_free();
+      slots[static_cast<size_t>(s)].slot_id = s;
+    }
+    scheduler_thread = std::thread([this]() { scheduler_loop(); });
+  }
+
+  void stop_scheduler_thread() {
+    if (!scheduler_thread.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lock(sched_mu);
+      stop_scheduler = true;
+      pause_requested = false;
+    }
+    sched_cv.notify_all();
+    pause_cv.notify_all();
+    scheduler_thread.join();
+  }
+
+  void pause_scheduler() {
+    if (!scheduler_thread.joinable()) return;
+    std::unique_lock<std::mutex> lock(sched_mu);
+    pause_requested = true;
+    sched_cv.notify_all();
+    pause_cv.wait(lock, [this]() { return scheduler_paused || stop_scheduler; });
+  }
+
+  void resume_scheduler() {
+    if (!scheduler_thread.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lock(sched_mu);
+      pause_requested = false;
+    }
+    sched_cv.notify_all();
+  }
 };
 
 ModelRunner::ModelRunner() = default;
@@ -2984,6 +5145,15 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   apply_profile_defaults(impl_->rt_cfg);
   impl_->model_cfg.ensure_default_layer_types();
   impl_->telemetry = telemetry;
+  impl_->max_slots = static_cast<int32_t>(
+      std::clamp<uint32_t>(impl_->rt_cfg.max_batch_size, 1u, RuntimeConfig::kMaxSupportedBatchSize));
+  {
+    const int32_t blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
+    impl_->max_blocks_per_slot = static_cast<int32_t>(
+        (impl_->rt_cfg.max_context + static_cast<uint32_t>(blk_sz) - 1) /
+        static_cast<uint32_t>(blk_sz));
+    impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
+  }
   if (const char* pt = std::getenv("AIT_PROFILE_TIMING"); pt && pt[0] != '\0' && pt[0] != '0') {
     impl_->profile_timing = true;
   }
@@ -3020,6 +5190,13 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
       impl_->qsa_layer_indices.push_back(l);
     }
   }
+  {
+    const int32_t blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
+    impl_->max_blocks_per_slot = static_cast<int32_t>(
+        (impl_->rt_cfg.max_context + static_cast<uint32_t>(blk_sz) - 1) /
+        static_cast<uint32_t>(blk_sz));
+    impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
+  }
 
   const auto est = estimate_vram_budget(impl_->model_cfg, impl_->rt_cfg);
   if (impl_->rt_cfg.kv_mode == KvMode::Fp8Vram &&
@@ -3051,6 +5228,15 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
                                    impl_->h_dyn_pos_stage);
   if (!st) return st;
   std::memset(impl_->h_dyn_pos_stage.host_ptr, 0, 16 * sizeof(int32_t));
+  st = impl_->pinned_pool.allocate(16 * sizeof(int32_t), false, "batched_meta_stage",
+                                   impl_->h_batched_meta_stage);
+  if (!st) return st;
+  std::memset(impl_->h_batched_meta_stage.host_ptr, 0, 16 * sizeof(int32_t));
+  const size_t bt_shadow_bytes = static_cast<size_t>(impl_->max_slots) *
+                                 static_cast<size_t>(impl_->max_blocks_per_slot) * sizeof(int32_t);
+  st = impl_->pinned_pool.allocate(bt_shadow_bytes, false, "bt_shadow", impl_->h_bt_shadow);
+  if (!st) return st;
+  std::memset(impl_->h_bt_shadow.host_ptr, 0xFF, bt_shadow_bytes);
 
   const std::string embed_shard = shard_default_filename(ShardKind::HostEmbedBf16);
   if (const auto* em = impl_->pack.manifest().find_shard(embed_shard);
@@ -3128,14 +5314,16 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   if (!st) return st;
 
   impl_->ready = true;
+  impl_->start_scheduler();
   impl_->publish_telemetry();
   return Status::ok();
 }
 
 void ModelRunner::shutdown() {
   if (!impl_) return;
-  std::lock_guard<std::mutex> lock(impl_->exec_mu);
+  std::lock_guard<std::mutex> lock(impl_->maint_mu);
   impl_->ready = false;
+  impl_->stop_scheduler_thread();
   impl_->invalidate_cuda_graphs();
   for (int g = 0; g < 2; ++g) {
     auto& dev = impl_->gpus[static_cast<size_t>(g)];
@@ -3177,7 +5365,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
   reload_ms = 0.0;
   if (!impl_) return Status::error("ModelRunner not initialized");
 
-  std::lock_guard<std::mutex> lock(impl_->exec_mu);
+  std::lock_guard<std::mutex> lock(impl_->maint_mu);
   const auto t0 = std::chrono::steady_clock::now();
 
   const bool profile_changed = (new_profile != impl_->rt_cfg.profile);
@@ -3196,13 +5384,19 @@ Status ModelRunner::switch_profile(Profile new_profile,
                          std::to_string(est.total_per_gpu_gib) + " GiB); use fp8-tiered or fp4-vram");
   }
 
+  // Cleanly drain all active continuous-batching slots before mutating weights/buffers!
+  impl_->pause_scheduler();
+  struct ResumeGuard {
+    Impl* p;
+    ~ResumeGuard() { p->resume_scheduler(); }
+  } resume_guard{impl_.get()};
+
   impl_->rt_cfg = trial_cfg;
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
   impl_->invalidate_cuda_graphs();
+  impl_->block_allocator.reset_all();
 
   if (impl_->has_pack) {
-    // Release old states/KV BEFORE allocating a larger dense shard (e.g. W4 -> W8) so peak VRAM
-    // during hot profile switches stays strictly below 11.15 GiB/GPU with zero transient spike!
     if (kv_changed) {
       impl_->run_dual_gpu([&](int g) -> Status {
         impl_->release_states_and_kv(g);
@@ -3270,543 +5464,47 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
     return Status::error("ModelRunner is in standby mode (no .q4pack weights loaded)");
   }
 
-  impl_->queued_requests.fetch_add(1);
-  std::lock_guard<std::mutex> lock(impl_->exec_mu);
-  impl_->queued_requests.fetch_sub(1);
-  impl_->active_requests.fetch_add(1);
-  if (impl_->telemetry) host::telemetry_record_request(*impl_->telemetry);
+  auto preq = std::make_shared<PendingRequest>();
+  preq->req = req;
+  preq->enqueue_time = std::chrono::steady_clock::now();
+
+  {
+    std::lock_guard<std::mutex> lock(impl_->sched_mu);
+    if (impl_->stop_scheduler) {
+      return Status::error("ModelRunner shutting down");
+    }
+    impl_->pending_queue.push_back(preq);
+    impl_->queued_requests.store(static_cast<uint32_t>(impl_->pending_queue.size()));
+  }
+  impl_->sched_cv.notify_all();
   impl_->publish_telemetry();
 
-  struct ActiveGuard {
-    Impl* p;
-    ~ActiveGuard() {
-      p->active_requests.fetch_sub(1);
-      p->publish_telemetry();
-      p->print_timing_report();
-    }
-  } guard{impl_.get()};
-
-  impl_->req_timing.reset();
-  const auto req_t0 = std::chrono::steady_clock::now();
-  impl_->reset_all_sequence_states();
-
-  // 1. Native Multimodal Vision Streaming -> download compact visual embeddings [N_vis, 2048]
-  //    so gather_hc4_embeddings splices them cleanly at <|image_pad|> / <|video_pad|> positions!
-  double vit_encode_ms = 0.0;
-  double vit_h2d_ms = 0.0;
-  std::vector<int32_t> img_grids;
-  std::vector<int32_t> vid_grids;
-  std::vector<uint16_t> h_vis_embeddings;
-  if (!req.media_inputs.empty() && impl_->rt_cfg.enable_vision) {
-    host::PreparedVisionBatch vbatch;
-    Status st = impl_->vision_preproc.preprocess(req.media_inputs, vbatch);
-    if (!st) return st;
-    for (size_t i = 0; i < req.media_inputs.size() && i * 3 + 2 < vbatch.grid_thw.size(); ++i) {
-      const bool is_vid = (req.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
-                           req.media_inputs[i].kind == host::MediaInput::Kind::VideoFile);
-      auto& dst = is_vid ? vid_grids : img_grids;
-      dst.push_back(vbatch.grid_thw[i * 3]);
-      dst.push_back(vbatch.grid_thw[i * 3 + 1]);
-      dst.push_back(vbatch.grid_thw[i * 3 + 2]);
-    }
-    ArenaScope vit_out_scope0(impl_->gpus[0].arena);
-    ArenaScope vit_out_scope1(impl_->gpus[1].arena);
-    DeviceArena* arenas[2] = {&impl_->gpus[0].arena, &impl_->gpus[1].arena};
-    CudaStream* streams[2] = {&impl_->gpus[0].compute_stream, &impl_->gpus[1].compute_stream};
-    TensorView vis_emb0, vis_emb1;
-    st = impl_->vision_streamer.encode(vbatch, arenas, streams, impl_->comm, vis_emb0, vis_emb1,
-                                       vit_encode_ms, vit_h2d_ms);
-    if (!st) return st;
+  // Block ONLY this HTTP worker thread, draining streamed tokens onto `on_token` in parallel
+  // so slow TCP clients NEVER stall the GPU continuous-batching scheduler!
+  while (true) {
+    std::deque<StreamedToken> batch;
+    bool is_done = false;
+    Status final_st = Status::ok();
     {
-      std::lock_guard<std::mutex> slock(impl_->stats_mu);
-      impl_->last_vit_encode_ms = vit_encode_ms;
-      impl_->last_vit_stream_h2d_ms = vit_h2d_ms;
-    }
-    impl_->publish_telemetry();
-    if (!vis_emb0.empty()) {
-      h_vis_embeddings.resize(vis_emb0.nbytes() / sizeof(uint16_t));
-      st = cuda_memcpy_async(h_vis_embeddings.data(), vis_emb0.data, vis_emb0.nbytes(),
-                             MemorySpace::Host, MemorySpace::Device,
-                             impl_->gpus[0].compute_stream.native_handle());
-      if (!st) return st;
-      st = impl_->gpus[0].compute_stream.synchronize();
-      if (!st) return st;
-    }
-  }
-
-  // 2. Compute exact 3D mRoPE position IDs for full prompt
-  std::vector<int32_t> prompt_pos_3xT;
-  int32_t mrope_delta = 0;
-  host::compute_mrope_position_ids(req.prompt_tokens, img_grids, vid_grids, impl_->model_cfg,
-                                   prompt_pos_3xT, mrope_delta);
-
-  // 3. Bind permanent fixed-address DecodeScratch outputs & check L1/L2 Radix Prefix Cache
-  std::vector<int32_t> context = req.prompt_tokens;
-  const int32_t prompt_len = static_cast<int32_t>(req.prompt_tokens.size());
-  const int32_t chunk_sz =
-      std::max<int32_t>(1, static_cast<int32_t>(impl_->rt_cfg.prefill_chunk_size));
-  const bool use_mtp = (impl_->mtp.active_steps() > 0 && impl_->gpus[0].mtp_weights.available);
-
-  TensorView d_logits[2] = {impl_->gpus[0].dec.d_logits, impl_->gpus[1].dec.d_logits};
-  TensorView d_h39[2] = {impl_->gpus[0].dec.d_h39, impl_->gpus[1].dec.d_h39};
-  TensorView d_h39_verify[2] = {impl_->gpus[0].dec.d_h39_verify, impl_->gpus[1].dec.d_h39_verify};
-
-  int32_t prefix_hit_tokens = 0;
-  if (impl_->rt_cfg.enable_radix_cache && prompt_len >= 64 && h_vis_embeddings.empty()) {
-    const auto match = impl_->radix_cache.lookup(req.prompt_tokens.data(), prompt_len - 1);
-    if (match.snapshot_id != 0 && match.matched_tokens > 0) {
-      const size_t h39_b = static_cast<size_t>(impl_->model_cfg.hc_stream_dim()) * sizeof(uint16_t);
-      const size_t dn_ple_size = 2ULL * (impl_->gpus[0].deltanet_state_bytes +
-                                         impl_->gpus[0].ple_conv_state.nbytes() + h39_b);
-      const int32_t blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
-      const int32_t m_blks = (match.matched_tokens + blk_sz - 1) / blk_sz;
-      const size_t est_qsa_size =
-          sizeof(QsaRadixSnapHeader) +
-          2ULL * impl_->gpus[0].qsa_caches.size() *
-              (static_cast<size_t>(m_blks) * (impl_->gpus[0].qsa_block_kv_bytes * 2ULL + 1024ULL) +
-               65536ULL);
-      std::vector<uint8_t> dn_ple_buf(dn_ple_size);
-      std::vector<uint8_t> qsa_buf(est_qsa_size);
-      if (impl_->radix_cache
-              .restore_snapshot(match.snapshot_id, dn_ple_buf.data(), dn_ple_buf.size(),
-                                qsa_buf.data(), qsa_buf.size())
-              .is_ok() &&
-          impl_->unpack_radix_snapshot(dn_ple_buf, qsa_buf, d_h39)) {
-        prefix_hit_tokens = match.matched_tokens;
-        // Fill MTP boundary position (prefix_hit_tokens - 1) using restored H_39[prefix_hit_tokens - 1]
-        // paired with context[prefix_hit_tokens] so qsa_caches[10] has zero hole before continuing!
-        if (use_mtp && prefix_hit_tokens > 0 && prefix_hit_tokens < prompt_len) {
-          const int32_t bpos = prefix_hit_tokens - 1;
-          const int32_t bpos3[3] = {
-              prompt_pos_3xT[static_cast<size_t>(bpos)],
-              prompt_pos_3xT[static_cast<size_t>(prompt_len + bpos)],
-              prompt_pos_3xT[static_cast<size_t>(2 * prompt_len + bpos)]};
-          Status mst = impl_->prefill_mtp_layer_chunk(context.data() + prefix_hit_tokens, bpos, 1,
-                                                      bpos3, d_h39);
-          if (!mst) return mst;
-        }
-      }
-    }
-  }
-
-  // Advance vision cursors past any prefix-cached visual tokens
-  size_t vis_cursor = 0;
-  for (int32_t i = 0; i < prefix_hit_tokens; ++i) {
-    const int32_t tid = req.prompt_tokens[static_cast<size_t>(i)];
-    if (tid == impl_->model_cfg.image_token_id || tid == impl_->model_cfg.video_token_id) {
-      ++vis_cursor;
-    }
-  }
-  size_t mtp_vis_cursor = vis_cursor;
-  if (prefix_hit_tokens < prompt_len) {
-    const int32_t first_tid = req.prompt_tokens[static_cast<size_t>(prefix_hit_tokens)];
-    if (first_tid == impl_->model_cfg.image_token_id ||
-        first_tid == impl_->model_cfg.video_token_id) {
-      ++mtp_vis_cursor;
-    }
-  }
-
-  // 4. Chunked Prefill (chunk = 2048 -> zero HBM OOM even at 256K!)
-  //    When caching a prefix snapshot, split right before the final prompt token (`prompt_len - 1`)
-  //    so BOTH exact-repeat single-turn retries (`len == P`) AND multi-turn follow-ups (`len > P`)
-  //    hit `P - 1` cached tokens with 100% bit-exact DeltaNet + PLE + QSA + MTP state!
-  auto run_prefill_range = [&](int32_t range_start, int32_t range_end, int32_t mtp_end,
-                               bool need_final_logits, bool need_final_h39) -> Status {
-    for (int32_t pos = range_start; pos < range_end; pos += chunk_sz) {
-      const int32_t cur_len = std::min<int32_t>(chunk_sz, range_end - pos);
-      const bool is_last_chunk = (pos + cur_len == range_end);
-
-      std::vector<int32_t> chunk_pos(static_cast<size_t>(cur_len) * 3ULL);
-      for (int d = 0; d < 3; ++d) {
-        std::memcpy(chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
-                    prompt_pos_3xT.data() +
-                        static_cast<size_t>(d) * static_cast<size_t>(prompt_len) +
-                        static_cast<size_t>(pos),
-                    static_cast<size_t>(cur_len) * sizeof(int32_t));
-      }
-
-      TensorView step_logits[2];
-      if (need_final_logits && is_last_chunk) {
-        step_logits[0] = d_logits[0].slice_dim0(0, 1);
-        step_logits[1] = d_logits[1].slice_dim0(0, 1);
-      }
-
-      const int32_t mtp_n =
-          use_mtp ? std::max<int32_t>(0, std::min<int32_t>(cur_len, mtp_end - pos)) : 0;
-
-      // When MTP needs per-token hidden states in this chunk, capture full chunk H_39!
-      ArenaScope chunk_h_scope0(impl_->gpus[0].arena);
-      ArenaScope chunk_h_scope1(impl_->gpus[1].arena);
-      TensorView chunk_h39[2];
-      if (mtp_n > 0) {
-        chunk_h39[0] = impl_->gpus[0].arena.alloc_tensor(
-            {cur_len, impl_->model_cfg.hc_stream_dim()}, DType::BF16);
-        chunk_h39[1] = impl_->gpus[1].arena.alloc_tensor(
-            {cur_len, impl_->model_cfg.hc_stream_dim()}, DType::BF16);
-      }
-
-      TensorView no_h39[2];
-      TensorView* h39_target =
-          (mtp_n > 0) ? chunk_h39 : ((need_final_h39 && is_last_chunk) ? d_h39 : no_h39);
-      Status st = impl_->forward_40_layers(
-          context.data(), prompt_len, pos, cur_len, chunk_pos.data(), /*is_prefill=*/true,
-          step_logits, h39_target, h_vis_embeddings.empty() ? nullptr : &h_vis_embeddings,
-          h_vis_embeddings.empty() ? nullptr : &vis_cursor);
-      if (!st) return st;
-
-      if (mtp_n > 0) {
-        TensorView mtp_h_in[2] = {chunk_h39[0].slice_dim0(0, mtp_n),
-                                  chunk_h39[1].slice_dim0(0, mtp_n)};
-        std::vector<int32_t> mtp_pos(static_cast<size_t>(mtp_n) * 3ULL);
-        for (int d = 0; d < 3; ++d) {
-          std::memcpy(mtp_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(mtp_n),
-                      chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
-                      static_cast<size_t>(mtp_n) * sizeof(int32_t));
-        }
-        st = impl_->prefill_mtp_layer_chunk(
-            context.data() + pos + 1, pos, mtp_n, mtp_pos.data(), mtp_h_in,
-            h_vis_embeddings.empty() ? nullptr : &h_vis_embeddings,
-            h_vis_embeddings.empty() ? nullptr : &mtp_vis_cursor);
-        if (!st) return st;
-        if (need_final_h39 && is_last_chunk) {
-          st = impl_->run_dual_gpu([&](int g) -> Status {
-            TensorView last_h = chunk_h39[g].slice_dim0(cur_len - 1, 1);
-            return cuda_memcpy_async(
-                d_h39[g].data, last_h.data, last_h.nbytes(), MemorySpace::Device,
-                MemorySpace::Device,
-                impl_->gpus[static_cast<size_t>(g)].compute_stream.native_handle());
-          });
-          if (!st) return st;
-        }
-      }
-    }
-    return Status::ok();
-  };
-
-  // Persist complete prefix snapshot at `snapshot_len = prompt_len - 1` (DeltaNet + PLE conv +
-  // boundary H_39 + QSA KV/Indexer) into Radix Cache. In tiered KV mode, only snapshot prefixes
-  // that fit entirely within hot GPU slots.
-  const int32_t snapshot_len = prompt_len - 1;
-  const bool is_tiered_kv =
-      (impl_->rt_cfg.kv_mode == KvMode::Fp8Tiered || impl_->rt_cfg.kv_mode == KvMode::Bf16Tiered);
-  const int32_t snap_blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
-  const int32_t snap_blks = (snapshot_len + snap_blk_sz - 1) / snap_blk_sz;
-  const bool should_snapshot_radix =
-      (impl_->rt_cfg.enable_radix_cache && prompt_len >= 64 &&
-       prefix_hit_tokens < snapshot_len && h_vis_embeddings.empty() &&
-       (!is_tiered_kv || snap_blks <= impl_->gpus[0].qsa_gpu_slots));
-
-  if (should_snapshot_radix) {
-    // Phase 4a: Prefill [prefix_hit_tokens .. prompt_len - 1) & persist snapshot at `prompt_len - 1`
-    Status st = run_prefill_range(prefix_hit_tokens, snapshot_len, snapshot_len - 1,
-                                  /*need_final_logits=*/false, /*need_final_h39=*/true);
-    if (!st) return st;
-
-    std::vector<uint8_t> dn_ple_buf;
-    std::vector<uint8_t> qsa_buf;
-    impl_->pack_radix_snapshot(snapshot_len, d_h39, dn_ple_buf, qsa_buf);
-    impl_->radix_cache.insert_snapshot(req.prompt_tokens.data(), snapshot_len, dn_ple_buf.data(),
-                                       dn_ple_buf.size(), qsa_buf.data(), qsa_buf.size());
-
-    // Fill MTP boundary position (snapshot_len - 1) using H_39[snapshot_len - 1] paired with
-    // context[snapshot_len], matching the exact state produced on subsequent Radix cache hits!
-    if (use_mtp && snapshot_len > 0) {
-      const int32_t bpos = snapshot_len - 1;
-      const int32_t bpos3[3] = {
-          prompt_pos_3xT[static_cast<size_t>(bpos)],
-          prompt_pos_3xT[static_cast<size_t>(prompt_len + bpos)],
-          prompt_pos_3xT[static_cast<size_t>(2 * prompt_len + bpos)]};
-      st = impl_->prefill_mtp_layer_chunk(context.data() + snapshot_len, bpos, 1, bpos3, d_h39);
-      if (!st) return st;
+      std::unique_lock<std::mutex> lock(preq->mu);
+      preq->cv.wait(lock, [&]() { return !preq->token_queue.empty() || preq->done; });
+      batch.swap(preq->token_queue);
+      is_done = preq->done;
+      if (is_done) final_st = preq->final_status;
     }
 
-    // Phase 4b: Execute the final 1 prompt token [prompt_len - 1] to obtain exact logits & H_39
-    st = run_prefill_range(snapshot_len, prompt_len, snapshot_len,
-                           /*need_final_logits=*/true, /*need_final_h39=*/true);
-    if (!st) return st;
-  } else {
-    Status st = run_prefill_range(prefix_hit_tokens, prompt_len, prompt_len - 1,
-                                  /*need_final_logits=*/true, /*need_final_h39=*/true);
-    if (!st) return st;
-  }
-
-  // Sample first output token
-  int32_t first_tok = impl_->model_cfg.eos_token_id;
-  {
-    auto& dev0 = impl_->gpus[0];
-    ArenaScope s(dev0.arena);
-    TensorView d_tok = dev0.arena.alloc_tensor({1}, DType::INT32);
-    TensorView logits_1 = d_logits[0].slice_dim0(0, 1);
-    Status st = kernels::ops::sample_tokens(logits_1, req.sampling, d_tok,
-                                            dev0.compute_stream.native_handle());
-    if (!st) return st;
-    cuda_memcpy_async(impl_->h_tok_out_stage.host_ptr, d_tok.data, sizeof(int32_t),
-                      MemorySpace::PinnedHost, MemorySpace::Device,
-                      dev0.compute_stream.native_handle());
-    dev0.compute_stream.synchronize();
-    std::memcpy(&first_tok, impl_->h_tok_out_stage.host_ptr, sizeof(int32_t));
-  }
-
-  const auto first_tok_time = std::chrono::steady_clock::now();
-  const double ttft_ms = std::chrono::duration<double, std::milli>(first_tok_time - req_t0).count();
-  const int32_t computed_prompt = std::max<int32_t>(1, prompt_len - prefix_hit_tokens);
-  const double prefill_tps =
-      (ttft_ms > 0.0) ? (static_cast<double>(computed_prompt) * 1000.0 / ttft_ms) : 0.0;
-
-  auto is_stop_token = [&](int32_t tid) -> bool {
-    for (int32_t e : impl_->model_cfg.eos_token_ids) {
-      if (tid == e) return true;
-    }
-    for (int32_t s : req.stop_token_ids) {
-      if (tid == s) return true;
-    }
-    return false;
-  };
-
-  uint32_t generated_count = 0;
-  uint32_t decode_steps = 0;
-  auto emit_token = [&](int32_t tid, bool finished, const std::string& reason) -> bool {
-    const double dec_sec = std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() - first_tok_time)
-                               .count();
-    const double decode_tps =
-        (generated_count > 1 && dec_sec > 1e-6) ? (static_cast<double>(generated_count - 1) / dec_sec)
-                                                : 0.0;
-    const double raw_tps =
-        (decode_steps > 0 && dec_sec > 1e-6) ? (static_cast<double>(decode_steps) / dec_sec) : decode_tps;
-
-    StreamedToken st_tok;
-    st_tok.token_id = tid;
-    st_tok.is_finished = finished;
-    st_tok.finish_reason = reason;
-    st_tok.ttft_ms = ttft_ms;
-    st_tok.decode_tps = decode_tps;
-    st_tok.raw_tps_no_mtp = raw_tps;
-    st_tok.mtp_accept_rate = impl_->mtp.acceptance_rate();
-    st_tok.prefix_cache_hit_tokens = static_cast<uint32_t>(prefix_hit_tokens);
-    st_tok.qsa_hot_hit_rate = impl_->kv_tier.stats().hot_hit_rate;
-    st_tok.vit_encode_ms = vit_encode_ms;
-
-    {
-      std::lock_guard<std::mutex> slock(impl_->stats_mu);
-      impl_->inf_stats.decode_tps = decode_tps;
-      impl_->inf_stats.raw_tps_no_mtp = raw_tps;
-      impl_->inf_stats.prefill_tps = prefill_tps;
-      impl_->inf_stats.last_ttft_ms = ttft_ms;
-      impl_->inf_stats.active_context_len = static_cast<uint32_t>(context.size());
-      impl_->inf_stats.total_tokens_generated += 1;
-    }
-    if (generated_count % 8 == 0 || finished) impl_->publish_telemetry();
-    return on_token ? on_token(st_tok) : true;
-  };
-
-  {
-    std::lock_guard<std::mutex> slock(impl_->stats_mu);
-    impl_->ttft_samples += 1;
-    impl_->ttft_sum_ms += ttft_ms;
-    impl_->inf_stats.avg_ttft_ms = impl_->ttft_sum_ms / static_cast<double>(impl_->ttft_samples);
-    impl_->inf_stats.total_prompt_tokens += static_cast<uint64_t>(prompt_len);
-  }
-
-  context.push_back(first_tok);
-  ++generated_count;
-  impl_->req_timing.generated_tokens = generated_count;
-  const bool first_stop = is_stop_token(first_tok) || generated_count >= req.max_new_tokens ||
-                          context.size() >= impl_->rt_cfg.max_context;
-  if (!emit_token(first_tok, first_stop, is_stop_token(first_tok) ? "stop" : "length") ||
-      first_stop) {
-    return Status::ok();
-  }
-
-  // 5. Decode Loop with CUDA Graph Decode + MTP Drafting & Zero-40L-Replay Rollback
-  int32_t last_tok = first_tok;
-  const bool do_time = impl_->profile_timing;
-  const auto decode_loop_t0 = std::chrono::steady_clock::now();
-  auto* h_stage_i32 = static_cast<int32_t*>(impl_->h_tok_out_stage.host_ptr);
-
-  std::vector<int32_t> draft_toks;
-  std::vector<int32_t> step_pos;
-  std::vector<int32_t> accepted;
-  std::vector<int32_t> mtp_sync_toks;
-  draft_toks.reserve(8);
-  step_pos.reserve(24);
-  accepted.reserve(8);
-  mtp_sync_toks.reserve(8);
-
-  while (generated_count < req.max_new_tokens &&
-         context.size() < impl_->rt_cfg.max_context) {
-    const uint32_t rem_tokens = req.max_new_tokens - generated_count;
-    const uint32_t ctx_rem =
-        impl_->rt_cfg.max_context - static_cast<uint32_t>(context.size());
-    const uint32_t max_step_tokens = std::min<uint32_t>(rem_tokens, ctx_rem);
-    const uint32_t k_mtp =
-        (use_mtp && max_step_tokens > 1)
-            ? std::min<uint32_t>(impl_->mtp.active_steps(), max_step_tokens - 1)
-            : 0U;
-    const int32_t step_start_pos = static_cast<int32_t>(context.size()) - 1;
-    const int32_t mtp_start_pos = step_start_pos - 1;
-
-    // Save exact pre-step checkpoints AND seed d_mtp_h_cur <- d_h39 in one dual-GPU pass!
-    if (use_mtp && k_mtp > 0) {
-      const auto t0 = std::chrono::steady_clock::now();
-      impl_->save_rollback_checkpoints();
-      if (do_time) {
-        impl_->req_timing.mtp_save_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-      }
-    }
-
-    draft_toks.clear();
-    if (use_mtp && k_mtp > 0) {
-      const auto t0 = std::chrono::steady_clock::now();
-      // Exact MTP position alignment: qsa_caches[10] holds [0 .. step_start_pos - 2], so
-      // (embed(last_tok), H_39[step_start_pos - 1]) executes at MTP position `step_start_pos - 1`!
-      Status dst = impl_->run_mtp_draft_steps(last_tok, mtp_start_pos, mrope_delta, k_mtp,
-                                              draft_toks);
-      if (!dst) draft_toks.clear();
-      if (do_time) {
-        impl_->req_timing.mtp_draft_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        impl_->req_timing.mtp_draft_steps += draft_toks.size();
-      }
-    }
-
-    const int32_t n_verify = 1 + static_cast<int32_t>(draft_toks.size());
-    if (n_verify > 1) {
-      for (int32_t dt : draft_toks) context.push_back(dt);
-    }
-
-    step_pos.resize(static_cast<size_t>(n_verify) * 3ULL);
-    for (int32_t i = 0; i < n_verify; ++i) {
-      const int32_t p = step_start_pos + i + mrope_delta;
-      step_pos[static_cast<size_t>(i)] = p;
-      step_pos[static_cast<size_t>(n_verify + i)] = p;
-      step_pos[static_cast<size_t>(2 * n_verify + i)] = p;
-    }
-
-    TensorView verify_logits[2] = {d_logits[0].slice_dim0(0, n_verify),
-                                   d_logits[1].slice_dim0(0, n_verify)};
-    TensorView verify_h39[2] = {d_h39_verify[0].slice_dim0(0, n_verify),
-                                d_h39_verify[1].slice_dim0(0, n_verify)};
-    Status st = impl_->forward_40_layers(context.data(), static_cast<int32_t>(context.size()),
-                                         step_start_pos, n_verify, step_pos.data(),
-                                         /*is_prefill=*/false, verify_logits, verify_h39, nullptr,
-                                         nullptr, /*save_verify_replay=*/(n_verify > 1));
-    if (!st) return st;
-    ++decode_steps;
-
-    accepted.clear();
-    if (n_verify == 1) {
-      const auto samp_t0 = std::chrono::steady_clock::now();
-      auto& dev0 = impl_->gpus[0];
-      st = kernels::ops::sample_tokens(verify_logits[0], req.sampling, dev0.dec.d_tok_out,
-                                       dev0.compute_stream.native_handle());
-      if (!st) return st;
-      cuda_memcpy_async(h_stage_i32 + 17, dev0.dec.d_tok_out.data, sizeof(int32_t),
-                        MemorySpace::PinnedHost, MemorySpace::Device,
-                        dev0.compute_stream.native_handle());
-      dev0.compute_stream.synchronize();
-      accepted.push_back(h_stage_i32[17]);
-      if (do_time) {
-        impl_->req_timing.sampling_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - samp_t0)
-                .count();
-      }
-      if (use_mtp) {
-        // Keep qsa_caches[10] and d_h39 aligned even on K=0 fallback steps
-        const int32_t p3[3] = {mtp_start_pos + mrope_delta, mtp_start_pos + mrope_delta,
-                               mtp_start_pos + mrope_delta};
-        st = impl_->prefill_mtp_layer_chunk(&last_tok, mtp_start_pos, 1, p3, d_h39);
-        if (!st) return st;
-        impl_->run_dual_gpu([&](int g) -> Status {
-          return cuda_memcpy_async(
-              d_h39[g].data, verify_h39[g].data, d_h39[g].nbytes(), MemorySpace::Device,
-              MemorySpace::Device,
-              impl_->gpus[static_cast<size_t>(g)].compute_stream.native_handle());
-        });
-      }
-    } else {
-      const auto ver_t0 = std::chrono::steady_clock::now();
-      auto& dev0 = impl_->gpus[0];
-      void* cs0 = dev0.compute_stream.native_handle();
-      const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
-      std::memcpy(h_stage_i32 + 0, draft_toks.data(),
-                  static_cast<size_t>(k_drafts) * sizeof(int32_t));
-      TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
-      TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
-      cuda_memcpy_async(d_draft.data, h_stage_i32 + 0,
-                        static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
-                        MemorySpace::PinnedHost, cs0);
-      st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, req.sampling, d_acc,
-                                           dev0.dec.d_num_acc_out, cs0);
-      if (!st) return st;
-      cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
-                        MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-      cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
-                        static_cast<size_t>(n_verify) * sizeof(int32_t), MemorySpace::PinnedHost,
-                        MemorySpace::Device, cs0);
-      dev0.compute_stream.synchronize();
-      if (do_time) {
-        impl_->req_timing.mtp_verify_sample_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
-                .count();
-      }
-
-      const int32_t h_num_acc = std::clamp<int32_t>(h_stage_i32[16], 1, n_verify);
-      const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
-      impl_->mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
-
-      // Rewind draft suffix in context to exactly the accepted prefix [step_start_pos .. +h_num_acc)
-      context.resize(static_cast<size_t>(step_start_pos + 1));
-      for (int32_t i = 0; i < h_num_acc; ++i) accepted.push_back(h_stage_i32[8 + i]);
-
-      mtp_sync_toks.clear();
-      mtp_sync_toks.push_back(last_tok);
-      for (int32_t i = 0; i + 1 < h_num_acc; ++i) {
-        mtp_sync_toks.push_back(accepted[static_cast<size_t>(i)]);
-      }
-
-      // Single dual-GPU pass: zero-40L-replay lightweight state rollback (if partial) +
-      // exact MTP qsa_caches[10] sync + d_h39 seed update!
-      const auto fin_t0 = std::chrono::steady_clock::now();
-      st = impl_->finalize_mtp_step(step_start_pos, mtp_start_pos, h_num_acc, n_verify,
-                                    mrope_delta, mtp_sync_toks.data());
-      if (!st) return st;
-      if (do_time) {
-        const double fin_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0)
-                .count();
-        if (h_num_acc < n_verify) {
-          impl_->req_timing.mtp_rollback_replay_ms += fin_ms;
-          impl_->req_timing.mtp_rollbacks += 1;
-        } else {
-          impl_->req_timing.mtp_cache_sync_ms += fin_ms;
-        }
-      }
-    }
-
-    for (size_t i = 0; i < accepted.size(); ++i) {
-      const int32_t tok = accepted[i];
-      context.push_back(tok);
-      last_tok = tok;
-      ++generated_count;
-      impl_->req_timing.generated_tokens = generated_count;
-      impl_->req_timing.decode_total_wall_ms =
-          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
-                                                    decode_loop_t0)
-              .count();
-      const bool stop_now = is_stop_token(tok) || generated_count >= req.max_new_tokens ||
-                            context.size() >= impl_->rt_cfg.max_context;
-      if (!emit_token(tok, stop_now, is_stop_token(tok) ? "stop" : "length") || stop_now) {
+    for (const auto& tok : batch) {
+      if (on_token && !on_token(tok)) {
+        preq->cancelled.store(true);
+        impl_->sched_cv.notify_all();
         return Status::ok();
       }
     }
-  }
 
-  impl_->req_timing.decode_total_wall_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - decode_loop_t0)
-          .count();
-  return Status::ok();
+    if (is_done) {
+      return final_st;
+    }
+  }
 }
 
 Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& out) {
