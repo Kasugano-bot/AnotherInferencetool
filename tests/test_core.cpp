@@ -83,14 +83,16 @@ void test_config_cli_and_vram_budget() {
   CHECK(!b1.exceeds_usable_vram);
   CHECK(b1.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
 
-  // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB)
+  // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB) + --radix-cache-dir alias
   const char* argv2[] = {"ait-server", "--profile", "fidelity", "--engram-mode", "nvme-bf16",
-                         "--kv-mode", "fp8-tiered", "--mtp-steps", "3"};
+                         "--kv-mode", "fp8-tiered", "--mtp-steps", "3",
+                         "--radix-cache-dir", "/data/cache/radix"};
   ait::RuntimeConfig rt2;
-  CHECK(ait::parse_cli_args(9, const_cast<char**>(argv2), rt2, err));
+  CHECK(ait::parse_cli_args(11, const_cast<char**>(argv2), rt2, err));
   CHECK(rt2.profile == ait::Profile::Fidelity);
   CHECK(rt2.kv_mode == ait::KvMode::Fp8Tiered);
   CHECK(rt2.engram_mode == ait::EngramMode::NvmeBf16);
+  CHECK(rt2.radix_nvme_dir == "/data/cache/radix");
   const auto b2 = ait::estimate_vram_budget(mc, rt2);
   CHECK(!b2.exceeds_usable_vram);
   CHECK(b2.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);

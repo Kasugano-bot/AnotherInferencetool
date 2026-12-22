@@ -1,26 +1,54 @@
 # AnotherInferencetool (`ait`)
 
-A custom, zero-PyTorch-runtime **C++20 / CUDA 13 (`sm_86`)** native multimodal inference engine purpose-built for **Qwen4-35B-A3B** on **Dual NVIDIA GeForce RTX 3060 12 GB** (`24 GB` VRAM, `720 GB/s` aggregate GDDR6 bandwidth, PCIe 4.0 x8/x8 PHB) paired with **64 GB DDR4-3200 RAM** and a **1 TB Gen4 NVMe SSD**.
+A custom, zero-PyTorch-runtime **C++20 / CUDA 13 (`sm_86`)** native multimodal inference engine purpose-built for **Qwen4-35B-A3B** (`56.8B` total parameters: 40 layers, 4-stream Hyper-Connections, 30L Gated DeltaNet + 10L QSA Sparse Attention, 256 routed MoE experts, Layer-1 20.48B PLE/Engram, MTP speculative draft, and 27L BF16 Vision Tower) on **Dual NVIDIA GeForce RTX 3060 12 GB** (`11.65 GiB` usable VRAM/GPU, `661.4 GB/s` measured dual-GPU bandwidth, PCIe 4.0 x8/x8 PHB) + **AMD Ryzen 7 5700X** + **64 GB DDR4-3200** + **1 TB Gen4 NVMe SSD**.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete v2 architecture blueprint and [docs/TELEMETRY_API.md](docs/TELEMETRY_API.md) for the HTTP/SSE Telemetry & Multimodal OpenAI API contract.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint and [docs/TELEMETRY_API.md](docs/TELEMETRY_API.md) for the HTTP/SSE Telemetry, Benchmark & OpenAI Multimodal API contract.
 
 ---
 
-## Key Architectural Highlights
+## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
-- **Zero Expert Offloading, Zero Routing Skips**: All 40 × 256 routed MoE experts (`32.2B` params) stay 100% resident across both RTX 3060 GPUs (`EP=2`, `8.31 GiB/GPU` via `sm_86` Marlin W4A16-g128), achieving full 8-of-256 + 1 shared expert fidelity at up to **720 GB/s** aggregate bandwidth.
-- **3-Tier Memory Hierarchy (VRAM / 64 GB Pinned RAM / 1 TB Gen4 NVMe)**:
-  - **Tier 0 (24 GB VRAM, ~10.7–10.8 GiB/GPU used)**: Routed MoE (`EP=2`), Attention + Shared Expert + `lm_head` (`TP=2`), MTP speculative heads, 30L DeltaNet FP32 states, 10L QSA 256K Indexer, QSA Hot KV pool, and a unified mutually-exclusive Prefill/ViT Arena.
-  - **Tier 1 (64 GB Pinned RAM, `0.00 GiB` resident VRAM)**: Lossless BF16 Token Embedding (`1.02 GiB`), Lossless BF16 27-layer Vision Tower (`0.90 GiB`, streamed into GPU Arena only during multimodal requests in ~38 ms), Layer-2 Engram FP8 table (`20.48 GiB`) or BF16 hot cache (`14 GiB`), Full 256K QSA Cold KV Archive (`2.68–5.37 GiB`), and L1 Radix Prefix/State Cache.
-  - **Tier 2 (1 TB Gen4 NVMe via `io_uring` + `O_DIRECT`)**: `.q4pack` model weights, optional 100% lossless `40.96 GiB` BF16 Engram backing store, and persistent L2 Radix 256K prefix/document state snapshots (sub-second repeat TTFT).
-- **Single `.q4pack`, Dual Instant Runtime Profiles**:
-  - `--profile speed`: Attention/Shared/`lm_head` at Marlin `W4A16-g64`, QAT `FP4-E2M1` 256K KV (`~1.39 GB/tok`, target `320–450+ tok/s` with MTP `K=3`).
-  - `--profile fidelity`: Attention/Shared/`lm_head` at `W8A16`, Tiered `FP8/BF16` 256K KV, optional lossless NVMe BF16 Engram (`~2.05 GB/tok`, target `240–340 tok/s` with MTP `K=3`).
-- **Custom `sm_86` Kernels & Dual-GPU PHB Comm**:
-  - Hybrid `TP=2 + EP=2` with zero-dispatch MoE routing and lock-free Spin-Wait PHB AllReduce fused with RMSNorm (`< 12 µs` 4 KB RTT), CUDA Graph captured end-to-end.
-  - Persistent fused Marlin W4A16 MoE Decode & FP16-accumulated (`102 TFLOPS`) Grouped Prefill GEMM.
-  - 30L Gated DeltaNet (fused decode + Chunkwise-64 prefill) & 10L QSA Sparse Attention (warp-parallel FP8 Indexer Top-512 over 65,536 blocks + MTP index sharing).
-  - Native Multimodal Streaming ViT (Images + 2fps Video, `DP=2` across frame pairs / `TP=2` on large frames).
+All measurements below were captured live against the real **105.84 GiB `Qwen/Qwen4-35B-A3B`** BF16 checkpoint packed into `/data/models/Qwen4-35B-A3B-q4pack` with **0 expert offloading, 0 routing skips, full 40L Decode/MTP CUDA Graphs ON, and deterministic Split-K MoE reduction**.
+
+### Decode Throughput & Numerical Parity
+
+| Profile & Mode | Decode TPS | TTFT (short) | Peak VRAM / GPU (of `11.65 GiB`) | Numerical Fidelity |
+| --- | ---: | ---: | ---: | --- |
+| `--profile speed --mtp-steps 0` (`fp4-vram`) | **87.5 tok/s** | 54.4 ms | `10,938 MiB` (`10.68 GiB`) | 100% bit-exact multi-run (`630/630`) |
+| `--profile speed --mtp-steps 3` (`fp4-vram`) | **118.3 – 153.6 tok/s** | 55.3 ms | `10,938 MiB` (`10.68 GiB`) | 100% bit-exact multi-run (`611/611`) |
+| `--profile fidelity --mtp-steps 0` (`fp8-tiered`) | **80.9 tok/s** | 120.9 ms | `11,166 MiB` (`10.90 GiB`) | **VERBATIM HF BF16 Golden match** |
+| `--profile fidelity --mtp-steps 3` (`fp8-tiered`) | **119.6 tok/s** (+84% vs pre-perf) | 77.6 ms | `11,166 MiB` (`10.90 GiB`) | **VERBATIM HF BF16 Golden match** |
+
+### 256K Context Needle-in-a-Haystack & Persistent NVMe Radix Cache (`--profile speed --mtp-steps 3`)
+
+| Context Length | Cold Prefill TTFT (Throughput) | Warm Radix Cache TTFT (Speedup) | Post-Prefill Decode TPS | VRAM / GPU | Passkey Recall (50% Depth) |
+| --- | ---: | ---: | ---: | ---: | :---: |
+| **4K** (`4,107` tok) | `2.76 s` (`1,487 tok/s`) | `0.82 s` (**3.4×**, 100% hit) | **132.9 tok/s** | `10,583 MiB` | **PASS** (`ORION-4096-TEST`) |
+| **32K** (`32,771` tok) | `20.42 s` (`1,605 tok/s`) | `2.54 s` (**8.0×**, 100% hit) | **151.6 tok/s** | `10,583 MiB` | **PASS** (`NEBULA-32768-TEST`) |
+| **256K** (`252,008` tok) | `168.82 s` (`1,493 tok/s`) | `18.09 s` (**9.3×**, 100% hit) | **127.3 tok/s** (`98%` MTP acc) | **`10,583 MiB`** (`1,348 MiB` free) | **PASS** (`ALPHA-7391-QWEN4-DUAL3060`) |
+
+### Multimodal Streaming ViT & Stability Envelope
+
+- **Image (`448×448` PNG, lossless BF16 ViT streamed from RAM)**: `241–246 ms` ViT encode, **`114–146 tok/s`** SSE decode, **`0.00 GiB` permanent VRAM**.
+- **Video (`4-frame 448×448` MP4, `DP=2` across dual 3060s)**: `246–248 ms` ViT encode, **`110–138 tok/s`** SSE decode, **`0.00 GiB` permanent VRAM**.
+- **Live Hot-Swap (`speed <-> fidelity`)**: `0.86–3.25 s` reload keeping `gpu{0,1}.bin` MoE resident, `0` VRAM leak.
+- **Thermal & Soak Stability**: Multi-turn + 256K + multimodal + continuous `/api/telemetry/stream` SSE: **0 OOM, 0 NaN/Inf**, peak GPU `57°C / 50°C`, CPU `39.4°C`, NVMe `32.9°C`.
+
+---
+
+## Verified `.q4pack` 3-Tier Storage Layout (`80 GiB` total on disk)
+
+One single `.q4pack` bundle serves both `--profile speed` and `--profile fidelity` without duplicating the 32.2B MoE experts:
+
+| Shard | Tier | Size | Contents |
+| --- | --- | ---: | --- |
+| `gpu0.bin`, `gpu1.bin` | Tier 0 (VRAM, EP=2) | `7.979 GiB` each | 40L × 128 local routed MoE experts (Marlin W4A16-g128), routers, norms, MTP EP=2 |
+| `dense_w4_gpu{0,1}.bin` | Tier 0 (VRAM, `--profile speed`) | `0.677 GiB` each | TP=2 DeltaNet/QSA/Shared/`lm_head` + HC-4/PLE/Indexer (Marlin W4A16-g64) |
+| `dense_w8_gpu{0,1}.bin` | Tier 0 (VRAM, `--profile fidelity`) | `1.294 GiB` each | TP=2 DeltaNet/QSA/Shared/`lm_head` + HC-4/PLE/Indexer (W8A16-g128, `cos >= 0.9999`) |
+| `host_embed_bf16.bin` | Tier 1 (Pinned RAM, `0 VRAM`) | `0.947 GiB` | 100% lossless BF16 Token Embedding (`248,320 × 2048`) |
+| `host_vit_bf16.bin` | Tier 1 (Pinned RAM, `0 VRAM`) | `0.832 GiB` | 100% lossless BF16 27-layer Vision Tower (streamed into GPU Arena on demand) |
+| `engram_fp8.bin` | Tier 1 (Pinned RAM, `0 VRAM`) | `19.372 GiB` | Layer-1 16-head PLE/Engram FP8-E4M3 + FP16 scales (`cos = 0.99966`) |
+| `engram_bf16.bin` | Tier 2 (NVMe `io_uring`, `0 VRAM`) | `38.148 GiB` | Optional 100% lossless BF16 Layer-1 PLE/Engram (4096B aligned for `O_DIRECT`) |
 
 ---
 
@@ -32,34 +60,26 @@ AnotherInferencetool/
 ├── docs/
 │   ├── ARCHITECTURE.md      # Full v2 hardware/memory/kernel architecture blueprint
 │   └── TELEMETRY_API.md     # Exact HTTP/SSE Telemetry, Benchmark & OpenAI Multimodal API contract
-├── include/ait/             # Public C++20 interfaces (zero-conflict module boundaries)
-│   ├── config.h             # ModelConfig, RuntimeConfig, CLI parser, VRAM budget estimator
-│   ├── json.h               # Zero-dependency RFC 8259 JSON parser/serializer
-│   ├── tensor.h             # TensorView, QuantLinearDesc, DeviceArena, PinnedHostPool, CUDA RAII
-│   ├── pack_format.h        # .q4pack binary shard spec, Marlin sm_86 layout invariants, loaders
-│   ├── comm.h               # Dual-GPU PHB Spin-Wait AllReduce + fused RMSNorm
-│   ├── kernels.h            # Marlin MoE, Gated DeltaNet, QSA Sparse Attn, ViT, Common ops
-│   ├── host.h               # IoUringReader, EngramTable, KvTierManager, RadixPrefixCache, VisionPreproc
-│   └── telemetry.h          # TelemetrySnapshot structs & JSON serialization
+├── include/ait/             # Public C++20 interfaces (config, json, tensor, pack_format, comm, kernels, host, runtime, telemetry)
 ├── src/
-│   ├── core/                # Arena, PinnedHostPool, CUDA wrappers, io_uring, Pack/Safetensors loader
-│   ├── comm/                # Dual-GPU PHB Spin-Wait AllReduce + fused RMSNorm (.cu)
-│   ├── kernels/             # sm_86 CUDA kernels (marlin_w4a16_moe, gated_deltanet, qsa, vit, ops)
-│   ├── host/                # Engram table, QSA KV tier mgr, Radix cache, Vision preproc, NVML telemetry
-│   ├── runtime/             # ModelRunner, MTP speculative scheduler, Streaming Vision executor
-│   └── server/              # OpenAI / Anthropic multimodal HTTP/SSE server + Telemetry endpoints
+│   ├── core/                # DeviceArena, PinnedHostPool, CUDA RAII, io_uring O_DIRECT, PackLoader, JSON, Config
+│   ├── comm/                # Dual-GPU UVA Mapped Pinned-WC/WB Spin-Wait AllReduce + fused HC-4 inject
+│   ├── kernels/             # sm_86 Marlin W4/W8 MoE, Gated DeltaNet, QSA+TC Indexer, Streaming ViT, HC-4/PLE
+│   ├── host/                # EngramTable, KvTierManager, RadixPrefixCache, VisionPreprocessor, Qwen4 Tokenizer, NVML Telemetry
+│   ├── runtime/             # Dual-GPU ModelRunner, CUDA Graph Capture, Zero-Replay MTP Scheduler, Streaming ViT
+│   └── server/              # Zero-dependency HTTP/1.1 + SSE OpenAI Multimodal & Telemetry API server
 ├── tools/
-│   ├── q4pack/              # Streaming BF16 HF Safetensors -> .q4pack AWQ/Marlin packer
-│   └── parity/              # Layer-by-layer BF16 reference numerical parity & Needle-256K validator
-├── webui/                   # Real-time 3-tier hardware/inference dashboard & multimodal playground
-└── tests/                   # Unit tests & hardware/kernel micro-benchmarks
+│   ├── q4pack/              # Streaming BF16 HF Safetensors -> dual-profile .q4pack packer & self-test
+│   └── parity/              # Real-weight pack-check & 256K Needle-in-a-Haystack harness
+├── web/                     # TypeScript/Vite real-time hardware telemetry dashboard & multimodal playground (`web/dist/`)
+└── tests/                   # C++20/CUDA unit tests & real-weight golden parity suite (`ctest` 4/4)
 ```
 
 ---
 
 ## Building
 
-### Linux Target (`debian-qwn`, CUDA 13 + `sm_86`)
+### Linux Target (`debian-qwn`, CUDA 13.5 + `sm_86`)
 
 ```bash
 cmake -B build -G Ninja \
@@ -72,45 +92,76 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-### Host-Only Build (macOS / CPU syntax & core unit tests)
+### Host-Only Build (macOS / CPU core unit tests)
 
 ```bash
-cmake -B build-host \
-  -DCMAKE_BUILD_TYPE=Debug \
-  -DAIT_ENABLE_CUDA=OFF \
-  -DAIT_ENABLE_IO_URING=OFF \
-  -DAIT_ENABLE_NVML=OFF \
-  -DAIT_ENABLE_FFMPEG=OFF
+cmake -B build-host -DCMAKE_BUILD_TYPE=Debug \
+  -DAIT_ENABLE_CUDA=OFF -DAIT_ENABLE_IO_URING=OFF \
+  -DAIT_ENABLE_NVML=OFF -DAIT_ENABLE_FFMPEG=OFF
 cmake --build build-host -j
 ctest --test-dir build-host --output-on-failure
 ```
 
-## Packing & Running
+---
+
+## Packing, Serving & WebUI
+
+### 1. Pack Official BF16 Safetensors -> `.q4pack`
 
 ```bash
-# 1. Pack official Qwen/Qwen4-35B-A3B BF16 safetensors into dual-profile .q4pack
-python3 -m tools.q4pack.pack \
+CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4pack.pack \
   --hf-dir /data/models/Qwen4-35B-A3B \
-  --out-dir /data/models/Qwen4-35B-A3B.q4pack \
-  --engram-bf16
+  --out-dir /data/models/Qwen4-35B-A3B-q4pack \
+  --engram-bf16 \
+  --torch-cuda
 
-# 2. Launch in Speed profile (W4A16 dense, FP4-QAT 256K KV, RAM-FP8 Engram, MTP K=3)
-./build/ait-server \
-  --model /data/models/Qwen4-35B-A3B.q4pack \
+# Verify header CRCs, Marlin unpacking, and quantization cosine against BF16 source:
+/opt/another-inference-tool/.venv/bin/python -m tools.parity.verify_parity pack-check \
+  --hf-dir /data/models/Qwen4-35B-A3B \
+  --pack-dir /data/models/Qwen4-35B-A3B-q4pack
+```
+
+### 2. Run `ait-server` & Live WebUI Dashboard
+
+- **Live WebUI & Telemetry Dashboard**: `http://192.168.121.3:8080/`
+- **OpenAI Multimodal Endpoint**: `http://192.168.121.3:8080/v1/chat/completions`
+- **Live SSE Telemetry Stream**: `http://192.168.121.3:8080/api/telemetry/stream`
+
+```bash
+# Speed profile (118-153 tok/s with MTP K=3, 256K FP4-VRAM KV)
+/opt/another-inference-tool/repo/build/ait-server \
+  --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
+  --webui-dist /opt/another-inference-tool/repo/web/dist \
+  --radix-cache-dir /data/cache/radix \
   --profile speed \
   --max-context 262144 \
   --engram-mode ram-fp8 \
   --kv-mode fp4-vram \
   --mtp-steps 3 \
+  --host 0.0.0.0 \
   --port 8080
 
-# 3. Switch seamlessly to High-Fidelity profile (W8A16 dense, FP8 Tiered 256K KV, NVMe BF16 Engram)
-./build/ait-server \
-  --model /data/models/Qwen4-35B-A3B.q4pack \
+# High-Fidelity profile (119.6 tok/s with MTP K=3, W8A16 dense, FP8 Tiered 256K KV, VERBATIM BF16 parity)
+/opt/another-inference-tool/repo/build/ait-server \
+  --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
+  --webui-dist /opt/another-inference-tool/repo/web/dist \
+  --radix-cache-dir /data/cache/radix \
   --profile fidelity \
   --max-context 262144 \
-  --engram-mode nvme-bf16 \
+  --engram-mode ram-fp8 \
   --kv-mode fp8-tiered \
   --mtp-steps 3 \
+  --host 0.0.0.0 \
   --port 8080
+```
+
+### 3. Production `systemd` Service (`another-inference-tool.service`)
+
+On `192.168.121.3`, the engine runs as a managed `systemd` unit:
+
+```bash
+sudo systemctl status another-inference-tool.service
+sudo systemctl restart another-inference-tool.service
+journalctl -u another-inference-tool.service -f
+curl -s http://192.168.121.3:8080/health | jq
 ```

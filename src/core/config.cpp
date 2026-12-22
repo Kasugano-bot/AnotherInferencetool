@@ -253,7 +253,7 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
       out.port = static_cast<uint16_t>(p);
     } else if (arg == "--webui-dist") {
       if (!need_val(out.webui_dist_dir)) return false;
-    } else if (arg == "--radix-nvme-dir") {
+    } else if (arg == "--radix-nvme-dir" || arg == "--radix-cache-dir") {
       if (!need_val(out.radix_nvme_dir)) return false;
     } else if (arg == "--telemetry-interval-ms") {
       std::string v;
