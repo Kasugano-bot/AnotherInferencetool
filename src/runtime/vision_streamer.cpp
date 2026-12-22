@@ -10,6 +10,11 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+#endif
+
 namespace ait::runtime {
 
 namespace {
@@ -26,6 +31,91 @@ inline float bf16_to_float(uint16_t b) {
   float out = 0.0f;
   std::memcpy(&out, &u, sizeof(out));
   return out;
+}
+
+// De-interleave row-major [num_patches, 3 * D] QKV projection into three contiguous
+// [num_patches, D] tensors (Q, K, V) on GPU via cudaMemcpy2DAsync (or host loop fallback).
+Status deinterleave_qkv_device_async(const void* d_qkv,
+                                     void* d_q,
+                                     void* d_k,
+                                     void* d_v,
+                                     int32_t num_patches,
+                                     int32_t dim,
+                                     int device_id,
+                                     void* cuda_stream) {
+  if (num_patches <= 0 || dim <= 0) return Status::ok();
+  const size_t row_bytes = static_cast<size_t>(dim) * sizeof(uint16_t);
+  const size_t src_pitch = 3ULL * row_bytes;
+  const auto* src_base = static_cast<const uint8_t*>(d_qkv);
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+  auto st = cuda_set_device(device_id);
+  if (!st) return st;
+  cudaStream_t stream = reinterpret_cast<cudaStream_t>(cuda_stream);
+  cudaError_t e0 = cudaMemcpy2DAsync(d_q, row_bytes, src_base, src_pitch, row_bytes,
+                                     static_cast<size_t>(num_patches), cudaMemcpyDeviceToDevice,
+                                     stream);
+  cudaError_t e1 = cudaMemcpy2DAsync(d_k, row_bytes, src_base + row_bytes, src_pitch, row_bytes,
+                                     static_cast<size_t>(num_patches), cudaMemcpyDeviceToDevice,
+                                     stream);
+  cudaError_t e2 = cudaMemcpy2DAsync(d_v, row_bytes, src_base + 2ULL * row_bytes, src_pitch,
+                                     row_bytes, static_cast<size_t>(num_patches),
+                                     cudaMemcpyDeviceToDevice, stream);
+  if (e0 != cudaSuccess) return Status::error(cudaGetErrorString(e0));
+  if (e1 != cudaSuccess) return Status::error(cudaGetErrorString(e1));
+  if (e2 != cudaSuccess) return Status::error(cudaGetErrorString(e2));
+  return Status::ok();
+#else
+  (void)device_id;
+  (void)cuda_stream;
+  auto* q_dst = static_cast<uint8_t*>(d_q);
+  auto* k_dst = static_cast<uint8_t*>(d_k);
+  auto* v_dst = static_cast<uint8_t*>(d_v);
+  for (int32_t p = 0; p < num_patches; ++p) {
+    const uint8_t* row = src_base + static_cast<size_t>(p) * src_pitch;
+    std::memcpy(q_dst + static_cast<size_t>(p) * row_bytes, row, row_bytes);
+    std::memcpy(k_dst + static_cast<size_t>(p) * row_bytes, row + row_bytes, row_bytes);
+    std::memcpy(v_dst + static_cast<size_t>(p) * row_bytes, row + 2ULL * row_bytes, row_bytes);
+  }
+  return Status::ok();
+#endif
+}
+
+// High-bandwidth FP32-accumulated BF16 residual addition: y_inout += x
+// Uses cuBLAS cublasAxpyEx(CUDA_R_16BF, compute=CUDA_R_32F) on RTX 3060 (sm_86).
+Status add_bf16_inplace_async(void* cublas_handle_opaque,
+                              void* d_y_inout,
+                              const void* d_x,
+                              int64_t num_elems,
+                              int device_id,
+                              void* cuda_stream) {
+  if (num_elems <= 0) return Status::ok();
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+  auto st = cuda_set_device(device_id);
+  if (!st) return st;
+  auto handle = reinterpret_cast<cublasHandle_t>(cublas_handle_opaque);
+  if (!handle) return Status::error("VisionStreamer cuBLAS handle not initialized");
+  cublasStatus_t cst = cublasSetStream(handle, reinterpret_cast<cudaStream_t>(cuda_stream));
+  if (cst != CUBLAS_STATUS_SUCCESS) {
+    return Status::error("cublasSetStream failed in VisionStreamer residual add");
+  }
+  const float alpha = 1.0f;
+  cst = cublasAxpyEx(handle, static_cast<int>(num_elems), &alpha, CUDA_R_32F, d_x, CUDA_R_16BF, 1,
+                     d_y_inout, CUDA_R_16BF, 1, CUDA_R_32F);
+  if (cst != CUBLAS_STATUS_SUCCESS) {
+    return Status::error("cublasAxpyEx(BF16) failed with code " + std::to_string(cst));
+  }
+  return Status::ok();
+#else
+  (void)cublas_handle_opaque;
+  (void)device_id;
+  (void)cuda_stream;
+  auto* y = static_cast<uint16_t*>(d_y_inout);
+  const auto* x = static_cast<const uint16_t*>(d_x);
+  for (int64_t i = 0; i < num_elems; ++i) {
+    y[i] = float_to_bf16(bf16_to_float(y[i]) + bf16_to_float(x[i]));
+  }
+  return Status::ok();
+#endif
 }
 
 struct VitBlockHostRef {
@@ -48,91 +138,6 @@ struct VitBlockHostRef {
            nb(proj_w) + nb(proj_b) + nb(fc1_w) + nb(fc1_b) + nb(fc2_w) + nb(fc2_b);
   }
 };
-
-// Bilinear align_corners=True interpolation of 48x48 learned pos_embed to each grid (H_g, W_g)
-// in spatial-merge order (matching Qwen4MoeVisionModel.fast_pos_embed_interpolate).
-void interpolate_pos_embed_host(const uint16_t* pos_embed_table,
-                                int32_t num_grid_per_side,
-                                int32_t hidden_size,
-                                int32_t spatial_merge_size,
-                                const std::vector<int32_t>& grid_thw,
-                                std::vector<uint16_t>& out_pos_bf16) {
-  const int32_t num_items = static_cast<int32_t>(grid_thw.size() / 3);
-  int32_t total_patches = 0;
-  for (int32_t i = 0; i < num_items; ++i) {
-    total_patches += grid_thw[static_cast<size_t>(i * 3)] *
-                     grid_thw[static_cast<size_t>(i * 3 + 1)] *
-                     grid_thw[static_cast<size_t>(i * 3 + 2)];
-  }
-  out_pos_bf16.assign(static_cast<size_t>(total_patches) * static_cast<size_t>(hidden_size), 0);
-  if (!pos_embed_table || num_grid_per_side <= 0) return;
-
-  size_t patch_cursor = 0;
-  for (int32_t item = 0; item < num_items; ++item) {
-    const int32_t gt = grid_thw[static_cast<size_t>(item * 3)];
-    const int32_t gh = grid_thw[static_cast<size_t>(item * 3 + 1)];
-    const int32_t gw = grid_thw[static_cast<size_t>(item * 3 + 2)];
-    const int32_t ms = std::max<int32_t>(1, spatial_merge_size);
-    const int32_t mh = gh / ms;
-    const int32_t mw = gw / ms;
-
-    std::vector<uint16_t> single_frame(
-        static_cast<size_t>(gh * gw) * static_cast<size_t>(hidden_size), 0);
-
-    size_t idx = 0;
-    for (int32_t bh = 0; bh < mh; ++bh) {
-      for (int32_t bw = 0; bw < mw; ++bw) {
-        for (int32_t sh = 0; sh < ms; ++sh) {
-          for (int32_t sw = 0; sw < ms; ++sw) {
-            const int32_t h = bh * ms + sh;
-            const int32_t w = bw * ms + sw;
-            const float fy =
-                (gh > 1) ? (static_cast<float>(h) * static_cast<float>(num_grid_per_side - 1) /
-                            static_cast<float>(gh - 1))
-                         : 0.0f;
-            const float fx =
-                (gw > 1) ? (static_cast<float>(w) * static_cast<float>(num_grid_per_side - 1) /
-                            static_cast<float>(gw - 1))
-                         : 0.0f;
-            const int32_t y0 = std::clamp(static_cast<int32_t>(std::floor(fy)), 0, num_grid_per_side - 1);
-            const int32_t y1 = std::min(y0 + 1, num_grid_per_side - 1);
-            const int32_t x0 = std::clamp(static_cast<int32_t>(std::floor(fx)), 0, num_grid_per_side - 1);
-            const int32_t x1 = std::min(x0 + 1, num_grid_per_side - 1);
-            const float wy = fy - static_cast<float>(y0);
-            const float wx = fx - static_cast<float>(x0);
-            const float w00 = (1.0f - wy) * (1.0f - wx);
-            const float w01 = (1.0f - wy) * wx;
-            const float w10 = wy * (1.0f - wx);
-            const float w11 = wy * wx;
-
-            const uint16_t* r00 =
-                pos_embed_table + static_cast<size_t>(y0 * num_grid_per_side + x0) * hidden_size;
-            const uint16_t* r01 =
-                pos_embed_table + static_cast<size_t>(y0 * num_grid_per_side + x1) * hidden_size;
-            const uint16_t* r10 =
-                pos_embed_table + static_cast<size_t>(y1 * num_grid_per_side + x0) * hidden_size;
-            const uint16_t* r11 =
-                pos_embed_table + static_cast<size_t>(y1 * num_grid_per_side + x1) * hidden_size;
-
-            uint16_t* dst = single_frame.data() + idx * static_cast<size_t>(hidden_size);
-            for (int32_t d = 0; d < hidden_size; ++d) {
-              const float v = w00 * bf16_to_float(r00[d]) + w01 * bf16_to_float(r01[d]) +
-                              w10 * bf16_to_float(r10[d]) + w11 * bf16_to_float(r11[d]);
-              dst[d] = float_to_bf16(v);
-            }
-            ++idx;
-          }
-        }
-      }
-    }
-
-    for (int32_t t = 0; t < gt; ++t) {
-      std::memcpy(out_pos_bf16.data() + patch_cursor * static_cast<size_t>(hidden_size),
-                  single_frame.data(), single_frame.size() * sizeof(uint16_t));
-      patch_cursor += static_cast<size_t>(gh * gw);
-    }
-  }
-}
 
 // Compute axial 2D RoPE cos/sin table [total_patches, 2, head_dim] BF16 on host
 // matching Qwen4MoeVisionRotaryEmbedding (head_dim=72, spatial_dim=36, theta=10000).
@@ -176,7 +181,6 @@ void build_vit_2d_rope_table(const std::vector<int32_t>& grid_thw,
               uint16_t* cos_dst =
                   out_cos_sin_bf16.data() + patch_cursor * 2ULL * static_cast<size_t>(head_dim);
               uint16_t* sin_dst = cos_dst + head_dim;
-              // Layout: [h_freqs(18), w_freqs(18), h_freqs(18), w_freqs(18)] = 72
               for (int32_t f = 0; f < freq_dim; ++f) {
                 const float ah = h * inv_freq[static_cast<size_t>(f)];
                 const float aw = w * inv_freq[static_cast<size_t>(f)];
@@ -211,7 +215,6 @@ struct VisionStreamer::Impl {
   uint64_t payload_offset = kPackPageAlignment;
   bool has_weights = false;
 
-  // Indexed ViT weights inside vit_weights_pinned (relative to payload_offset)
   const PackTensorEntry* patch_w = nullptr;
   const PackTensorEntry* patch_b = nullptr;
   const PackTensorEntry* pos_embed_w = nullptr;
@@ -223,10 +226,10 @@ struct VisionStreamer::Impl {
   const PackTensorEntry* merger_fc2_w = nullptr;
   const PackTensorEntry* merger_fc2_b = nullptr;
 
-  // Dedicated H2D copy streams & events for double-buffered layer streaming
   CudaStream copy_streams[2];
-  CudaEvent h2d_done[2][2];      // [gpu][slot]
-  CudaEvent compute_done[2][2];  // [gpu][slot]
+  CudaEvent h2d_done[2][2];
+  CudaEvent compute_done[2][2];
+  void* cublas_handles[2] = {nullptr, nullptr};
 
   const uint8_t* host_ptr_for(const PackTensorEntry* e) const {
     if (!e || !vit_weights_pinned.host_ptr || e->offset < payload_offset) return nullptr;
@@ -265,14 +268,12 @@ struct VisionStreamer::Impl {
     return v;
   }
 
-  // Execute full 27-layer double-buffered BF16 Vision Tower for a contiguous patch slice on one GPU.
   Status run_vit_slice_on_gpu(int gpu_idx,
                               const void* h_patches_ptr,
                               int32_t num_patches,
                               const std::vector<int32_t>& sub_grid_thw,
                               const std::vector<int32_t>& sub_cu_seqlens,
                               int32_t sub_max_seqlen,
-                              const std::vector<uint16_t>& sub_pos_embed,
                               const std::vector<uint16_t>& sub_cos_sin,
                               DeviceArena& arena,
                               CudaStream& compute_stream,
@@ -282,7 +283,6 @@ struct VisionStreamer::Impl {
     auto st = cuda_set_device(arena.device_id());
     if (!st) return st;
 
-    // ArenaScope guarantees 0.00 GiB permanent VRAM after Vision encode finishes!
     ArenaScope scope(arena);
 
     const auto& vcfg = model_cfg.vision;
@@ -297,11 +297,14 @@ struct VisionStreamer::Impl {
     void* cstream = compute_stream.native_handle();
     void* xstream = copy_streams[gpu_idx].valid() ? copy_streams[gpu_idx].native_handle() : cstream;
 
-    // 1. Copy input patches, grid_thw, cu_seqlens, pos_embed, and axial 2D RoPE to GPU Arena.
+    // 1. Allocate distinct non-aliasing activation buffers in GPU Arena.
     TensorView d_patches = arena.alloc_tensor({num_patches, patch_dim}, DType::BF16);
     TensorView d_hidden = arena.alloc_tensor({num_patches, D}, DType::BF16);
     TensorView d_norm = arena.alloc_tensor({num_patches, D}, DType::BF16);
     TensorView d_qkv = arena.alloc_tensor({num_patches, 3 * D}, DType::BF16);
+    TensorView d_q = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
+    TensorView d_k = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
+    TensorView d_v = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
     TensorView d_attn_out = arena.alloc_tensor({num_patches, D}, DType::BF16);
     TensorView d_mlp_up = arena.alloc_tensor({num_patches, I}, DType::BF16);
     TensorView d_mlp_out = arena.alloc_tensor({num_patches, D}, DType::BF16);
@@ -310,9 +313,8 @@ struct VisionStreamer::Impl {
     TensorView d_cu =
         arena.alloc_tensor({static_cast<int64_t>(sub_cu_seqlens.size())}, DType::INT32);
     TensorView d_cos_sin = arena.alloc_tensor({num_patches, 2, Dh}, DType::BF16);
-    TensorView d_pos = arena.alloc_tensor({num_patches, D}, DType::BF16);
 
-    if (d_patches.empty() || d_hidden.empty() || d_mlp_up.empty()) {
+    if (d_patches.empty() || d_hidden.empty() || d_q.empty() || d_mlp_up.empty()) {
       return Status::error("VisionStreamer: GPU DeviceArena exhausted for ViT activations");
     }
 
@@ -324,8 +326,6 @@ struct VisionStreamer::Impl {
     cuda_memcpy_async(d_cu.data, sub_cu_seqlens.data(), d_cu.nbytes(),
                       MemorySpace::Device, MemorySpace::Host, cstream);
     cuda_memcpy_async(d_cos_sin.data, sub_cos_sin.data(), d_cos_sin.nbytes(),
-                      MemorySpace::Device, MemorySpace::Host, cstream);
-    cuda_memcpy_async(d_pos.data, sub_pos_embed.data(), d_pos.nbytes(),
                       MemorySpace::Device, MemorySpace::Host, cstream);
     out_h2d_ms += std::chrono::duration<double, std::milli>(
                       std::chrono::steady_clock::now() - t_h2d0)
@@ -346,9 +346,7 @@ struct VisionStreamer::Impl {
       }
     }
 
-    // 3. Double-buffered streaming across all 27 BF16 Vision Transformer blocks:
-    //    Two ping-pong staging buffers in arena overlap Layer L+1 H2D on copy_stream
-    //    with Layer L compute on compute_stream!
+    // 3. Double-buffered streaming across all 27 BF16 Vision Transformer blocks.
     const size_t max_blk_bytes =
         blocks.empty() ? (32ULL * 1024 * 1024) : (blocks[0].total_bytes() + 4096ULL);
     uint8_t* stage_buf[2] = {
@@ -412,6 +410,7 @@ struct VisionStreamer::Impl {
     const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
     void* ws_ptr = arena.alloc(16ULL * 1024 * 1024, 256);
     const size_t ws_bytes = ws_ptr ? (16ULL * 1024 * 1024) : 0;
+    const int64_t hidden_numel = static_cast<int64_t>(num_patches) * static_cast<int64_t>(D);
 
     StagedBlock staged[2];
     if (depth > 0) {
@@ -421,7 +420,6 @@ struct VisionStreamer::Impl {
     for (int32_t l = 0; l < depth; ++l) {
       const int cur = l & 1;
       const int nxt = cur ^ 1;
-      // Prefetch layer l+1 on copy_stream while GPU computes layer l!
       if (l + 1 < depth) {
         if (l >= 1 && copy_streams[gpu_idx].valid()) {
           compute_done[gpu_idx][nxt].wait_on(copy_streams[gpu_idx]);
@@ -433,23 +431,16 @@ struct VisionStreamer::Impl {
       }
 
       const auto& blk = staged[cur];
-      // Pre-LayerNorm1 -> QKV -> 2D axial RoPE -> Varlen FlashAttention -> Proj -> Residual
+
+      // 3a. Attention branch: hidden = hidden + proj(attn(rope2d(deinterleave(qkv(norm1(hidden))))))
       st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm1_w, blk.norm1_b, d_norm,
                                             vcfg.rms_norm_eps, cstream);
       if (!st) return st;
       st = kernels::vit::vit_linear_bf16(d_norm, blk.qkv_w, blk.qkv_b, d_qkv, true, cstream);
       if (!st) return st;
-
-      TensorView d_q = TensorView::make_contiguous(d_qkv.data, {num_patches, H, Dh}, DType::BF16,
-                                                   MemorySpace::Device,
-                                                   static_cast<int8_t>(arena.device_id()));
-      TensorView d_k = TensorView::make_contiguous(
-          static_cast<uint8_t*>(d_qkv.data) + d_q.nbytes(), {num_patches, H, Dh}, DType::BF16,
-          MemorySpace::Device, static_cast<int8_t>(arena.device_id()));
-      TensorView d_v = TensorView::make_contiguous(
-          static_cast<uint8_t*>(d_qkv.data) + 2 * d_q.nbytes(), {num_patches, H, Dh}, DType::BF16,
-          MemorySpace::Device, static_cast<int8_t>(arena.device_id()));
-
+      st = deinterleave_qkv_device_async(d_qkv.data, d_q.data, d_k.data, d_v.data, num_patches, D,
+                                         arena.device_id(), cstream);
+      if (!st) return st;
       st = kernels::vit::vit_rotary_2d_bf16(d_q, d_k, d_grid, d_cos_sin, cstream);
       if (!st) return st;
       st = kernels::vit::vit_varlen_flash_attn_bf16(d_q, d_k, d_v, d_cu, sub_max_seqlen,
@@ -458,7 +449,12 @@ struct VisionStreamer::Impl {
       if (!st) return st;
       st = kernels::vit::vit_linear_bf16(d_attn_out, blk.proj_w, blk.proj_b, d_norm, true, cstream);
       if (!st) return st;
-      // Pre-LayerNorm2 -> MLP (fc1 -> gelu_pytorch_tanh -> fc2)
+      // Residual add 1: d_hidden += attn_proj_out
+      st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_norm.data, hidden_numel,
+                                  arena.device_id(), cstream);
+      if (!st) return st;
+
+      // 3b. MLP branch: hidden = hidden + fc2(gelu_tanh(fc1(norm2(hidden))))
       st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm2_w, blk.norm2_b, d_norm,
                                             vcfg.rms_norm_eps, cstream);
       if (!st) return st;
@@ -467,6 +463,10 @@ struct VisionStreamer::Impl {
       st = kernels::vit::vit_gelu_tanh_bf16(d_mlp_up, d_mlp_up, cstream);
       if (!st) return st;
       st = kernels::vit::vit_linear_bf16(d_mlp_up, blk.fc2_w, blk.fc2_b, d_mlp_out, true, cstream);
+      if (!st) return st;
+      // Residual add 2: d_hidden += mlp_fc2_out
+      st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_mlp_out.data,
+                                  hidden_numel, arena.device_id(), cstream);
       if (!st) return st;
 
       if (copy_streams[gpu_idx].valid()) {
@@ -511,12 +511,10 @@ Status VisionStreamer::init(const ModelConfig& model_cfg,
   const std::string shard_name = shard_default_filename(ShardKind::HostVitBf16);
   const PackShardMeta* smeta = pack.manifest().find_shard(shard_name);
   if (!smeta || smeta->payload_bytes == 0) {
-    // Graceful init when Vision shard is absent (text-only pack or standby).
     impl_->has_weights = false;
     return Status::ok();
   }
 
-  // Allocate Tier-1 Pinned Host RAM (~0.832 GiB) — 0.00 GiB permanent VRAM!
   Status st = pinned_pool.allocate(static_cast<size_t>(smeta->payload_bytes), false,
                                    "host_vit_bf16", impl_->vit_weights_pinned);
   if (!st) return st;
@@ -529,7 +527,6 @@ Status VisionStreamer::init(const ModelConfig& model_cfg,
     return st;
   }
 
-  // Index all Vision Tower tensors from manifest.
   for (const auto& t : pack.manifest().tensors) {
     if (t.shard_file != shard_name) continue;
     const std::string& n = t.name;
@@ -573,6 +570,13 @@ Status VisionStreamer::init(const ModelConfig& model_cfg,
         impl_->h2d_done[g][s].create(g, false);
         impl_->compute_done[g][s].create(g, false);
       }
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+      cudaSetDevice(g);
+      cublasHandle_t h = nullptr;
+      if (cublasCreate(&h) == CUBLAS_STATUS_SUCCESS) {
+        impl_->cublas_handles[g] = reinterpret_cast<void*>(h);
+      }
+#endif
     }
   }
 
@@ -582,6 +586,15 @@ Status VisionStreamer::init(const ModelConfig& model_cfg,
 
 void VisionStreamer::shutdown() {
   if (!impl_) return;
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+  for (int g = 0; g < 2; ++g) {
+    if (impl_->cublas_handles[g]) {
+      cudaSetDevice(g);
+      cublasDestroy(reinterpret_cast<cublasHandle_t>(impl_->cublas_handles[g]));
+      impl_->cublas_handles[g] = nullptr;
+    }
+  }
+#endif
   if (impl_->pinned_pool && impl_->vit_weights_pinned.host_ptr) {
     impl_->pinned_pool->free(impl_->vit_weights_pinned.host_ptr);
     impl_->vit_weights_pinned = {};
@@ -611,15 +624,6 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
   const auto t0 = std::chrono::steady_clock::now();
   const auto& vcfg = impl_->model_cfg.vision;
   const int32_t head_dim = vcfg.hidden_size / std::max<int32_t>(1, vcfg.num_heads);
-  const int32_t num_grid_per_side =
-      static_cast<int32_t>(std::lround(std::sqrt(static_cast<double>(vcfg.num_position_embeddings))));
-
-  // Precompute interpolated learned pos_embed & axial 2D RoPE on CPU (sub-ms).
-  std::vector<uint16_t> pos_embed_all;
-  const auto* pos_table =
-      reinterpret_cast<const uint16_t*>(impl_->host_ptr_for(impl_->pos_embed_w));
-  interpolate_pos_embed_host(pos_table, num_grid_per_side, vcfg.hidden_size,
-                             vcfg.spatial_merge_size, batch.grid_thw, pos_embed_all);
 
   std::vector<uint16_t> cos_sin_all;
   build_vit_2d_rope_table(batch.grid_thw, head_dim, vcfg.spatial_merge_size, cos_sin_all);
@@ -629,8 +633,6 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
   const int32_t patch_dim = static_cast<int32_t>(batch.patches_bf16.shape[1]);
   const int32_t merge_area = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
 
-  // Allocate compact output embeddings [total_llm_visual_tokens, 2048] on GPU0 and GPU1
-  // BEFORE entering the temporary ViT ArenaScope so outputs survive scope rollback!
   out_llm_embeddings_gpu0 = gpu_arenas[0]->alloc_tensor(
       {batch.total_llm_visual_tokens, vcfg.out_hidden_size}, DType::BF16);
   out_llm_embeddings_gpu1 = gpu_arenas[1]->alloc_tensor(
@@ -654,19 +656,10 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
       cu_part[1].push_back(batch.cu_seqlens[static_cast<size_t>(s)] - split_patch);
     }
 
-    // Launch GPU 0 and GPU 1 concurrently (DP=2 zero-communication during 27 ViT layers!).
     Status st_gpu[2];
     double h2d_gpu[2] = {0.0, 0.0};
     const uint8_t* base_patches = static_cast<const uint8_t*>(batch.patches_bf16.data);
     const size_t patch_stride_bytes = static_cast<size_t>(patch_dim) * 2ULL;
-
-    std::vector<uint16_t> pos_part[2];
-    pos_part[0].assign(pos_embed_all.begin(),
-                       pos_embed_all.begin() +
-                           static_cast<ptrdiff_t>(n_patches[0]) * vcfg.hidden_size);
-    pos_part[1].assign(pos_embed_all.begin() +
-                           static_cast<ptrdiff_t>(n_patches[0]) * vcfg.hidden_size,
-                       pos_embed_all.end());
 
     std::vector<uint16_t> cs_part[2];
     cs_part[0].assign(cos_sin_all.begin(),
@@ -674,7 +667,6 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     cs_part[1].assign(cos_sin_all.begin() + static_cast<ptrdiff_t>(n_patches[0]) * 2 * head_dim,
                       cos_sin_all.end());
 
-    // Build flattened per-frame (1, H, W) grid_thw halves matching cu_part[0] / cu_part[1].
     std::vector<int32_t> all_frame_grids;
     for (int32_t i = 0; i < total_items; ++i) {
       for (int32_t t = 0; t < batch.grid_thw[static_cast<size_t>(i * 3)]; ++t) {
@@ -695,21 +687,20 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
 
     std::thread t0_worker([&]() {
       st_gpu[0] = impl_->run_vit_slice_on_gpu(0, base_patches, n_patches[0], grid_part[0],
-                                              cu_part[0], batch.max_seqlen, pos_part[0], cs_part[0],
+                                              cu_part[0], batch.max_seqlen, cs_part[0],
                                               *gpu_arenas[0], *streams[0], dst0, h2d_gpu[0]);
     });
     std::thread t1_worker([&]() {
       st_gpu[1] = impl_->run_vit_slice_on_gpu(
           1, base_patches + static_cast<size_t>(n_patches[0]) * patch_stride_bytes, n_patches[1],
-          grid_part[1], cu_part[1], batch.max_seqlen, pos_part[1], cs_part[1], *gpu_arenas[1],
-          *streams[1], dst1, h2d_gpu[1]);
+          grid_part[1], cu_part[1], batch.max_seqlen, cs_part[1], *gpu_arenas[1], *streams[1], dst1,
+          h2d_gpu[1]);
     });
     t0_worker.join();
     t1_worker.join();
     if (!st_gpu[0]) return st_gpu[0];
     if (!st_gpu[1]) return st_gpu[1];
 
-    // Replicate halves across GPU0 & GPU1 via pinned host bounce (compact: < 8 MB).
     const size_t bytes0 =
         static_cast<size_t>(n_vis_toks[0]) * static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
     const size_t bytes1 =
@@ -730,11 +721,10 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     streams[1]->synchronize();
     out_stream_h2d_ms = std::max(h2d_gpu[0], h2d_gpu[1]);
   } else {
-    // Single image: execute on GPU0 (streaming double-buffered) and replicate compact embeddings to GPU1.
     Status st = impl_->run_vit_slice_on_gpu(
         0, batch.patches_bf16.data, total_patches, batch.grid_thw, batch.cu_seqlens,
-        batch.max_seqlen, pos_embed_all, cos_sin_all, *gpu_arenas[0], *streams[0],
-        out_llm_embeddings_gpu0.data, out_stream_h2d_ms);
+        batch.max_seqlen, cos_sin_all, *gpu_arenas[0], *streams[0], out_llm_embeddings_gpu0.data,
+        out_stream_h2d_ms);
     if (!st) return st;
 
     std::vector<uint8_t> bounce(out_llm_embeddings_gpu0.nbytes());
