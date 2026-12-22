@@ -1,0 +1,305 @@
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "ait/config.h"
+#include "ait/host.h"
+#include "ait/json.h"
+#include "ait/pack_format.h"
+#include "ait/telemetry.h"
+#include "ait/tensor.h"
+
+namespace {
+
+#define CHECK(cond)                                                                           \
+  do {                                                                                        \
+    if (!(cond)) {                                                                            \
+      std::cerr << "FAIL [" << __FILE__ << ":" << __LINE__ << "]: " #cond << std::endl;       \
+      std::exit(1);                                                                           \
+    }                                                                                         \
+  } while (0)
+
+void test_json_roundtrip() {
+  const std::string sample = R"({
+    "name": "Qwen4-35B-A3B",
+    "layers": 40,
+    "eps": 1e-6,
+    "active": true,
+    "nothing": null,
+    "arr": [1, 2.5, "ok\nline", {"nested": -42}]
+  })";
+  ait::JsonValue v;
+  std::string err;
+  CHECK(ait::parse_json(sample, v, err));
+  CHECK(v.is_object());
+  CHECK(v.find("name")->as_string() == "Qwen4-35B-A3B");
+  CHECK(v.find("layers")->as_int() == 40);
+  CHECK(std::abs(v.find("eps")->as_double() - 1e-6) < 1e-12);
+  CHECK(v.find("active")->as_bool() == true);
+  CHECK(v.find("nothing")->is_null());
+  CHECK(v.find("arr")->as_array().size() == 4);
+  CHECK(v.find("arr")->as_array()[2].as_string() == "ok\nline");
+  CHECK(v.find("arr")->as_array()[3].find("nested")->as_int() == -42);
+
+  std::string dumped = v.dump(2);
+  ait::JsonValue v2;
+  CHECK(ait::parse_json(dumped, v2, err));
+  CHECK(v2.find("name")->as_string() == "Qwen4-35B-A3B");
+  CHECK(v2.find("arr")->as_array()[3].find("nested")->as_int() == -42);
+}
+
+void test_config_cli_and_vram_budget() {
+  ait::ModelConfig mc;
+  mc.ensure_default_layer_types();
+  CHECK(mc.num_hidden_layers == 40);
+  CHECK(mc.num_qsa_layers() == 10);
+  CHECK(mc.num_deltanet_layers() == 30);
+  CHECK(mc.is_deltanet_layer(0));
+  CHECK(mc.is_deltanet_layer(1));
+  CHECK(mc.is_qsa_layer(3));
+  CHECK(mc.qsa_sub_index(3) == 0);
+  CHECK(mc.qsa_sub_index(39) == 9);
+  CHECK(mc.hc_stream_dim() == 8192);
+  CHECK(mc.engram_layer_idx == 1);
+  CHECK(mc.engram_conv_state_len() == 9);
+
+  // Speed profile CLI
+  const char* argv1[] = {"ait-server", "--model", "/data/q4", "--profile", "speed",
+                         "--max-context", "262144", "--mtp-steps", "3"};
+  ait::RuntimeConfig rt1;
+  std::string err;
+  CHECK(ait::parse_cli_args(9, const_cast<char**>(argv1), rt1, err));
+  CHECK(rt1.profile == ait::Profile::Speed);
+  CHECK(rt1.kv_mode == ait::KvMode::Fp4Vram);
+  CHECK(rt1.engram_mode == ait::EngramMode::RamFp8);
+  CHECK(rt1.mtp_steps == 3);
+  const auto b1 = ait::estimate_vram_budget(mc, rt1);
+  CHECK(b1.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
+  CHECK(b1.headroom_usable_gib > 1.0);
+
+  // Fidelity profile CLI
+  const char* argv2[] = {"ait-server", "--profile", "fidelity", "--engram-mode", "nvme-bf16",
+                         "--kv-mode", "fp8-tiered", "--mtp-steps", "3"};
+  ait::RuntimeConfig rt2;
+  CHECK(ait::parse_cli_args(9, const_cast<char**>(argv2), rt2, err));
+  CHECK(rt2.profile == ait::Profile::Fidelity);
+  CHECK(rt2.kv_mode == ait::KvMode::Fp8Tiered);
+  CHECK(rt2.engram_mode == ait::EngramMode::NvmeBf16);
+  const auto b2 = ait::estimate_vram_budget(mc, rt2);
+  CHECK(b2.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
+  CHECK(b2.headroom_usable_gib > 1.0);
+
+  // Real HF config.json parsing test
+  const std::string cfg_path = "/tmp/ait_test_hf_config_" + std::to_string(::getpid()) + ".json";
+  {
+    std::ofstream ofs(cfg_path);
+    ofs << R"({
+      "model_type": "qwen4_moe",
+      "image_token_id": 248056,
+      "video_token_id": 248057,
+      "tie_word_embeddings": false,
+      "text_config": {
+        "num_hidden_layers": 40,
+        "full_attention_interval": 4,
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "output_gate_type": "sigmoid",
+        "rope_parameters": {"mrope_interleaved": true, "mrope_section": [11, 11, 10], "partial_rotary_factor": 0.25, "rope_theta": 10000000},
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "indexer_head_dim": 128,
+        "indexer_kv_heads": 1,
+        "indexer_n_heads": 4,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "ple_layer_ids": [2]
+      },
+      "vision_config": {
+        "depth": 27, "hidden_size": 1152, "intermediate_size": 4304, "patch_size": 16
+      }
+    })";
+  }
+  ait::ModelConfig parsed;
+  CHECK(ait::load_model_config_from_hf_json(cfg_path, parsed, err));
+  CHECK(parsed.reconciled_with_hf);
+  CHECK(parsed.hc_count == 4 && parsed.hc_lowrank == 256);
+  CHECK(parsed.qsa_fused_output_gate == true);
+  CHECK(parsed.qsa_top_k_blocks == 512);
+  CHECK(parsed.qsa_indexer_head_dim == 128);
+  CHECK(parsed.engram_layer_idx == 1);
+  CHECK(parsed.mrope_section[0] == 11 && parsed.mrope_section[2] == 10);
+  CHECK(parsed.vision.patch_size == 16);
+  ::unlink(cfg_path.c_str());
+}
+
+void test_arena_and_pinned_pool() {
+  ait::DeviceArena arena;
+  CHECK(arena.init(0, 1024 * 1024).is_ok());
+  CHECK(arena.capacity_bytes() == 1024 * 1024);
+
+  auto t1 = arena.alloc_tensor({4, 2048}, ait::DType::BF16);
+  CHECK(!t1.empty());
+  CHECK(t1.nbytes() == 4 * 2048 * 2);
+  CHECK(t1.is_contiguous());
+  CHECK(reinterpret_cast<uintptr_t>(t1.data) % 256 == 0);
+
+  auto sliced = t1.slice_dim0(1, 2);
+  CHECK(sliced.shape[0] == 2 && sliced.shape[1] == 2048);
+
+  const size_t before_scope = arena.used_bytes();
+  {
+    ait::ArenaScope scope(arena);
+    auto tmp = arena.alloc_tensor({256, 1024}, ait::DType::BF16);
+    CHECK(!tmp.empty());
+    CHECK(arena.used_bytes() > before_scope);
+    CHECK(arena.peak_bytes() >= arena.used_bytes());
+  }
+  CHECK(arena.used_bytes() == before_scope);
+  arena.reset();
+  CHECK(arena.used_bytes() == 0);
+
+  ait::PinnedHostPool pool;
+  ait::PinnedHostPool::Allocation alloc1, alloc2;
+  CHECK(pool.allocate(8192, false, "embed", alloc1).is_ok());
+  CHECK(pool.allocate(4096, true, "phb_wc", alloc2).is_ok());
+  CHECK(alloc2.device_ptr != nullptr);
+  CHECK(pool.total_allocated_bytes() == 8192 + 4096);
+  CHECK(pool.free(alloc1.host_ptr).is_ok());
+  CHECK(pool.total_allocated_bytes() == 4096);
+  pool.release_all();
+  CHECK(pool.allocation_count() == 0);
+}
+
+void test_pack_format_and_safetensors_and_uring() {
+  const std::string dir = "/tmp/ait_test_pack_" + std::to_string(::getpid());
+  CHECK(std::system(("mkdir -p " + dir).c_str()) == 0);
+
+  // 1. Write valid .q4pack shard with 4096B aligned PackShardHeader + payload
+  const std::string shard_path = dir + "/gpu0.bin";
+  std::vector<uint32_t> payload(1024);
+  for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint32_t>(i * 2654435761u);
+
+  ait::PackShardHeader hdr{};
+  hdr.shard_kind = static_cast<uint32_t>(ait::ShardKind::GpuMoE);
+  hdr.gpu_id = 0;
+  hdr.alignment = ait::kPackPageAlignment;
+  hdr.payload_offset = ait::kPackPageAlignment;
+  hdr.payload_bytes = payload.size() * sizeof(uint32_t);
+  hdr.total_file_bytes = hdr.payload_offset + hdr.payload_bytes;
+  hdr.num_tensors = 1;
+  ait::finalize_shard_header(hdr);
+  CHECK(ait::validate_shard_header(hdr, hdr.total_file_bytes).is_ok());
+
+  {
+    std::ofstream ofs(shard_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(&hdr), sizeof(hdr));
+    ofs.write(reinterpret_cast<const char*>(payload.data()),
+              static_cast<std::streamsize>(hdr.payload_bytes));
+  }
+
+  // Write manifest.json
+  {
+    std::ofstream ofs(dir + "/manifest.json");
+    ofs << R"({
+      "format_version": 1,
+      "model_config": {"num_hidden_layers": 40, "hidden_size": 2048},
+      "shards": [{"filename": "gpu0.bin", "kind": "gpu_moe", "gpu_id": 0, "file_bytes": 8192, "payload_bytes": 4096, "num_tensors": 1}],
+      "tensors": [{"name": "layers.0.mlp.experts.gate_up_qweight", "shard": "gpu0.bin", "offset": 4096, "nbytes": 4096, "dtype": "UINT32", "quant_scheme": "marlin_w4a16_g128", "group_size": 128, "shape": [1024], "role": "moe_gate_up_qweight", "layer_idx": 0, "gpu_id": 0}]
+    })";
+  }
+
+  ait::PackLoader loader;
+  CHECK(loader.open(dir).is_ok());
+  const auto* tentry = loader.manifest().find_tensor("layers.0.mlp.experts.gate_up_qweight");
+  CHECK(tentry != nullptr);
+  CHECK(tentry->quant_scheme == ait::QuantScheme::MarlinW4A16_G128);
+
+  ait::MmapShard mshard;
+  CHECK(loader.mmap_shard("gpu0.bin", mshard).is_ok());
+  auto view = mshard.tensor_view(*tentry);
+  CHECK(!view.empty());
+  CHECK(view.as<uint32_t>()[123] == payload[123]);
+
+  // Test IoUringReader (io_uring on Linux, pread fallback on macOS)
+  ait::host::IoUringReader reader;
+  CHECK(reader.init(16).is_ok());
+  int fd = -1;
+  bool used_odirect = false;
+  CHECK(ait::host::IoUringReader::open_file(shard_path, true, fd, used_odirect).is_ok());
+  void* aligned_buf = ait::host::IoUringReader::alloc_aligned(4096, 4096);
+  CHECK(aligned_buf != nullptr);
+  ait::host::AsyncReadRequest req{fd, 4096, aligned_buf, 4096, 777};
+  std::vector<ait::host::AsyncReadCompletion> comps;
+  CHECK(reader.submit_and_wait(&req, 1, comps).is_ok());
+  CHECK(comps.size() == 1 && comps[0].user_tag == 777 && comps[0].result_bytes == 4096);
+  CHECK(std::memcmp(aligned_buf, payload.data(), 4096) == 0);
+  ait::host::IoUringReader::free_aligned(aligned_buf);
+  ait::host::IoUringReader::close_file(fd);
+  reader.shutdown();
+
+  // 2. Test SafetensorsReader on synthetic safetensors file
+  const std::string st_path = dir + "/test.safetensors";
+  const std::string st_hdr =
+      R"({"w":{"dtype":"F32","shape":[4],"data_offsets":[0,16]},"__metadata__":{"format":"pt"}})";
+  const uint64_t hlen = st_hdr.size();
+  const float fvals[4] = {1.5f, -2.25f, 3.75f, 4.0f};
+  {
+    std::ofstream ofs(st_path, std::ios::binary);
+    ofs.write(reinterpret_cast<const char*>(&hlen), sizeof(hlen));
+    ofs.write(st_hdr.data(), static_cast<std::streamsize>(st_hdr.size()));
+    ofs.write(reinterpret_cast<const char*>(fvals), sizeof(fvals));
+  }
+  ait::SafetensorsReader st_reader;
+  CHECK(st_reader.open(st_path).is_ok());
+  const auto* w = st_reader.find("w");
+  CHECK(w != nullptr && w->dtype == ait::DType::FP32 && w->nbytes == 16);
+  auto wview = st_reader.tensor_view(*w);
+  CHECK(std::abs(wview.as<float>()[1] - (-2.25f)) < 1e-6f);
+  st_reader.close();
+
+  std::system(("rm -rf " + dir).c_str());
+}
+
+void test_telemetry_json_schema() {
+  ait::TelemetrySnapshot snap;
+  snap.timestamp_ms = 1797943200123LL;
+  snap.engine.ready = true;
+  snap.engine.transport = "pinned_wc";
+  snap.gpus[0].id = 0;
+  snap.gpus[1].id = 1;
+  snap.inference.decode_tps = 384.2;
+  snap.inference.allreduce_avg_us = 3.09;
+
+  const std::string js = ait::telemetry_to_json_string(snap);
+  ait::JsonValue parsed;
+  std::string err;
+  CHECK(ait::parse_json(js, parsed, err));
+  CHECK(parsed.find("gpus")->as_array().size() == 2);
+  CHECK(parsed.find("engine")->find("transport")->as_string() == "pinned_wc");
+  CHECK(std::abs(parsed.find("inference")->find("allreduce_avg_us")->as_double() - 3.09) < 1e-6);
+}
+
+}  // namespace
+
+int main() {
+  test_json_roundtrip();
+  test_config_cli_and_vram_budget();
+  test_arena_and_pinned_pool();
+  test_pack_format_and_safetensors_and_uring();
+  test_telemetry_json_schema();
+  std::cout << "[PASS] All ait_core C++20 unit tests passed!\n";
+  return 0;
+}
