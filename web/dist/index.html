@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark" />
+    <meta
+      name="description"
+      content="Qwen4-35B-A3B Dual RTX 3060 (sm_86) Real-Time Hardware Telemetry, 3-Tier Memory Monitor & Multimodal Inference Console"
+    />
+    <title>Telemetry &amp; Hardware | Qwen4-35B-A3B Console</title>
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090c10'/%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M8 21L13 11L18 18L24 9' fill='none' stroke='%2334d399' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <script type="module" crossorigin src="./assets/index-z5g6wM-P.js"></script>
+    <link rel="stylesheet" crossorigin href="./assets/style-BrA2_lQo.css">
+  </head>
+  <body>
+    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <svg class="brand-mark" viewBox="0 0 28 28" aria-hidden="true">
+            <rect x="1.5" y="1.5" width="25" height="25" rx="6" fill="#10151c" stroke="#38bdf8" stroke-width="1.6" />
+            <path d="M7 18.5L11.5 10.5L16 15.5L21 8.5" fill="none" stroke="#34d399" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="21" cy="8.5" r="2" fill="#38bdf8" />
+          </svg>
+          <div class="brand-text">
+            <h1 class="brand-title">Qwen4-35B-A3B</h1>
+            <span class="brand-sub mono">Dual RTX 3060 · sm_86 · 256K Native Multimodal</span>
+          </div>
+        </div>
+
+        <nav aria-label="Console views" class="tabs-nav">
+          <div role="tablist" focusgroup="tablist nomemory" aria-label="Console panels" class="tablist" id="main-tablist">
+            <button
+              type="button"
+              role="tab"
+              id="tab-telemetry"
+              aria-selected="true"
+              tabindex="0"
+              focusgroupstart
+              data-panel="panel-telemetry"
+              class="tab-btn"
+            >
+              <span class="tab-icon" aria-hidden="true">▤</span>
+              <span>Telemetry &amp; Hardware</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-playground"
+              aria-selected="false"
+              tabindex="-1"
+              data-panel="panel-playground"
+              class="tab-btn"
+            >
+              <span class="tab-icon" aria-hidden="true">⌘</span>
+              <span>Playground &amp; Benchmark</span>
+            </button>
+          </div>
+        </nav>
+
+        <div class="topbar-controls">
+          <div class="profile-switch" role="group" aria-label="Active precision profile">
+            <button
+              type="button"
+              id="btn-profile-speed"
+              class="profile-btn"
+              aria-pressed="true"
+              data-profile="speed"
+            >
+              <span class="profile-label">SPEED</span>
+              <span class="profile-spec mono">W4 · FP4 KV</span>
+            </button>
+            <button
+              type="button"
+              id="btn-profile-fidelity"
+              class="profile-btn"
+              aria-pressed="false"
+              data-profile="fidelity"
+            >
+              <span class="profile-label">FIDELITY</span>
+              <span class="profile-spec mono">W8 · FP8 KV</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            id="conn-status-pill"
+            class="conn-pill conn-reconnecting mono"
+            aria-label="Telemetry connection status. Activate to reconnect or toggle demo preview."
+          >
+            <span class="conn-glyph" id="conn-glyph" aria-hidden="true">↻</span>
+            <span id="conn-label">RECONNECTING</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-content" tabindex="-1" class="workspace">
+      <div
+        id="panel-telemetry"
+        role="tabpanel"
+        aria-labelledby="tab-telemetry"
+        class="tab-panel"
+      >
+        <div class="panel-inner" id="telemetry-mount"></div>
+      </div>
+
+      <div
+        id="panel-playground"
+        role="tabpanel"
+        aria-labelledby="tab-playground"
+        hidden="until-found"
+        class="tab-panel"
+      >
+        <div class="panel-inner playground-layout">
+          <section
+            class="panel playground-chat-card"
+            id="playground-chat-mount"
+            aria-label="Multimodal chat console"
+          ></section>
+          <aside class="playground-rail" aria-label="Generation parameters and benchmark runner">
+            <section class="panel controls-card" id="playground-controls-mount" aria-label="Generation controls"></section>
+            <section class="panel bench-card" id="playground-bench-mount" aria-label="Built-in benchmark runner"></section>
+          </aside>
+        </div>
+      </div>
+    </main>
+
+    <div id="live-announcer" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
+  </body>
+</html>
