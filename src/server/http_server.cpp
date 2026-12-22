@@ -113,7 +113,7 @@ void send_error_json(int fd, int code, const std::string& msg) {
   JsonValue err = JsonValue::object();
   JsonValue inner = JsonValue::object();
   inner["message"] = msg;
-  inner["type"] = "server_error";
+  inner["type"] = (code >= 400 && code < 500) ? "invalid_request_error" : "server_error";
   err["error"] = std::move(inner);
   send_json(fd, code, err);
 }
@@ -690,6 +690,18 @@ struct ServerContext {
       send_error_json(cfd, 400, "Chat template encoding error: " + est.message);
       return;
     }
+
+    const uint32_t max_ctx = runner->runtime_config().max_context;
+    if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
+      send_error_json(cfd, 400,
+                      "Prompt length (" + std::to_string(greq.prompt_tokens.size()) +
+                          " tokens) exceeds max_context (" + std::to_string(max_ctx) +
+                          "); at least 1 token of generation headroom is required");
+      return;
+    }
+    const uint32_t max_allowed_new =
+        max_ctx - static_cast<uint32_t>(greq.prompt_tokens.size());
+    greq.max_new_tokens = std::min<uint32_t>(greq.max_new_tokens, max_allowed_new);
 
     if (!runner->is_ready()) {
       send_error_json(cfd, 503,

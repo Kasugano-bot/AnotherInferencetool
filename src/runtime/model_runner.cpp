@@ -3257,11 +3257,17 @@ Status ModelRunner::switch_profile(Profile new_profile,
 
 Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& on_token) {
   if (!impl_) return Status::error("ModelRunner not initialized");
-  if (!impl_->ready) {
-    return Status::error("ModelRunner is in standby mode (no .q4pack weights loaded)");
-  }
   if (req.prompt_tokens.empty()) {
     return Status::error("GenerationRequest prompt_tokens is empty");
+  }
+  if (req.prompt_tokens.size() >= impl_->rt_cfg.max_context) {
+    return Status::error("Prompt length (" + std::to_string(req.prompt_tokens.size()) +
+                         " tokens) exceeds max_context (" +
+                         std::to_string(impl_->rt_cfg.max_context) +
+                         "); at least 1 token of generation headroom is required");
+  }
+  if (!impl_->ready) {
+    return Status::error("ModelRunner is in standby mode (no .q4pack weights loaded)");
   }
 
   impl_->queued_requests.fetch_add(1);
@@ -3401,46 +3407,53 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
   }
 
   // 4. Chunked Prefill (chunk = 2048 -> zero HBM OOM even at 256K!)
-  for (int32_t pos = prefix_hit_tokens; pos < prompt_len; pos += chunk_sz) {
-    const int32_t cur_len = std::min<int32_t>(chunk_sz, prompt_len - pos);
-    const bool is_last_chunk = (pos + cur_len == prompt_len);
+  //    When caching a prefix snapshot, split right before the final prompt token (`prompt_len - 1`)
+  //    so BOTH exact-repeat single-turn retries (`len == P`) AND multi-turn follow-ups (`len > P`)
+  //    hit `P - 1` cached tokens with 100% bit-exact DeltaNet + PLE + QSA + MTP state!
+  auto run_prefill_range = [&](int32_t range_start, int32_t range_end, int32_t mtp_end,
+                               bool need_final_logits, bool need_final_h39) -> Status {
+    for (int32_t pos = range_start; pos < range_end; pos += chunk_sz) {
+      const int32_t cur_len = std::min<int32_t>(chunk_sz, range_end - pos);
+      const bool is_last_chunk = (pos + cur_len == range_end);
 
-    std::vector<int32_t> chunk_pos(static_cast<size_t>(cur_len) * 3ULL);
-    for (int d = 0; d < 3; ++d) {
-      std::memcpy(chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
-                  prompt_pos_3xT.data() + static_cast<size_t>(d) * static_cast<size_t>(prompt_len) +
-                      static_cast<size_t>(pos),
-                  static_cast<size_t>(cur_len) * sizeof(int32_t));
-    }
+      std::vector<int32_t> chunk_pos(static_cast<size_t>(cur_len) * 3ULL);
+      for (int d = 0; d < 3; ++d) {
+        std::memcpy(chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
+                    prompt_pos_3xT.data() +
+                        static_cast<size_t>(d) * static_cast<size_t>(prompt_len) +
+                        static_cast<size_t>(pos),
+                    static_cast<size_t>(cur_len) * sizeof(int32_t));
+      }
 
-    TensorView step_logits[2];
-    if (is_last_chunk) {
-      step_logits[0] = d_logits[0].slice_dim0(0, 1);
-      step_logits[1] = d_logits[1].slice_dim0(0, 1);
-    }
+      TensorView step_logits[2];
+      if (need_final_logits && is_last_chunk) {
+        step_logits[0] = d_logits[0].slice_dim0(0, 1);
+        step_logits[1] = d_logits[1].slice_dim0(0, 1);
+      }
 
-    // When MTP is active, capture full chunk H_39 to also prefill mtp.layers.0 QSA cache!
-    ArenaScope chunk_h_scope0(impl_->gpus[0].arena);
-    ArenaScope chunk_h_scope1(impl_->gpus[1].arena);
-    TensorView chunk_h39[2];
-    if (use_mtp) {
-      chunk_h39[0] = impl_->gpus[0].arena.alloc_tensor({cur_len, impl_->model_cfg.hc_stream_dim()},
-                                                       DType::BF16);
-      chunk_h39[1] = impl_->gpus[1].arena.alloc_tensor({cur_len, impl_->model_cfg.hc_stream_dim()},
-                                                       DType::BF16);
-    }
+      const int32_t mtp_n =
+          use_mtp ? std::max<int32_t>(0, std::min<int32_t>(cur_len, mtp_end - pos)) : 0;
 
-    TensorView no_h39[2];
-    Status st = impl_->forward_40_layers(
-        context.data(), prompt_len, pos, cur_len, chunk_pos.data(), /*is_prefill=*/true,
-        step_logits, use_mtp ? chunk_h39 : (is_last_chunk ? d_h39 : no_h39),
-        h_vis_embeddings.empty() ? nullptr : &h_vis_embeddings,
-        h_vis_embeddings.empty() ? nullptr : &vis_cursor);
-    if (!st) return st;
+      // When MTP needs per-token hidden states in this chunk, capture full chunk H_39!
+      ArenaScope chunk_h_scope0(impl_->gpus[0].arena);
+      ArenaScope chunk_h_scope1(impl_->gpus[1].arena);
+      TensorView chunk_h39[2];
+      if (mtp_n > 0) {
+        chunk_h39[0] = impl_->gpus[0].arena.alloc_tensor(
+            {cur_len, impl_->model_cfg.hc_stream_dim()}, DType::BF16);
+        chunk_h39[1] = impl_->gpus[1].arena.alloc_tensor(
+            {cur_len, impl_->model_cfg.hc_stream_dim()}, DType::BF16);
+      }
 
-    if (use_mtp) {
-      // Prefill MTP QSA cache for positions [pos .. min(pos+cur_len, prompt_len-1)) using next tokens
-      const int32_t mtp_n = std::min<int32_t>(cur_len, (prompt_len - 1) - pos);
+      TensorView no_h39[2];
+      TensorView* h39_target =
+          (mtp_n > 0) ? chunk_h39 : ((need_final_h39 && is_last_chunk) ? d_h39 : no_h39);
+      Status st = impl_->forward_40_layers(
+          context.data(), prompt_len, pos, cur_len, chunk_pos.data(), /*is_prefill=*/true,
+          step_logits, h39_target, h_vis_embeddings.empty() ? nullptr : &h_vis_embeddings,
+          h_vis_embeddings.empty() ? nullptr : &vis_cursor);
+      if (!st) return st;
+
       if (mtp_n > 0) {
         TensorView mtp_h_in[2] = {chunk_h39[0].slice_dim0(0, mtp_n),
                                   chunk_h39[1].slice_dim0(0, mtp_n)};
@@ -3455,32 +3468,66 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
             h_vis_embeddings.empty() ? nullptr : &h_vis_embeddings,
             h_vis_embeddings.empty() ? nullptr : &mtp_vis_cursor);
         if (!st) return st;
-      }
-      if (is_last_chunk) {
-        impl_->run_dual_gpu([&](int g) -> Status {
-          TensorView last_h = chunk_h39[g].slice_dim0(cur_len - 1, 1);
-          return cuda_memcpy_async(d_h39[g].data, last_h.data, last_h.nbytes(),
-                                   MemorySpace::Device, MemorySpace::Device,
-                                   impl_->gpus[static_cast<size_t>(g)].compute_stream.native_handle());
-        });
+        if (need_final_h39 && is_last_chunk) {
+          st = impl_->run_dual_gpu([&](int g) -> Status {
+            TensorView last_h = chunk_h39[g].slice_dim0(cur_len - 1, 1);
+            return cuda_memcpy_async(
+                d_h39[g].data, last_h.data, last_h.nbytes(), MemorySpace::Device,
+                MemorySpace::Device,
+                impl_->gpus[static_cast<size_t>(g)].compute_stream.native_handle());
+          });
+          if (!st) return st;
+        }
       }
     }
-  }
+    return Status::ok();
+  };
 
-  // Persist complete prefix snapshot (DeltaNet + PLE conv + last H_39 + QSA KV/Indexer) into Radix Cache!
-  // In tiered KV mode, only snapshot prefixes that fit entirely within hot GPU slots.
+  // Persist complete prefix snapshot at `snapshot_len = prompt_len - 1` (DeltaNet + PLE conv +
+  // boundary H_39 + QSA KV/Indexer) into Radix Cache. In tiered KV mode, only snapshot prefixes
+  // that fit entirely within hot GPU slots.
+  const int32_t snapshot_len = prompt_len - 1;
   const bool is_tiered_kv =
       (impl_->rt_cfg.kv_mode == KvMode::Fp8Tiered || impl_->rt_cfg.kv_mode == KvMode::Bf16Tiered);
-  const int32_t prompt_blks =
-      (prompt_len + std::max<int32_t>(1, impl_->model_cfg.qsa_block_size) - 1) /
-      std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
-  if (impl_->rt_cfg.enable_radix_cache && prompt_len >= 256 && prefix_hit_tokens < prompt_len &&
-      h_vis_embeddings.empty() && (!is_tiered_kv || prompt_blks <= impl_->gpus[0].qsa_gpu_slots)) {
+  const int32_t snap_blk_sz = std::max<int32_t>(1, impl_->model_cfg.qsa_block_size);
+  const int32_t snap_blks = (snapshot_len + snap_blk_sz - 1) / snap_blk_sz;
+  const bool should_snapshot_radix =
+      (impl_->rt_cfg.enable_radix_cache && prompt_len >= 64 &&
+       prefix_hit_tokens < snapshot_len && h_vis_embeddings.empty() &&
+       (!is_tiered_kv || snap_blks <= impl_->gpus[0].qsa_gpu_slots));
+
+  if (should_snapshot_radix) {
+    // Phase 4a: Prefill [prefix_hit_tokens .. prompt_len - 1) & persist snapshot at `prompt_len - 1`
+    Status st = run_prefill_range(prefix_hit_tokens, snapshot_len, snapshot_len - 1,
+                                  /*need_final_logits=*/false, /*need_final_h39=*/true);
+    if (!st) return st;
+
     std::vector<uint8_t> dn_ple_buf;
     std::vector<uint8_t> qsa_buf;
-    impl_->pack_radix_snapshot(prompt_len, d_h39, dn_ple_buf, qsa_buf);
-    impl_->radix_cache.insert_snapshot(req.prompt_tokens.data(), prompt_len, dn_ple_buf.data(),
+    impl_->pack_radix_snapshot(snapshot_len, d_h39, dn_ple_buf, qsa_buf);
+    impl_->radix_cache.insert_snapshot(req.prompt_tokens.data(), snapshot_len, dn_ple_buf.data(),
                                        dn_ple_buf.size(), qsa_buf.data(), qsa_buf.size());
+
+    // Fill MTP boundary position (snapshot_len - 1) using H_39[snapshot_len - 1] paired with
+    // context[snapshot_len], matching the exact state produced on subsequent Radix cache hits!
+    if (use_mtp && snapshot_len > 0) {
+      const int32_t bpos = snapshot_len - 1;
+      const int32_t bpos3[3] = {
+          prompt_pos_3xT[static_cast<size_t>(bpos)],
+          prompt_pos_3xT[static_cast<size_t>(prompt_len + bpos)],
+          prompt_pos_3xT[static_cast<size_t>(2 * prompt_len + bpos)]};
+      st = impl_->prefill_mtp_layer_chunk(context.data() + snapshot_len, bpos, 1, bpos3, d_h39);
+      if (!st) return st;
+    }
+
+    // Phase 4b: Execute the final 1 prompt token [prompt_len - 1] to obtain exact logits & H_39
+    st = run_prefill_range(snapshot_len, prompt_len, snapshot_len,
+                           /*need_final_logits=*/true, /*need_final_h39=*/true);
+    if (!st) return st;
+  } else {
+    Status st = run_prefill_range(prefix_hit_tokens, prompt_len, prompt_len - 1,
+                                  /*need_final_logits=*/true, /*need_final_h39=*/true);
+    if (!st) return st;
   }
 
   // Sample first output token
@@ -3564,7 +3611,8 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
   context.push_back(first_tok);
   ++generated_count;
   impl_->req_timing.generated_tokens = generated_count;
-  const bool first_stop = is_stop_token(first_tok) || generated_count >= req.max_new_tokens;
+  const bool first_stop = is_stop_token(first_tok) || generated_count >= req.max_new_tokens ||
+                          context.size() >= impl_->rt_cfg.max_context;
   if (!emit_token(first_tok, first_stop, is_stop_token(first_tok) ? "stop" : "length") ||
       first_stop) {
     return Status::ok();
@@ -3586,11 +3634,15 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
   mtp_sync_toks.reserve(8);
 
   while (generated_count < req.max_new_tokens &&
-         context.size() + 5 < impl_->rt_cfg.max_context) {
+         context.size() < impl_->rt_cfg.max_context) {
     const uint32_t rem_tokens = req.max_new_tokens - generated_count;
+    const uint32_t ctx_rem =
+        impl_->rt_cfg.max_context - static_cast<uint32_t>(context.size());
+    const uint32_t max_step_tokens = std::min<uint32_t>(rem_tokens, ctx_rem);
     const uint32_t k_mtp =
-        (use_mtp && rem_tokens > 1) ? std::min<uint32_t>(impl_->mtp.active_steps(), rem_tokens - 1)
-                                    : 0U;
+        (use_mtp && max_step_tokens > 1)
+            ? std::min<uint32_t>(impl_->mtp.active_steps(), max_step_tokens - 1)
+            : 0U;
     const int32_t step_start_pos = static_cast<int32_t>(context.size()) - 1;
     const int32_t mtp_start_pos = step_start_pos - 1;
 
@@ -3743,7 +3795,8 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
                                                     decode_loop_t0)
               .count();
-      const bool stop_now = is_stop_token(tok) || generated_count >= req.max_new_tokens;
+      const bool stop_now = is_stop_token(tok) || generated_count >= req.max_new_tokens ||
+                            context.size() >= impl_->rt_cfg.max_context;
       if (!emit_token(tok, stop_now, is_stop_token(tok) ? "stop" : "length") || stop_now) {
         return Status::ok();
       }
@@ -3842,7 +3895,12 @@ Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& 
   greq.request_id = out.run_id;
   greq.max_new_tokens = std::max<uint32_t>(1, req.gen_len);
   greq.sampling.temperature = 0.0f;
-  const uint32_t plen = std::clamp<uint32_t>(req.prompt_len, 32, impl_->rt_cfg.max_context - 64);
+  const uint32_t max_bench_plen =
+      (impl_->rt_cfg.max_context > 64)
+          ? (impl_->rt_cfg.max_context - 64)
+          : std::max<uint32_t>(1U, impl_->rt_cfg.max_context - 1U);
+  const uint32_t min_bench_plen = std::min<uint32_t>(32U, max_bench_plen);
+  const uint32_t plen = std::clamp<uint32_t>(req.prompt_len, min_bench_plen, max_bench_plen);
 
   // Real deterministic needle passkey for needle_256k recall verification
   const std::vector<int32_t> needle_passkey = {19, 22, 16, 24, 18, 21};  // "471936" digit tokens

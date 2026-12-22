@@ -471,8 +471,63 @@ void test_radix_prefix_cache() {
     recovered.shutdown();
   }
 
+  // Verify exact-repeat single-turn (`prompt_len - 1` snapshot) + multi-turn + legacy edge-split!
+  {
+    ait::RuntimeConfig rt_exact = rt;
+    rt_exact.radix_ram_bytes = 64ULL * 1024 * 1024;
+    ait::host::RadixPrefixCache cache;
+    CHECK(cache.init(mc, rt_exact).is_ok());
+
+    std::vector<int32_t> prompt(300);
+    for (int32_t i = 0; i < 300; ++i) prompt[static_cast<size_t>(i)] = 1000 + i;
+    std::vector<uint8_t> dn_snap(512, 0x55), qsa_snap(128, 0x66);
+
+    // 1. Insert snapshot at `prompt_len - 1` (exact ModelRunner::generate() behavior)
+    const int32_t snap_len = static_cast<int32_t>(prompt.size()) - 1;
+    CHECK(cache.insert_snapshot(prompt.data(), snap_len, dn_snap.data(), dn_snap.size(),
+                                qsa_snap.data(), qsa_snap.size())
+              .is_ok());
+
+    // 2. Identical single-turn retry: lookup(prompt, prompt_len - 1) MUST hit `prompt_len - 1`!
+    auto m_repeat = cache.lookup(prompt.data(), static_cast<int32_t>(prompt.size()) - 1);
+    CHECK(m_repeat.snapshot_id != 0 && m_repeat.matched_tokens == snap_len);
+    std::vector<uint8_t> out_dn(512, 0), out_qsa(128, 0);
+    CHECK(cache.restore_snapshot(m_repeat.snapshot_id, out_dn.data(), out_dn.size(),
+                                 out_qsa.data(), out_qsa.size())
+              .is_ok());
+    CHECK(out_dn == dn_snap && out_qsa == qsa_snap);
+
+    // 3. Multi-turn follow-up sharing the same prompt prefix ALSO hits `prompt_len - 1`!
+    std::vector<int32_t> follow = prompt;
+    follow.push_back(9001);
+    follow.push_back(9002);
+    auto m_follow = cache.lookup(follow.data(), static_cast<int32_t>(follow.size()) - 1);
+    CHECK(m_follow.snapshot_id == m_repeat.snapshot_id && m_follow.matched_tokens == snap_len);
+
+    // 4. Legacy longer snapshot edge (`len = 300`) split cleanly when inserting `len = 299`!
+    std::vector<int32_t> legacy(300);
+    for (int32_t i = 0; i < 300; ++i) legacy[static_cast<size_t>(i)] = 5000 + i;
+    std::vector<uint8_t> dn_leg(512, 0x77), qsa_leg(128, 0x88);
+    CHECK(cache.insert_snapshot(legacy.data(), 300, dn_leg.data(), dn_leg.size(),
+                                qsa_leg.data(), qsa_leg.size())
+              .is_ok());
+    // Before inserting 299, exact-repeat lookup(legacy, 299) misses:
+    CHECK(cache.lookup(legacy.data(), 299).matched_tokens == 0);
+    // After inserting 299 (splits existing 300-edge cleanly), BOTH 299 exact-repeat AND 300 follow-up hit!
+    CHECK(cache.insert_snapshot(legacy.data(), 299, dn_snap.data(), dn_snap.size(),
+                                qsa_snap.data(), qsa_snap.size())
+              .is_ok());
+    auto m_leg_rep = cache.lookup(legacy.data(), 299);
+    CHECK(m_leg_rep.snapshot_id != 0 && m_leg_rep.matched_tokens == 299);
+    std::vector<int32_t> leg_follow = legacy;
+    leg_follow.push_back(9999);
+    auto m_leg_ext = cache.lookup(leg_follow.data(), 300);
+    CHECK(m_leg_ext.snapshot_id != 0 && m_leg_ext.matched_tokens == 300);
+    cache.shutdown();
+  }
+
   std::filesystem::remove_all(dir);
-  std::cout << "[PASS] RadixPrefixCache (trie split + L1->L2 NVMe eviction + restart recovery)\n";
+  std::cout << "[PASS] RadixPrefixCache (trie split + exact-repeat P-1 + L1->L2 NVMe eviction + recovery)\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -655,6 +710,7 @@ void test_telemetry_and_http_server() {
   ait::RuntimeConfig cfg;
   cfg.host = "127.0.0.1";
   cfg.port = static_cast<uint16_t>(18080 + (::getpid() % 1000));
+  cfg.max_context = 64;
   cfg.telemetry_interval_ms = 100;
   const std::string static_dir = "/tmp/ait_test_webui_" + std::to_string(::getpid());
   std::filesystem::remove_all(static_dir);
@@ -757,6 +813,53 @@ void test_telemetry_and_http_server() {
     std::string r_trav =
         http_get_local(cfg.port, "GET /../etc/passwd HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r_trav.find("404 Not Found") != std::string::npos);
+  }
+  // 8. POST /v1/chat/completions context length guard (`prompt_tokens >= max_context`) -> HTTP 400!
+  {
+    std::string long_msg;
+    for (int i = 0; i < 120; ++i) long_msg += "overflowword" + std::to_string(i) + " ";
+    for (bool stream_flag : {false, true}) {
+      ait::JsonValue body = ait::JsonValue::object();
+      body["model"] = "Qwen/Qwen4-35B-A3B";
+      body["stream"] = stream_flag;
+      body["max_tokens"] = 8;
+      ait::JsonValue msgs = ait::JsonValue::array();
+      ait::JsonValue u = ait::JsonValue::object();
+      u["role"] = "user";
+      u["content"] = long_msg;
+      msgs.push_back(std::move(u));
+      body["messages"] = std::move(msgs);
+      const std::string body_str = body.dump();
+      std::string req = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                        "Content-Type: application/json\r\nContent-Length: " +
+                        std::to_string(body_str.size()) + "\r\n\r\n" + body_str;
+      std::string r = http_get_local(cfg.port, req);
+      CHECK(r.find("400 Bad Request") != std::string::npos);
+      const size_t pos = r.find("\r\n\r\n");
+      CHECK(pos != std::string::npos);
+      ait::JsonValue ej;
+      std::string perr;
+      CHECK(ait::parse_json(r.substr(pos + 4), ej, perr));
+      CHECK(ej.contains("error"));
+      const auto* err_obj = ej.find("error");
+      CHECK(err_obj && err_obj->contains("message") && err_obj->contains("type"));
+      CHECK(err_obj->find("type")->as_string() == "invalid_request_error");
+      CHECK(err_obj->find("message")->as_string().find("max_context") != std::string::npos);
+    }
+  }
+  // 9. ModelRunner::generate() direct defense-in-depth guard (`prompt_tokens >= max_context`)
+  {
+    ait::runtime::GenerationRequest greq_eq;
+    greq_eq.prompt_tokens.assign(cfg.max_context, 42);
+    auto st_eq = runner.generate(greq_eq, {});
+    CHECK(!st_eq);
+    CHECK(st_eq.message.find("max_context") != std::string::npos);
+
+    ait::runtime::GenerationRequest greq_over;
+    greq_over.prompt_tokens.assign(cfg.max_context + 16, 42);
+    auto st_over = runner.generate(greq_over, {});
+    CHECK(!st_over);
+    CHECK(st_over.message.find("max_context") != std::string::npos);
   }
 
   // Stop server cleanly via SIGINT
