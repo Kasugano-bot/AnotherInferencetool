@@ -1,0 +1,122 @@
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "ait/comm.h"
+#include "ait/config.h"
+#include "ait/host.h"
+#include "ait/kernels.h"
+#include "ait/pack_format.h"
+#include "ait/tensor.h"
+
+namespace ait::runtime {
+
+struct GenerationRequest {
+  std::string request_id;
+  std::vector<int32_t> prompt_tokens;
+  std::vector<host::MediaInput> media_inputs;
+  kernels::ops::SamplingParams sampling;
+  uint32_t max_new_tokens = 2048;
+  std::vector<int32_t> stop_token_ids;
+  bool stream = true;
+};
+
+struct StreamedToken {
+  int32_t token_id = 0;
+  bool is_finished = false;
+  std::string finish_reason;  // "stop" | "length" | "tool_calls"
+  double ttft_ms = 0.0;
+  double decode_tps = 0.0;
+  double raw_tps_no_mtp = 0.0;
+  double mtp_accept_rate = 0.0;
+  uint32_t prefix_cache_hit_tokens = 0;
+  double qsa_hot_hit_rate = 1.0;
+  double vit_encode_ms = 0.0;
+};
+
+using TokenCallback = std::function<bool(const StreamedToken& tok)>;
+
+// Streams lossless BF16 27-layer Vision Tower weights from Tier-1 Pinned RAM into
+// GPU0/GPU1 shared DeviceArena (mutually exclusive with Prefill) and releases immediately.
+class VisionStreamer {
+ public:
+  VisionStreamer();
+  ~VisionStreamer();
+  VisionStreamer(const VisionStreamer&) = delete;
+  VisionStreamer& operator=(const VisionStreamer&) = delete;
+
+  Status init(const ModelConfig& model_cfg,
+              const PackLoader& pack,
+              PinnedHostPool& pinned_pool);
+  void shutdown();
+
+  // Encodes prepared image/video patches using DP=2 (multi-frame/video) or TP=2 (single large image).
+  // Allocates temporary weights & activations inside gpu_arenas[0..1] via ArenaScope (0 resident VRAM).
+  Status encode(const host::PreparedVisionBatch& batch,
+                DeviceArena* gpu_arenas[2],
+                CudaStream* streams[2],
+                comm::DualGpuComm& comm,
+                TensorView& out_llm_embeddings_gpu0,
+                TensorView& out_llm_embeddings_gpu1,
+                double& out_encode_ms,
+                double& out_stream_h2d_ms);
+
+  uint64_t pinned_ram_bytes() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// Native Multi-Token Prediction (MTP) speculative draft & verify coordinator (K=0..4).
+class MtpScheduler {
+ public:
+  MtpScheduler();
+  ~MtpScheduler();
+
+  Status init(const ModelConfig& model_cfg, const RuntimeConfig& rt_cfg);
+  uint32_t active_steps() const;
+  void record_acceptance(uint32_t proposed, uint32_t accepted);
+  double acceptance_rate() const;
+  double avg_accepted_tokens() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+// End-to-end Dual RTX 3060 Qwen4-35B-A3B inference engine coordinator.
+class ModelRunner {
+ public:
+  ModelRunner();
+  ~ModelRunner();
+  ModelRunner(const ModelRunner&) = delete;
+  ModelRunner& operator=(const ModelRunner&) = delete;
+
+  Status init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* telemetry = nullptr);
+  void shutdown();
+
+  // Hot-swap dense_w4_gpu{0,1}.bin <-> dense_w8_gpu{0,1}.bin without reloading MoE experts.
+  Status switch_profile(Profile new_profile,
+                        KvMode new_kv_mode,
+                        EngramMode new_engram_mode,
+                        uint32_t new_mtp_steps,
+                        double& reload_ms);
+
+  Status generate(const GenerationRequest& req, const TokenCallback& on_token);
+  Status run_benchmark(const BenchmarkRequest& req, BenchmarkResult& out);
+
+  const ModelConfig& model_config() const;
+  const RuntimeConfig& runtime_config() const;
+  bool is_ready() const;
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ait::runtime
