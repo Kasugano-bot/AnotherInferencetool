@@ -1295,10 +1295,18 @@ struct ModelRunner::Impl {
         st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws,
                                              ws_bytes, cs);
         if (!st) return st;
-        st = comm.all_gather_bf16(dev.device_id, d_local_logits.data, d_logits_out[g].data,
-                                  static_cast<size_t>(out_rows) * static_cast<size_t>(local_vocab),
-                                  cs);
-        if (!st) return st;
+        // AllGather per row so multi-token MTP verification logits remain row-major [out_rows, V]!
+        const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
+        const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
+        for (int32_t r = 0; r < out_rows; ++r) {
+          const uint8_t* src_row =
+              static_cast<const uint8_t*>(d_local_logits.data) + static_cast<size_t>(r) * local_row_bytes;
+          uint8_t* dst_row =
+              static_cast<uint8_t*>(d_logits_out[g].data) + static_cast<size_t>(r) * full_row_bytes;
+          st = comm.all_gather_bf16(dev.device_id, src_row, dst_row,
+                                    static_cast<size_t>(local_vocab), cs);
+          if (!st) return st;
+        }
       }
 
       return dev.compute_stream.synchronize();
