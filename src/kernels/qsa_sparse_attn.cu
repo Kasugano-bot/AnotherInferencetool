@@ -32,6 +32,7 @@ __global__ void qsa_indexer_compress_blocks_kernel(
     const void* __restrict__ pos_ids,                 // [3, num_tokens]
     const int32_t* __restrict__ tail_start_pos,       // [3]
     const int32_t* __restrict__ d_start_pos,          // optional device int32[1] for CUDA Graph
+    const int32_t* __restrict__ idx_block_table,      // optional [max_blocks] logical->phys map
     uint8_t* __restrict__ indexer_k_fp8,              // [max_blocks, 128]
     __half* __restrict__ indexer_k_scales,            // [max_blocks]
     int32_t num_tokens,
@@ -52,7 +53,9 @@ __global__ void qsa_indexer_compress_blocks_kernel(
   const int32_t d = threadIdx.x;
   if (d >= head_dim) return;
 
-  const int32_t blk_id = first_blk_id + b_local;
+  const int32_t logical_blk_id = first_blk_id + b_local;
+  const int32_t blk_id = (idx_block_table != nullptr) ? idx_block_table[logical_blk_id] : logical_blk_id;
+  if (blk_id < 0) return;
 
   // 1. FP32 mean over block_size (4) tokens -> cast to BF16 (matching HF keys.float().mean(dim=2).to(bf16))
   float sum = 0.0f;
@@ -309,6 +312,7 @@ __global__ void qsa_kv_append_kernel(
 // Standalone helper when qsa_kv_append is called directly without qsa_indexer_compress_k_bf16
 __global__ void qsa_append_precompressed_indexer_kernel(
     const __nv_bfloat16* __restrict__ idx_k_bf16,  // [num_blocks, 128]
+    const int32_t* __restrict__ idx_block_table,   // optional [max_blocks]
     uint8_t* __restrict__ indexer_k_fp8,
     __half* __restrict__ indexer_k_scales,
     int32_t first_blk,
@@ -317,10 +321,12 @@ __global__ void qsa_append_precompressed_indexer_kernel(
   const int32_t b = blockIdx.x;
   const int32_t d = threadIdx.x;
   if (b >= num_blocks || d >= head_dim) return;
+  const int32_t logical_blk = first_blk + b;
+  const int32_t blk_id = (idx_block_table != nullptr) ? idx_block_table[logical_blk] : logical_blk;
+  if (blk_id < 0) return;
   float v = bf16_to_f32(idx_k_bf16[static_cast<int64_t>(b) * head_dim + d]);
   float amax = block_reduce_max<128>(fabsf(v));
   float scale = fmaxf(amax / 448.0f, 1e-12f);
-  int32_t blk_id = first_blk + b;
   if (d == 0) indexer_k_scales[blk_id] = f32_to_f16(scale);
   indexer_k_fp8[static_cast<int64_t>(blk_id) * head_dim + d] = f32_to_fp8_e4m3_u8(v / scale);
 }
@@ -376,11 +382,12 @@ __device__ __forceinline__ float score_one_block_8lanes(
 // Supports CUDA Graph dynamic *d_seq_len + early-exits when num_complete <= K_sel!
 // score_stride is ALWAYS a multiple of 4 floats (16-byte aligned for float4 Radix Top-K!).
 __global__ void qsa_indexer_score_decode_kernel(
-    const __nv_bfloat16* __restrict__ idx_q,  // [num_q, 4, 128]
-    const uint8_t* __restrict__ k_fp8,        // [max_blocks, 128]
-    const __half* __restrict__ k_scales,      // [max_blocks]
-    const int32_t* __restrict__ d_seq_len,    // optional device int32[1]
-    float* __restrict__ scores_out,           // [num_q, score_stride]
+    const __nv_bfloat16* __restrict__ idx_q,        // [num_q, 4, 128]
+    const uint8_t* __restrict__ k_fp8,              // [max_blocks, 128]
+    const __half* __restrict__ k_scales,            // [max_blocks]
+    const int32_t* __restrict__ idx_block_table,    // optional [max_blocks] logical->phys
+    const int32_t* __restrict__ d_seq_len,          // optional device int32[1]
+    float* __restrict__ scores_out,                 // [num_q, score_stride]
     int32_t num_q,
     int32_t host_seq_len,
     int32_t block_size,
@@ -418,8 +425,13 @@ __global__ void qsa_indexer_score_decode_kernel(
 
   float* row_scores = scores_out + static_cast<int64_t>(q_idx) * score_stride;
   for (int32_t g = global_grp; g < num_complete; g += stride) {
+    const int32_t pg = (idx_block_table != nullptr) ? __ldg(&idx_block_table[g]) : g;
+    if (pg < 0) {
+      if (sub_lane == 0) row_scores[g] = -INFINITY;
+      continue;
+    }
     // 16 lanes x 8 bytes = 128 bytes contiguous coalesced cache line!
-    uint2 kv = __ldg(reinterpret_cast<const uint2*>(k_fp8 + static_cast<int64_t>(g) * 128 + base));
+    uint2 kv = __ldg(reinterpret_cast<const uint2*>(k_fp8 + static_cast<int64_t>(pg) * 128 + base));
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -436,7 +448,7 @@ __global__ void qsa_indexer_score_decode_kernel(
       d3 += __shfl_xor_sync(lane_mask, d3, off);
     }
     if (sub_lane == 0) {
-      float sc = f16_to_f32(__ldg(&k_scales[g]));
+      float sc = f16_to_f32(__ldg(&k_scales[pg]));
       row_scores[g] = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) *
                       sc * 0.08838834764831845f;
     }
@@ -445,9 +457,10 @@ __global__ void qsa_indexer_score_decode_kernel(
 
 // Prefill Tensor Core Indexer helpers (shared-K cuBLAS FP16 GEMM -> 50x-150x faster at 5.6K..256K!)
 __global__ void dequant_idx_k_fp8_to_f16_kernel(
-    const uint8_t* __restrict__ k_fp8,      // [max_blocks, 128]
-    const __half* __restrict__ k_scales,    // [max_blocks]
-    __half* __restrict__ k_tile_f16,        // [num_blocks, 128]
+    const uint8_t* __restrict__ k_fp8,            // [max_blocks, 128]
+    const __half* __restrict__ k_scales,          // [max_blocks]
+    const int32_t* __restrict__ idx_block_table,  // optional [max_blocks] logical->phys
+    __half* __restrict__ k_tile_f16,              // [num_blocks, 128]
     int32_t g_start,
     int32_t num_blocks) {
   __shared__ float s_fp8_lut[256];
@@ -459,7 +472,13 @@ __global__ void dequant_idx_k_fp8_to_f16_kernel(
   const int32_t sub = threadIdx.x & 15;         // 8 dims per lane
   if (lb >= num_blocks) return;
 
-  const int32_t g = g_start + lb;
+  const int32_t logical_g = g_start + lb;
+  const int32_t g = (idx_block_table != nullptr) ? __ldg(&idx_block_table[logical_g]) : logical_g;
+  if (g < 0) {
+    uint4 zero_h = make_uint4(0u, 0u, 0u, 0u);
+    *reinterpret_cast<uint4*>(k_tile_f16 + static_cast<int64_t>(lb) * 128 + sub * 8) = zero_h;
+    return;
+  }
   const float sc = f16_to_f32(__ldg(&k_scales[g]));
   const uint2 kv = __ldg(reinterpret_cast<const uint2*>(k_fp8 + static_cast<int64_t>(g) * 128 + sub * 8));
   uint4 out_h;
@@ -725,13 +744,14 @@ __global__ void qsa_indexer_radix_topk_kernel(
 // Prefill Fused Tiled Top-512 Kernel (num_q > 16): ZERO HBM score matrix materialized!
 // 1 CTA (256 threads) per query keeps exact running Top-512 in SMEM (~12 KiB) via parallel bitonic merge!
 __global__ void qsa_indexer_prefill_fused_topk_kernel(
-    const __nv_bfloat16* __restrict__ idx_q,  // [num_q, 4, 128]
-    const uint8_t* __restrict__ k_fp8,        // [max_blocks, 128]
-    const __half* __restrict__ k_scales,      // [max_blocks]
-    const int32_t* __restrict__ block_table,  // optional [max_blocks]
-    int32_t* __restrict__ selected_blocks,    // [num_q, K_sel]
-    int32_t* __restrict__ miss_blocks,        // optional [num_q, K_miss]
-    int32_t* __restrict__ miss_count,         // optional [num_q]
+    const __nv_bfloat16* __restrict__ idx_q,        // [num_q, 4, 128]
+    const uint8_t* __restrict__ k_fp8,              // [max_blocks, 128]
+    const __half* __restrict__ k_scales,            // [max_blocks]
+    const int32_t* __restrict__ idx_block_table,    // optional [max_blocks] logical->phys
+    const int32_t* __restrict__ block_table,        // optional [max_blocks] KV cold-miss table
+    int32_t* __restrict__ selected_blocks,          // [num_q, K_sel]
+    int32_t* __restrict__ miss_blocks,              // optional [num_q, K_miss]
+    int32_t* __restrict__ miss_count,               // optional [num_q]
     int32_t num_q,
     int32_t seq_len,
     int32_t block_size,
@@ -798,7 +818,9 @@ __global__ void qsa_indexer_prefill_fused_topk_kernel(
       for (int32_t off = grp; off < kHalf; off += 32) {
         int32_t g = base + off;
         if (g < num_complete) {
-          float s = score_one_block_8lanes(s_q, s_fp8_lut, k_fp8, k_scales, g, sub_lane);
+          int32_t pg = (idx_block_table != nullptr) ? __ldg(&idx_block_table[g]) : g;
+          float s = (pg >= 0) ? score_one_block_8lanes(s_q, s_fp8_lut, k_fp8, k_scales, pg, sub_lane)
+                              : -INFINITY;
           if (sub_lane == 0) {
             s_val[kHalf + off] = s;
             s_id[kHalf + off] = g;
@@ -1095,6 +1117,746 @@ __global__ void qsa_split_kv_reduce_kernel(
   out_bf16[out_off] = f32_to_bf16(val);
 }
 
+// ===========================================================================
+// 5. Batched Continuous-Batching Decode QSA Kernels (B = 1..4, Shared 256K Pool!)
+//    All 4 kernels are 100% CUDA Graph capturable and strictly uphold the
+//    Shared Physical Block Invariant:
+//      slot   = d_slot_ids ? d_slot_ids[b] : b
+//      kv_bt  = d_all_block_tables + slot * max_blocks_per_slot
+//      idx_bt = (d_all_indexer_block_tables ? d_all_indexer_block_tables : d_all_block_tables)
+//               + slot * max_blocks_per_slot
+// ===========================================================================
+
+// 5A. Batched 4-token Indexer K Compression + Per-Slot Tail Maintenance (1 single launch!)
+template <bool kHasPosIds, bool kPosInt64>
+__global__ void qsa_indexer_compress_k_batched_kernel(
+    const __nv_bfloat16* __restrict__ raw_k,            // [B, 128]
+    const __nv_bfloat16* __restrict__ k_norm_weight,    // [128]
+    const void* __restrict__ pos_ids,                   // optional [3, B] INT32/INT64
+    const int32_t* __restrict__ d_slot_ids,             // optional [B]
+    const int32_t* __restrict__ d_start_pos_per_slot,   // [max_slots]
+    const int32_t* __restrict__ d_mrope_delta_per_slot, // optional [max_slots]
+    const int32_t* __restrict__ d_all_idx_bt,           // optional [max_slots * max_blocks_per_slot]
+    __nv_bfloat16* __restrict__ tails_pool,             // [max_slots, block_size, 128]
+    int32_t* __restrict__ d_tail_start_pos_per_slot,    // [max_slots, 3]
+    int32_t* __restrict__ d_tail_len_per_slot,          // optional [max_slots]
+    uint8_t* __restrict__ indexer_k_fp8,                // [max_blocks, 128]
+    __half* __restrict__ indexer_k_scales,              // [max_blocks]
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t max_blocks_per_slot,
+    int32_t block_size,
+    int32_t head_dim,
+    double rope_theta,
+    int32_t sec1,
+    int32_t sec2,
+    float eps) {
+  const int32_t b = blockIdx.x;
+  const int32_t d = threadIdx.x;
+  if (b >= batch_size || d >= head_dim) return;
+
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int32_t sp = d_start_pos_per_slot[slot];
+  const int32_t old_tail_len = sp % block_size;
+  const int32_t logical_blk = sp / block_size;
+
+  int32_t pt, ph, pw;
+  if constexpr (kHasPosIds) {
+    if constexpr (kPosInt64) {
+      const int64_t* p64 = reinterpret_cast<const int64_t*>(pos_ids);
+      pt = static_cast<int32_t>(p64[0 * batch_size + b]);
+      ph = static_cast<int32_t>(p64[1 * batch_size + b]);
+      pw = static_cast<int32_t>(p64[2 * batch_size + b]);
+    } else {
+      const int32_t* p32 = reinterpret_cast<const int32_t*>(pos_ids);
+      pt = p32[0 * batch_size + b];
+      ph = p32[1 * batch_size + b];
+      pw = p32[2 * batch_size + b];
+    }
+  } else {
+    const int32_t delta = (d_mrope_delta_per_slot != nullptr) ? d_mrope_delta_per_slot[slot] : 0;
+    pt = ph = pw = sp + delta;
+  }
+
+  const __nv_bfloat16 raw_val = raw_k[static_cast<int64_t>(b) * head_dim + d];
+  __nv_bfloat16* tail_k =
+      tails_pool + static_cast<int64_t>(slot) * block_size * head_dim;
+  int32_t* tail_pos = d_tail_start_pos_per_slot + static_cast<int64_t>(slot) * 3;
+
+  // Case A: Block is not yet complete -> append raw token into this slot's tail buffer!
+  if (old_tail_len + 1 < block_size) {
+    tail_k[static_cast<int64_t>(old_tail_len) * head_dim + d] = raw_val;
+    if (d == 0) {
+      if (old_tail_len == 0) {
+        tail_pos[0] = pt;
+        tail_pos[1] = ph;
+        tail_pos[2] = pw;
+      }
+      if (d_tail_len_per_slot != nullptr) {
+        d_tail_len_per_slot[slot] = old_tail_len + 1;
+      }
+    }
+    return;
+  }
+
+  // Case B: This token completes `logical_blk` -> compress into `phys_blk = idx_bt[logical_blk]`!
+  if (d == 0 && d_tail_len_per_slot != nullptr) {
+    d_tail_len_per_slot[slot] = 0;
+  }
+
+  const int32_t* idx_bt =
+      (d_all_idx_bt != nullptr) ? (d_all_idx_bt + static_cast<int64_t>(slot) * max_blocks_per_slot)
+                                : nullptr;
+  const int32_t phys_blk = (idx_bt != nullptr) ? idx_bt[logical_blk] : logical_blk;
+  if (phys_blk < 0) return;
+
+  // 1. FP32 mean over block_size tokens -> BF16
+  float sum = 0.0f;
+  for (int32_t j = 0; j < old_tail_len; ++j) {
+    sum += bf16_to_f32(tail_k[static_cast<int64_t>(j) * head_dim + d]);
+  }
+  sum += bf16_to_f32(raw_val);
+  const float mean_bf16 = bf16_to_f32(f32_to_bf16(sum / static_cast<float>(block_size)));
+
+  // 2. Gemma (1+w) RMSNorm over head_dim = 128
+  const float sum_sq = block_reduce_sum<128>(mean_bf16 * mean_bf16);
+  const float inv_rms = rsqrtf(sum_sq / static_cast<float>(head_dim) + eps);
+  const float normed =
+      bf16_to_f32(f32_to_bf16(mean_bf16 * inv_rms * (1.0f + bf16_to_f32(k_norm_weight[d]))));
+
+  __shared__ float s_vec[128];
+  s_vec[d] = normed;
+  __syncthreads();
+
+  // 3. Interleaved mRoPE (rotary_dim=64 -> half_dim=32) using block's FIRST token pos_id
+  constexpr int32_t kRotaryDim = 64;
+  constexpr int32_t kHalfDim = 32;
+  if (d < kHalfDim) {
+    const double bpt = static_cast<double>((old_tail_len > 0) ? tail_pos[0] : pt);
+    const double bph = static_cast<double>((old_tail_len > 0) ? tail_pos[1] : ph);
+    const double bpw = static_cast<double>((old_tail_len > 0) ? tail_pos[2] : pw);
+
+    double pos = bpt;
+    if ((d % 3) == 1 && d < sec1 * 3) pos = bph;
+    else if ((d % 3) == 2 && d < sec2 * 3) pos = bpw;
+
+    const double inv_freq =
+        1.0 / pow(rope_theta, static_cast<double>(2 * d) / static_cast<double>(kRotaryDim));
+    const float angle = static_cast<float>(pos * inv_freq);
+    float c, s;
+    __sincosf(angle, &s, &c);
+    c = bf16_to_f32(f32_to_bf16(c));
+    s = bf16_to_f32(f32_to_bf16(s));
+
+    const float x1 = s_vec[d];
+    const float x2 = s_vec[d + kHalfDim];
+    s_vec[d] = bf16_to_f32(f32_to_bf16(x1 * c - x2 * s));
+    s_vec[d + kHalfDim] = bf16_to_f32(f32_to_bf16(x2 * c + x1 * s));
+  }
+  __syncthreads();
+
+  // 4. Quantize to FP8-E4M3 + per-block FP16 scale at `phys_blk`
+  const float val = s_vec[d];
+  const float amax = block_reduce_max<128>(fabsf(val));
+  const float scale = fmaxf(amax / 448.0f, 1e-12f);
+  if (d == 0) {
+    indexer_k_scales[phys_blk] = f32_to_f16(scale);
+  }
+  indexer_k_fp8[static_cast<int64_t>(phys_blk) * head_dim + d] = f32_to_fp8_e4m3_u8(val / scale);
+}
+
+// 5B. Batched KV Cache Append (1 token/slot across B slots, FP4 / FP8 / BF16)
+__global__ void qsa_kv_append_batched_kernel(
+    const __nv_bfloat16* __restrict__ k_in,          // [B, Hkv, D]
+    const __nv_bfloat16* __restrict__ v_in,          // [B, Hkv, D]
+    void* __restrict__ k_pool,                       // [num_gpu_slots, Hkv, blk_sz, D_packed]
+    void* __restrict__ v_pool,
+    __half* __restrict__ k_scales,                   // [num_gpu_slots, Hkv, blk_sz, scales_per_tok]
+    __half* __restrict__ v_scales,
+    const int32_t* __restrict__ d_slot_ids,          // optional [B]
+    const int32_t* __restrict__ d_start_pos_per_slot,// [max_slots]
+    const int32_t* __restrict__ d_all_block_tables,  // optional [max_slots * max_blocks_per_slot]
+    KvMode kv_mode,
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t max_blocks_per_slot,
+    int32_t block_size,
+    int32_t num_kv_heads,
+    int32_t head_dim,
+    int32_t scales_per_tok) {
+  const int32_t pair = blockIdx.x;
+  const int32_t b = pair / num_kv_heads;
+  const int32_t hkv = pair % num_kv_heads;
+  if (b >= batch_size) return;
+
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int32_t pos = d_start_pos_per_slot[slot];
+  const int32_t logical_blk = pos / block_size;
+  const int32_t in_blk = pos % block_size;
+  const int32_t* kv_bt =
+      (d_all_block_tables != nullptr)
+          ? (d_all_block_tables + static_cast<int64_t>(slot) * max_blocks_per_slot)
+          : nullptr;
+  const int32_t phys_blk = (kv_bt != nullptr) ? kv_bt[logical_blk] : logical_blk;
+  if (phys_blk < 0) return;
+
+  const int32_t d = threadIdx.x;
+  if (d >= head_dim) return;
+
+  const int64_t src_off = (static_cast<int64_t>(b) * num_kv_heads + hkv) * head_dim + d;
+  const int64_t tok_slot_idx =
+      (static_cast<int64_t>(phys_blk) * num_kv_heads + hkv) * block_size + in_blk;
+
+  if (kv_mode == KvMode::Bf16Tiered) {
+    reinterpret_cast<__nv_bfloat16*>(k_pool)[tok_slot_idx * head_dim + d] = k_in[src_off];
+    reinterpret_cast<__nv_bfloat16*>(v_pool)[tok_slot_idx * head_dim + d] = v_in[src_off];
+    return;
+  }
+
+  const float kv = bf16_to_f32(k_in[src_off]);
+  const float vv = bf16_to_f32(v_in[src_off]);
+
+  if (kv_mode == KvMode::Fp4Vram) {
+    constexpr int32_t kG = 16;
+    const int32_t g = d / kG;
+    const int32_t in_g = d % kG;
+
+    float kamax = fabsf(kv);
+    float vamax = fabsf(vv);
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+      kamax = fmaxf(kamax, __shfl_xor_sync(0xffffffffu, kamax, off));
+      vamax = fmaxf(vamax, __shfl_xor_sync(0xffffffffu, vamax, off));
+    }
+    const float ks = fmaxf(kamax / 6.0f, 1e-12f);
+    const float vs = fmaxf(vamax / 6.0f, 1e-12f);
+    if (in_g == 0) {
+      k_scales[tok_slot_idx * scales_per_tok + g] = f32_to_f16(ks);
+      v_scales[tok_slot_idx * scales_per_tok + g] = f32_to_f16(vs);
+    }
+    uint8_t kq = f32_to_fp4_e2m1(kv / ks);
+    uint8_t vq = f32_to_fp4_e2m1(vv / vs);
+    uint8_t kq_hi = static_cast<uint8_t>(__shfl_down_sync(0xffffffffu, kq, 1));
+    uint8_t vq_hi = static_cast<uint8_t>(__shfl_down_sync(0xffffffffu, vq, 1));
+    if ((d & 1) == 0) {
+      const int32_t packed_dim = head_dim >> 1;
+      reinterpret_cast<uint8_t*>(k_pool)[tok_slot_idx * packed_dim + (d >> 1)] =
+          static_cast<uint8_t>((kq_hi << 4) | kq);
+      reinterpret_cast<uint8_t*>(v_pool)[tok_slot_idx * packed_dim + (d >> 1)] =
+          static_cast<uint8_t>((vq_hi << 4) | vq);
+    }
+    return;
+  }
+
+  // FP8-E4M3 (Fp8Vram or Fp8Tiered)
+  const int32_t gsize = head_dim / max(1, scales_per_tok);
+  if (scales_per_tok == 1) {
+    float kamax = block_reduce_max<256>(fabsf(kv));
+    float vamax = block_reduce_max<256>(fabsf(vv));
+    float ks = fmaxf(kamax / 448.0f, 1e-12f);
+    float vs = fmaxf(vamax / 448.0f, 1e-12f);
+    if (d == 0) {
+      k_scales[tok_slot_idx] = f32_to_f16(ks);
+      v_scales[tok_slot_idx] = f32_to_f16(vs);
+    }
+    reinterpret_cast<uint8_t*>(k_pool)[tok_slot_idx * head_dim + d] = f32_to_fp8_e4m3_u8(kv / ks);
+    reinterpret_cast<uint8_t*>(v_pool)[tok_slot_idx * head_dim + d] = f32_to_fp8_e4m3_u8(vv / vs);
+  } else {
+    __shared__ float s_ka[256];
+    __shared__ float s_va[256];
+    s_ka[d] = fabsf(kv);
+    s_va[d] = fabsf(vv);
+    __syncthreads();
+    const int32_t g = d / gsize;
+    const int32_t g0 = g * gsize;
+    float kamax = 0.0f, vamax = 0.0f;
+    for (int32_t i = 0; i < gsize; ++i) {
+      kamax = fmaxf(kamax, s_ka[g0 + i]);
+      vamax = fmaxf(vamax, s_va[g0 + i]);
+    }
+    float ks = fmaxf(kamax / 448.0f, 1e-12f);
+    float vs = fmaxf(vamax / 448.0f, 1e-12f);
+    if (d == g0) {
+      k_scales[tok_slot_idx * scales_per_tok + g] = f32_to_f16(ks);
+      v_scales[tok_slot_idx * scales_per_tok + g] = f32_to_f16(vs);
+    }
+    reinterpret_cast<uint8_t*>(k_pool)[tok_slot_idx * head_dim + d] = f32_to_fp8_e4m3_u8(kv / ks);
+    reinterpret_cast<uint8_t*>(v_pool)[tok_slot_idx * head_dim + d] = f32_to_fp8_e4m3_u8(vv / vs);
+  }
+}
+
+// 5C. Batched Warp-Parallel FP8 Indexer Score + 3-Pass 11/11/10-bit Radix Top-K
+//     score_stride is ALWAYS 4-float-aligned (16B aligned for float4 Radix Top-K!).
+__global__ void qsa_indexer_score_batched_kernel(
+    const __nv_bfloat16* __restrict__ idx_q,        // [B, 4, 128]
+    const uint8_t* __restrict__ k_fp8,              // [max_blocks, 128]
+    const __half* __restrict__ k_scales,            // [max_blocks]
+    const int32_t* __restrict__ d_slot_ids,         // optional [B]
+    const int32_t* __restrict__ d_seq_len_per_slot, // [max_slots]
+    const int32_t* __restrict__ d_all_idx_bt,       // optional [max_slots * max_blocks_per_slot]
+    float* __restrict__ scores_out,                 // [B, score_stride]
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t max_blocks_per_slot,
+    int32_t block_size,
+    int32_t score_stride,
+    int32_t K_sel) {
+  const int32_t b = blockIdx.y;
+  if (b >= batch_size) return;
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  if (slot < 0 || slot >= max_slots) return;
+
+  const int32_t seq_len = d_seq_len_per_slot[slot];
+  const int32_t num_complete = seq_len / block_size;
+  if (num_complete <= K_sel) return;
+
+  __shared__ float s_fp8_lut[256];
+  s_fp8_lut[threadIdx.x] = fp8_e4m3_u8_to_f32(static_cast<uint8_t>(threadIdx.x));
+  __syncthreads();
+
+  const int32_t grp_in_cta = threadIdx.x >> 4;
+  const int32_t sub_lane = threadIdx.x & 15;
+  const int32_t groups_per_cta = blockDim.x >> 4;
+  const int32_t global_grp = blockIdx.x * groups_per_cta + grp_in_cta;
+  const int32_t stride = gridDim.x * groups_per_cta;
+  const uint32_t lane_mask = 0xffffu << (((threadIdx.x & 31) >> 4) * 16);
+
+  float q0[8], q1[8], q2[8], q3[8];
+  const __nv_bfloat16* qp = idx_q + static_cast<int64_t>(b) * 512;
+  const int32_t base = sub_lane * 8;
+  #pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    q0[i] = bf16_to_f32(qp[0 * 128 + base + i]);
+    q1[i] = bf16_to_f32(qp[1 * 128 + base + i]);
+    q2[i] = bf16_to_f32(qp[2 * 128 + base + i]);
+    q3[i] = bf16_to_f32(qp[3 * 128 + base + i]);
+  }
+
+  const int32_t* idx_bt =
+      (d_all_idx_bt != nullptr) ? (d_all_idx_bt + static_cast<int64_t>(slot) * max_blocks_per_slot)
+                                : nullptr;
+  float* row_scores = scores_out + static_cast<int64_t>(b) * score_stride;
+  for (int32_t g = global_grp; g < num_complete; g += stride) {
+    const int32_t pg = (idx_bt != nullptr) ? __ldg(&idx_bt[g]) : g;
+    if (pg < 0) {
+      if (sub_lane == 0) row_scores[g] = -INFINITY;
+      continue;
+    }
+    uint2 kv = __ldg(reinterpret_cast<const uint2*>(k_fp8 + static_cast<int64_t>(pg) * 128 + base));
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      float ka = s_fp8_lut[(kv.x >> (i * 8)) & 0xffu];
+      d0 += q0[i] * ka; d1 += q1[i] * ka; d2 += q2[i] * ka; d3 += q3[i] * ka;
+      float kb = s_fp8_lut[(kv.y >> (i * 8)) & 0xffu];
+      d0 += q0[i + 4] * kb; d1 += q1[i + 4] * kb; d2 += q2[i + 4] * kb; d3 += q3[i + 4] * kb;
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) {
+      d0 += __shfl_xor_sync(lane_mask, d0, off);
+      d1 += __shfl_xor_sync(lane_mask, d1, off);
+      d2 += __shfl_xor_sync(lane_mask, d2, off);
+      d3 += __shfl_xor_sync(lane_mask, d3, off);
+    }
+    if (sub_lane == 0) {
+      float sc = f16_to_f32(__ldg(&k_scales[pg]));
+      row_scores[g] = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) *
+                      sc * 0.08838834764831845f;
+    }
+  }
+}
+
+__global__ void qsa_indexer_radix_topk_batched_kernel(
+    const float* __restrict__ scores,               // [B, score_stride] (score_stride % 4 == 0!)
+    const int32_t* __restrict__ d_slot_ids,         // optional [B]
+    const int32_t* __restrict__ d_seq_len_per_slot, // [max_slots]
+    const int32_t* __restrict__ d_all_block_tables, // optional [max_slots * max_blocks_per_slot]
+    int32_t* __restrict__ selected_blocks,          // [B, K_sel] (logical block IDs, -1 padded)
+    int32_t* __restrict__ miss_blocks,              // optional [B, K_miss] (logical block IDs, -1 padded)
+    int32_t* __restrict__ miss_count,               // optional [B]
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t max_blocks_per_slot,
+    int32_t block_size,
+    int32_t score_stride,
+    int32_t K_sel,
+    int32_t K_miss) {
+  const int32_t b = blockIdx.x;
+  if (b >= batch_size) return;
+
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  const bool valid_slot = (slot >= 0 && slot < max_slots);
+  const int32_t seq_len = valid_slot ? d_seq_len_per_slot[slot] : 0;
+  const int32_t num_complete = (seq_len > 0) ? (seq_len / block_size) : 0;
+  int32_t* out_sel = selected_blocks + static_cast<int64_t>(b) * K_sel;
+
+  if (num_complete <= K_sel) {
+    for (int32_t i = threadIdx.x; i < K_sel; i += blockDim.x) {
+      out_sel[i] = (i < num_complete) ? i : -1;
+    }
+  } else {
+    const float* row_scores = scores + static_cast<int64_t>(b) * score_stride;
+    __shared__ uint32_t s_hist[2048];
+    __shared__ uint32_t s_chunk_sums[32];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_exact_mask;
+    __shared__ int32_t s_k_rem;
+    __shared__ int32_t s_done_early;
+    __shared__ uint32_t s_write_cnt;
+
+    if (threadIdx.x == 0) {
+      s_prefix = 0u;
+      s_exact_mask = 0xffffffffu;
+      s_k_rem = K_sel;
+      s_done_early = 0;
+    }
+    __syncthreads();
+
+    const int shifts[3] = {21, 10, 0};
+    const int n_buckets[3] = {2048, 2048, 1024};
+    const uint32_t b_masks[3] = {0x7ffu, 0x7ffu, 0x3ffu};
+    const uint32_t p_masks[3] = {0x00000000u, 0xffe00000u, 0xfffffc00u};
+
+    const int32_t num_vec4 = num_complete >> 2;
+    const float4* row_v4 = reinterpret_cast<const float4*>(row_scores);
+
+    for (int pass = 0; pass < 3; ++pass) {
+      if (s_done_early) break;
+      const int shift = shifts[pass];
+      const int nb = n_buckets[pass];
+      const uint32_t bmask = b_masks[pass];
+      const uint32_t pmask = p_masks[pass];
+      const uint32_t cur_prefix = s_prefix;
+
+      for (int32_t i = threadIdx.x; i < nb; i += blockDim.x) s_hist[i] = 0u;
+      __syncthreads();
+
+      auto accum_key = [&](uint32_t key) {
+        if ((key & pmask) == cur_prefix) {
+          uint32_t bucket = (key >> shift) & bmask;
+          uint32_t active = __activemask();
+          uint32_t same = __match_any_sync(active, bucket);
+          if ((threadIdx.x & 31) == (__ffs(same) - 1)) {
+            atomicAdd(&s_hist[bucket], static_cast<uint32_t>(__popc(same)));
+          }
+        }
+      };
+
+      for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
+        float4 f4 = row_v4[v];
+        accum_key(float_to_ordered_u32(f4.x));
+        accum_key(float_to_ordered_u32(f4.y));
+        accum_key(float_to_ordered_u32(f4.z));
+        accum_key(float_to_ordered_u32(f4.w));
+      }
+      for (int32_t g = (num_vec4 << 2) + threadIdx.x; g < num_complete; g += blockDim.x) {
+        accum_key(float_to_ordered_u32(row_scores[g]));
+      }
+      __syncthreads();
+
+      const int32_t num_warps = blockDim.x >> 5;
+      const int32_t wid = threadIdx.x >> 5;
+      const int32_t lane = threadIdx.x & 31;
+      const int32_t chunk_sz = nb / num_warps;
+      uint32_t wsum = 0u;
+      for (int32_t i = lane; i < chunk_sz; i += 32) {
+        wsum += s_hist[wid * chunk_sz + i];
+      }
+      wsum = warp_reduce_sum_u32(wsum);
+      if (lane == 0) s_chunk_sums[wid] = wsum;
+      __syncthreads();
+
+      if (threadIdx.x == 0) {
+        int32_t rem = s_k_rem;
+        int32_t chosen_w = 0;
+        for (int w = num_warps - 1; w >= 0; --w) {
+          int32_t c = static_cast<int32_t>(s_chunk_sums[w]);
+          if (c >= rem) {
+            chosen_w = w;
+            break;
+          }
+          rem -= c;
+        }
+        uint32_t chosen_b = 0;
+        int32_t chosen_cnt = 0;
+        for (int bk = (chosen_w + 1) * chunk_sz - 1; bk >= chosen_w * chunk_sz; --bk) {
+          int32_t c = static_cast<int32_t>(s_hist[bk]);
+          if (c >= rem) {
+            chosen_b = static_cast<uint32_t>(bk);
+            chosen_cnt = c;
+            break;
+          }
+          rem -= c;
+        }
+        s_prefix = cur_prefix | (chosen_b << shift);
+        s_k_rem = rem;
+        if (chosen_cnt == rem) {
+          s_exact_mask = pmask | (bmask << shift);
+          s_done_early = 1;
+        }
+      }
+      __syncthreads();
+    }
+
+    const uint32_t thresh_key = s_prefix;
+    const uint32_t emask = s_exact_mask;
+    const bool early = (s_done_early != 0);
+    if (threadIdx.x == 0) s_write_cnt = 0u;
+    __syncthreads();
+
+    auto emit_gt = [&](uint32_t key, int32_t g) {
+      bool take = early ? ((key & emask) >= thresh_key) : (key > thresh_key);
+      if (take) {
+        uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+        if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+      }
+    };
+    for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
+      float4 f4 = row_v4[v];
+      int32_t g0 = v << 2;
+      emit_gt(float_to_ordered_u32(f4.x), g0);
+      emit_gt(float_to_ordered_u32(f4.y), g0 + 1);
+      emit_gt(float_to_ordered_u32(f4.z), g0 + 2);
+      emit_gt(float_to_ordered_u32(f4.w), g0 + 3);
+    }
+    for (int32_t g = (num_vec4 << 2) + threadIdx.x; g < num_complete; g += blockDim.x) {
+      emit_gt(float_to_ordered_u32(row_scores[g]), g);
+    }
+    __syncthreads();
+
+    if (s_write_cnt < static_cast<uint32_t>(K_sel)) {
+      auto emit_eq = [&](uint32_t key, int32_t g) {
+        if (key == thresh_key) {
+          uint32_t pos = atomicAdd(&s_write_cnt, 1u);
+          if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+        }
+      };
+      for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
+        float4 f4 = row_v4[v];
+        int32_t g0 = v << 2;
+        emit_eq(float_to_ordered_u32(f4.x), g0);
+        emit_eq(float_to_ordered_u32(f4.y), g0 + 1);
+        emit_eq(float_to_ordered_u32(f4.z), g0 + 2);
+        emit_eq(float_to_ordered_u32(f4.w), g0 + 3);
+      }
+      for (int32_t g = (num_vec4 << 2) + threadIdx.x; g < num_complete; g += blockDim.x) {
+        emit_eq(float_to_ordered_u32(row_scores[g]), g);
+      }
+      __syncthreads();
+    }
+
+    for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < K_sel; i += blockDim.x) {
+      out_sel[i] = -1;
+    }
+  }
+  __syncthreads();
+
+  if (miss_count != nullptr) {
+    __shared__ int32_t s_miss_cnt;
+    if (threadIdx.x == 0) s_miss_cnt = 0;
+    __syncthreads();
+
+    const int32_t* kv_bt =
+        (valid_slot && d_all_block_tables != nullptr)
+            ? (d_all_block_tables + static_cast<int64_t>(slot) * max_blocks_per_slot)
+            : nullptr;
+
+    if (kv_bt != nullptr && miss_blocks != nullptr && K_miss > 0) {
+      int32_t* out_miss = miss_blocks + static_cast<int64_t>(b) * K_miss;
+      for (int32_t i = threadIdx.x; i < K_sel; i += blockDim.x) {
+        int32_t bid = out_sel[i];
+        if (bid >= 0 && kv_bt[bid] < 0) {
+          int32_t mp = atomicAdd(&s_miss_cnt, 1);
+          if (mp < K_miss) out_miss[mp] = bid;
+        }
+      }
+      if (threadIdx.x == 0 && seq_len > 0 && (seq_len % block_size) != 0) {
+        int32_t tail_bid = num_complete;
+        if (kv_bt[tail_bid] < 0) {
+          int32_t mp = atomicAdd(&s_miss_cnt, 1);
+          if (mp < K_miss) out_miss[mp] = tail_bid;
+        }
+      }
+      __syncthreads();
+      const int32_t clamped_cnt = min(s_miss_cnt, K_miss);
+      for (int32_t i = clamped_cnt + threadIdx.x; i < K_miss; i += blockDim.x) {
+        out_miss[i] = -1;
+      }
+    }
+    if (threadIdx.x == 0) {
+      miss_count[b] = min(s_miss_cnt, K_miss);
+    }
+  }
+}
+
+// 5D. Batched 8-Warp GQA-Shared Sparse FlashDecoding (B = 1..4, 1 query/slot, Split-KV!)
+template <int kModeTag>
+__global__ void qsa_sparse_flash_attn_batched_kernel(
+    const __nv_bfloat16* __restrict__ q_in,          // [B, Hq, 256]
+    const __nv_bfloat16* __restrict__ gate_in,       // optional [B, Hq, 256]
+    const void* __restrict__ k_pool,
+    const void* __restrict__ v_pool,
+    const __half* __restrict__ k_scales,
+    const __half* __restrict__ v_scales,
+    const int32_t* __restrict__ d_slot_ids,          // optional [B]
+    const int32_t* __restrict__ d_seq_len_per_slot,  // [max_slots]
+    const int32_t* __restrict__ d_all_block_tables,  // optional [max_slots * max_blocks_per_slot]
+    const int32_t* __restrict__ selected_blocks,     // optional [B, K_sel] (logical block IDs)
+    __nv_bfloat16* __restrict__ out_bf16,            // [B, Hq, 256] (written when num_splits == 1)
+    float* __restrict__ split_o,                     // optional [num_splits, B, Hq, 256]
+    float* __restrict__ split_m,                     // optional [num_splits, B, Hq]
+    float* __restrict__ split_l,                     // optional [num_splits, B, Hq]
+    int32_t batch_size,
+    int32_t max_slots,
+    int32_t max_blocks_per_slot,
+    int32_t Hq,
+    int32_t Hkv,
+    int32_t block_size,
+    int32_t scales_per_tok,
+    int32_t K_sel,
+    float softmax_scale) {
+  constexpr int32_t kD = 256;
+  const int32_t b = blockIdx.x;
+  const int32_t hkv = blockIdx.y;
+  const int32_t split_id = blockIdx.z;
+  const int32_t num_splits = gridDim.z;
+  if (b >= batch_size) return;
+
+  __shared__ float s_fp8_lut[kModeTag == 2 ? 256 : 1];
+  if constexpr (kModeTag == 2) {
+    s_fp8_lut[threadIdx.x] = fp8_e4m3_u8_to_f32(static_cast<uint8_t>(threadIdx.x));
+    __syncthreads();
+  }
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t gqa = Hq / Hkv;
+  const int32_t hq = hkv * gqa + wid;
+  const bool active_head = (wid < gqa && hq < Hq);
+
+  const int32_t slot = (d_slot_ids != nullptr) ? d_slot_ids[b] : b;
+  const bool valid_slot = (slot >= 0 && slot < max_slots);
+  const int32_t seq_len = valid_slot ? d_seq_len_per_slot[slot] : 0;
+  const int32_t q_abs_pos = seq_len - 1;
+  const int32_t complete_blocks = (seq_len > 0) ? (seq_len / block_size) : 0;
+  const int32_t tail_toks = (seq_len > 0) ? (seq_len % block_size) : 0;
+  const bool use_selected = (selected_blocks != nullptr && K_sel > 0 && complete_blocks > K_sel);
+  const int32_t total_blocks_to_scan = use_selected ? K_sel : complete_blocks;
+  const int32_t* kv_bt =
+      (valid_slot && d_all_block_tables != nullptr)
+          ? (d_all_block_tables + static_cast<int64_t>(slot) * max_blocks_per_slot)
+          : nullptr;
+
+  float q_reg[8];
+  float acc_reg[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  if (active_head) {
+    const __nv_bfloat16* qp = q_in + (static_cast<int64_t>(b) * Hq + hq) * kD;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      q_reg[r] = bf16_to_f32(qp[lane + r * 32]) * softmax_scale;
+    }
+  }
+
+  float m_i = -INFINITY;
+  float l_i = 0.0f;
+
+  __shared__ float sK[4][kD];
+  __shared__ float sV[4][kD];
+  __shared__ int32_t s_valid_toks;
+
+  auto attend_block = [&](int32_t blk_id, int32_t max_in_blk) {
+    int32_t valid_cnt = 0;
+    const int32_t base_pos = blk_id * block_size;
+    if (blk_id >= 0 && base_pos <= q_abs_pos) {
+      valid_cnt = min(max_in_blk, q_abs_pos - base_pos + 1);
+      const int32_t phys_blk = (kv_bt != nullptr) ? __ldg(&kv_bt[blk_id]) : blk_id;
+      if (phys_blk < 0) {
+        valid_cnt = 0;
+      } else {
+        const int32_t d = threadIdx.x;
+        for (int32_t tb = 0; tb < valid_cnt; ++tb) {
+          const int64_t tok_slot =
+              (static_cast<int64_t>(phys_blk) * Hkv + hkv) * block_size + tb;
+          sK[tb][d] = load_kv_elem_t<kModeTag>(k_pool, k_scales, s_fp8_lut, tok_slot, kD, scales_per_tok, d);
+          sV[tb][d] = load_kv_elem_t<kModeTag>(v_pool, v_scales, s_fp8_lut, tok_slot, kD, scales_per_tok, d);
+        }
+      }
+    }
+    if (threadIdx.x == 0) s_valid_toks = valid_cnt;
+    __syncthreads();
+
+    const int32_t n_toks = s_valid_toks;
+    if (active_head && n_toks > 0) {
+      for (int32_t tb = 0; tb < n_toks; ++tb) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          dot += q_reg[r] * sK[tb][lane + r * 32];
+        }
+        dot = warp_reduce_sum(dot);
+        float m_new = fmaxf(m_i, dot);
+        float alpha = (m_i == -INFINITY) ? 0.0f : __expf(m_i - m_new);
+        float p = __expf(dot - m_new);
+        l_i = l_i * alpha + p;
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+          acc_reg[r] = acc_reg[r] * alpha + p * sV[tb][lane + r * 32];
+        }
+        m_i = m_new;
+      }
+    }
+    __syncthreads();
+  };
+
+  const int32_t blk_per_split = (total_blocks_to_scan + num_splits - 1) / num_splits;
+  const int32_t b_start = split_id * blk_per_split;
+  const int32_t b_end = min(b_start + blk_per_split, total_blocks_to_scan);
+
+  for (int32_t i = b_start; i < b_end; ++i) {
+    const int32_t blk_id =
+        use_selected ? selected_blocks[static_cast<int64_t>(b) * K_sel + i] : i;
+    if (blk_id >= 0 && blk_id < complete_blocks) {
+      attend_block(blk_id, block_size);
+    }
+  }
+
+  if (split_id == 0 && tail_toks > 0) {
+    attend_block(complete_blocks, tail_toks);
+  }
+
+  if (!active_head) return;
+
+  if (num_splits == 1) {
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    const int64_t out_base = (static_cast<int64_t>(b) * Hq + hq) * kD;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      int32_t d = lane + r * 32;
+      float val = acc_reg[r] * inv_l;
+      if (gate_in != nullptr) {
+        val *= sigmoid_f32(bf16_to_f32(gate_in[out_base + d]));
+      }
+      out_bf16[out_base + d] = f32_to_bf16(val);
+    }
+  } else {
+    const int64_t s_head_idx = (static_cast<int64_t>(split_id) * batch_size + b) * Hq + hq;
+    if (lane == 0) {
+      split_m[s_head_idx] = m_i;
+      split_l[s_head_idx] = l_i;
+    }
+    const float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    float* so = split_o + s_head_idx * kD;
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      so[lane + r * 32] = acc_reg[r] * inv_l;
+    }
+  }
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -1124,6 +1886,8 @@ Status qsa_indexer_compress_k_bf16(const TensorView& indexer_k_raw_bf16,
   const int32_t grid_complete = dynamic_pos
                                     ? ((block_size - 1 + num_tokens) / block_size)
                                     : (((start_pos % block_size) + num_tokens) / block_size);
+  const int32_t* idx_bt =
+      cache.indexer_block_table.empty() ? nullptr : cache.indexer_block_table.as<int32_t>();
   const bool pos_i64 = (pos_ids.dtype == DType::INT64);
   cudaStream_t stream = as_stream(cuda_stream);
 
@@ -1136,6 +1900,7 @@ Status qsa_indexer_compress_k_bf16(const TensorView& indexer_k_raw_bf16,
           pos_ids.data,
           cache.indexer_tail_start_pos.as<int32_t>(),
           cache.d_start_pos,
+          idx_bt,
           cache.indexer_k_fp8.as<uint8_t>(),
           cache.indexer_k_scales.as<__half>(),
           num_tokens, start_pos, block_size, head_dim,
@@ -1148,6 +1913,7 @@ Status qsa_indexer_compress_k_bf16(const TensorView& indexer_k_raw_bf16,
           pos_ids.data,
           cache.indexer_tail_start_pos.as<int32_t>(),
           cache.d_start_pos,
+          idx_bt,
           cache.indexer_k_fp8.as<uint8_t>(),
           cache.indexer_k_scales.as<__half>(),
           num_tokens, start_pos, block_size, head_dim,
@@ -1216,9 +1982,12 @@ Status qsa_kv_append(const TensorView& k_bf16,
       !cache.indexer_k_fp8.empty() && !cache.indexer_k_scales.empty()) {
     const int32_t n_idx_rows = static_cast<int32_t>(indexer_k_bf16.numel() / cache.indexer_head_dim);
     const int32_t first_blk = start_pos / cache.block_size;
+    const int32_t* idx_bt =
+        cache.indexer_block_table.empty() ? nullptr : cache.indexer_block_table.as<int32_t>();
     if (n_idx_rows > 0) {
       qsa_append_precompressed_indexer_kernel<<<n_idx_rows, 128, 0, stream>>>(
           indexer_k_bf16.as<__nv_bfloat16>(),
+          idx_bt,
           cache.indexer_k_fp8.as<uint8_t>(),
           cache.indexer_k_scales.as<__half>(),
           first_blk, n_idx_rows, cache.indexer_head_dim);
@@ -1247,6 +2016,8 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
   cudaStream_t stream = as_stream(cuda_stream);
 
   const int32_t* bt = cache.block_table.empty() ? nullptr : cache.block_table.as<int32_t>();
+  const int32_t* idx_bt =
+      cache.indexer_block_table.empty() ? nullptr : cache.indexer_block_table.as<int32_t>();
   int32_t* mb = miss_blocks.empty() ? nullptr : miss_blocks.as<int32_t>();
   int32_t* mc = miss_count.empty() ? nullptr : miss_count.as<int32_t>();
 
@@ -1263,6 +2034,7 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
         indexer_q_bf16.as<__nv_bfloat16>(),
         cache.indexer_k_fp8.as<uint8_t>(),
         cache.indexer_k_scales.as<__half>(),
+        idx_bt,
         cache.d_seq_len, scores_buf, num_q, cache.seq_len, cache.block_size, score_stride, K_sel);
     auto st = cuda_status(cudaGetLastError(), "qsa_indexer_score_decode_dynamic");
     if (!st) return st;
@@ -1294,6 +2066,7 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
         indexer_q_bf16.as<__nv_bfloat16>(),
         cache.indexer_k_fp8.as<uint8_t>(),
         cache.indexer_k_scales.as<__half>(),
+        idx_bt,
         nullptr, scores_buf, num_q, cache.seq_len, cache.block_size, score_stride, K_sel);
     auto st = cuda_status(cudaGetLastError(), "qsa_indexer_score_decode_kernel");
     if (!st) return st;
@@ -1365,6 +2138,7 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
           dequant_idx_k_fp8_to_f16_kernel<<<deq_ctas, 256, 0, stream>>>(
               cache.indexer_k_fp8.as<uint8_t>(),
               cache.indexer_k_scales.as<__half>(),
+              idx_bt,
               k_tile_f16, g0, gn);
 
           // Row-major [4*qb, 128] @ [gn, 128]^T = [4*qb, gn]  <=>  Col-major K^T[128, gn]^T @ Q[128, 4*qb] = [gn, 4*qb]
@@ -1404,6 +2178,7 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
       indexer_q_bf16.as<__nv_bfloat16>(),
       cache.indexer_k_fp8.as<uint8_t>(),
       cache.indexer_k_scales.as<__half>(),
+      idx_bt,
       bt, selected_blocks.as<int32_t>(), mb, mc,
       num_q, cache.seq_len, cache.block_size, K_sel, K_miss);
   return cuda_status(cudaGetLastError(), "qsa_indexer_prefill_fused_topk_kernel");
@@ -1553,7 +2328,6 @@ Status qsa_prefill_attn(const TensorView& q_bf16,
   return cuda_status(cudaGetLastError(), "qsa_prefill_attn");
 }
 
-// TODO(cb-kernels): Replace stubs below with true B=1..4 batched QSA shared-pool kernels.
 Status qsa_indexer_compress_k_batched_bf16(const TensorView& indexer_k_raw_bf16,
                                            const TensorView& k_layernorm_weight,
                                            const TensorView& pos_ids,
@@ -1563,9 +2337,74 @@ Status qsa_indexer_compress_k_batched_bf16(const TensorView& indexer_k_raw_bf16,
                                            QsaLayerCacheView& cache,
                                            const QsaBatchedSlotViews& slots,
                                            void* cuda_stream) {
-  (void)indexer_k_raw_bf16; (void)k_layernorm_weight; (void)pos_ids; (void)rope_theta;
-  (void)mrope_section; (void)eps; (void)cache; (void)slots; (void)cuda_stream;
-  return Status::error("qsa::qsa_indexer_compress_k_batched_bf16: not yet implemented (pending cb-kernels)");
+  const int32_t B = slots.batch_size;
+  if (B <= 0) return Status::ok();
+  if (indexer_k_raw_bf16.empty() || k_layernorm_weight.empty() ||
+      cache.indexer_k_fp8.empty() || cache.indexer_k_scales.empty() ||
+      slots.d_start_pos_per_slot == nullptr ||
+      slots.indexer_k_tails_pool == nullptr ||
+      slots.d_indexer_tail_start_pos_per_slot == nullptr) {
+    return Status::error("qsa::qsa_indexer_compress_k_batched_bf16: empty required tensor or slot view");
+  }
+  const int32_t head_dim = cache.indexer_head_dim;  // 128
+  const int32_t block_size = cache.block_size;      // 4
+  if (head_dim != 128 || block_size <= 0 || B > slots.max_slots) {
+    return Status::error("qsa::qsa_indexer_compress_k_batched_bf16: invalid head_dim/block_size/batch_size");
+  }
+  const int32_t* d_all_idx_bt =
+      (slots.d_all_indexer_block_tables != nullptr) ? slots.d_all_indexer_block_tables
+                                                    : slots.d_all_block_tables;
+  cudaStream_t stream = as_stream(cuda_stream);
+  if (pos_ids.empty()) {
+    qsa_indexer_compress_k_batched_kernel<false, false><<<B, 128, 0, stream>>>(
+        indexer_k_raw_bf16.as<__nv_bfloat16>(),
+        k_layernorm_weight.as<__nv_bfloat16>(),
+        nullptr,
+        slots.d_slot_ids,
+        slots.d_start_pos_per_slot,
+        slots.d_mrope_delta_per_slot,
+        d_all_idx_bt,
+        reinterpret_cast<__nv_bfloat16*>(slots.indexer_k_tails_pool),
+        slots.d_indexer_tail_start_pos_per_slot,
+        slots.d_indexer_tail_len_per_slot,
+        cache.indexer_k_fp8.as<uint8_t>(),
+        cache.indexer_k_scales.as<__half>(),
+        B, slots.max_slots, slots.max_blocks_per_slot,
+        block_size, head_dim, rope_theta, mrope_section[1], mrope_section[2], eps);
+  } else if (pos_ids.dtype == DType::INT64) {
+    qsa_indexer_compress_k_batched_kernel<true, true><<<B, 128, 0, stream>>>(
+        indexer_k_raw_bf16.as<__nv_bfloat16>(),
+        k_layernorm_weight.as<__nv_bfloat16>(),
+        pos_ids.data,
+        slots.d_slot_ids,
+        slots.d_start_pos_per_slot,
+        slots.d_mrope_delta_per_slot,
+        d_all_idx_bt,
+        reinterpret_cast<__nv_bfloat16*>(slots.indexer_k_tails_pool),
+        slots.d_indexer_tail_start_pos_per_slot,
+        slots.d_indexer_tail_len_per_slot,
+        cache.indexer_k_fp8.as<uint8_t>(),
+        cache.indexer_k_scales.as<__half>(),
+        B, slots.max_slots, slots.max_blocks_per_slot,
+        block_size, head_dim, rope_theta, mrope_section[1], mrope_section[2], eps);
+  } else {
+    qsa_indexer_compress_k_batched_kernel<true, false><<<B, 128, 0, stream>>>(
+        indexer_k_raw_bf16.as<__nv_bfloat16>(),
+        k_layernorm_weight.as<__nv_bfloat16>(),
+        pos_ids.data,
+        slots.d_slot_ids,
+        slots.d_start_pos_per_slot,
+        slots.d_mrope_delta_per_slot,
+        d_all_idx_bt,
+        reinterpret_cast<__nv_bfloat16*>(slots.indexer_k_tails_pool),
+        slots.d_indexer_tail_start_pos_per_slot,
+        slots.d_indexer_tail_len_per_slot,
+        cache.indexer_k_fp8.as<uint8_t>(),
+        cache.indexer_k_scales.as<__half>(),
+        B, slots.max_slots, slots.max_blocks_per_slot,
+        block_size, head_dim, rope_theta, mrope_section[1], mrope_section[2], eps);
+  }
+  return cuda_status(cudaGetLastError(), "qsa_indexer_compress_k_batched_kernel");
 }
 
 Status qsa_kv_append_batched(const TensorView& k_bf16,
@@ -1573,8 +2412,35 @@ Status qsa_kv_append_batched(const TensorView& k_bf16,
                              QsaLayerCacheView& cache,
                              const QsaBatchedSlotViews& slots,
                              void* cuda_stream) {
-  (void)k_bf16; (void)v_bf16; (void)cache; (void)slots; (void)cuda_stream;
-  return Status::error("qsa::qsa_kv_append_batched: not yet implemented (pending cb-kernels)");
+  const int32_t B = slots.batch_size;
+  if (B <= 0) return Status::ok();
+  if (k_bf16.empty() || v_bf16.empty() || cache.k_pool.empty() || cache.v_pool.empty() ||
+      slots.d_start_pos_per_slot == nullptr) {
+    return Status::error("qsa::qsa_kv_append_batched: empty required tensor or slot view");
+  }
+  const int32_t Hkv = cache.num_kv_heads_local;
+  const int32_t D = cache.head_dim;
+  if (B > slots.max_slots || D > 256) {
+    return Status::error("qsa::qsa_kv_append_batched: invalid batch_size or head_dim");
+  }
+  const int32_t scales_per_tok =
+      cache.k_scales.empty() ? 1 : static_cast<int32_t>(tensor_last_dim(cache.k_scales));
+  cudaStream_t stream = as_stream(cuda_stream);
+
+  qsa_kv_append_batched_kernel<<<B * Hkv, 256, 0, stream>>>(
+      k_bf16.as<__nv_bfloat16>(),
+      v_bf16.as<__nv_bfloat16>(),
+      cache.k_pool.data,
+      cache.v_pool.data,
+      cache.k_scales.empty() ? nullptr : cache.k_scales.as<__half>(),
+      cache.v_scales.empty() ? nullptr : cache.v_scales.as<__half>(),
+      slots.d_slot_ids,
+      slots.d_start_pos_per_slot,
+      slots.d_all_block_tables,
+      cache.kv_mode,
+      B, slots.max_slots, slots.max_blocks_per_slot,
+      cache.block_size, Hkv, D, scales_per_tok);
+  return cuda_status(cudaGetLastError(), "qsa_kv_append_batched_kernel");
 }
 
 Status qsa_indexer_topk_batched(const TensorView& indexer_q_bf16,
@@ -1586,9 +2452,63 @@ Status qsa_indexer_topk_batched(const TensorView& indexer_q_bf16,
                                 void* workspace,
                                 size_t workspace_bytes,
                                 void* cuda_stream) {
-  (void)indexer_q_bf16; (void)cache; (void)slots; (void)selected_blocks;
-  (void)miss_blocks; (void)miss_count; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
-  return Status::error("qsa::qsa_indexer_topk_batched: not yet implemented (pending cb-kernels)");
+  const int32_t B = slots.batch_size;
+  if (B <= 0) return Status::ok();
+  if (indexer_q_bf16.empty() || selected_blocks.empty() ||
+      cache.indexer_k_fp8.empty() || cache.indexer_k_scales.empty() ||
+      slots.d_seq_len_per_slot == nullptr) {
+    return Status::error("qsa::qsa_indexer_topk_batched: empty required tensor or slot view");
+  }
+  if (B > slots.max_slots || slots.max_blocks_per_slot <= 0) {
+    return Status::error("qsa::qsa_indexer_topk_batched: invalid batch_size or max_blocks_per_slot");
+  }
+
+  const int32_t K_sel = static_cast<int32_t>(tensor_last_dim(selected_blocks));
+  const int32_t K_miss = miss_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(miss_blocks));
+  // Guarantee 4-float (16-byte) aligned row stride for float4 Radix Top-K across all B rows!
+  const int32_t score_stride = std::max<int32_t>(4, (slots.max_blocks_per_slot + 3) & ~3);
+  const size_t score_bytes =
+      static_cast<size_t>(B) * static_cast<size_t>(score_stride) * sizeof(float);
+  if (workspace == nullptr || workspace_bytes < score_bytes) {
+    return Status::error("qsa::qsa_indexer_topk_batched: insufficient workspace");
+  }
+
+  const int32_t* d_all_idx_bt =
+      (slots.d_all_indexer_block_tables != nullptr) ? slots.d_all_indexer_block_tables
+                                                    : slots.d_all_block_tables;
+  float* scores_buf = reinterpret_cast<float*>(workspace);
+  cudaStream_t stream = as_stream(cuda_stream);
+
+  const int32_t target_ctas = (B == 1) ? 112 : ((B == 2) ? 84 : 56);
+  const int32_t score_ctas =
+      std::min<int32_t>(target_ctas, std::max<int32_t>(1, (slots.max_blocks_per_slot + 15) / 16));
+  dim3 sgrid(score_ctas, B);
+  qsa_indexer_score_batched_kernel<<<sgrid, 256, 0, stream>>>(
+      indexer_q_bf16.as<__nv_bfloat16>(),
+      cache.indexer_k_fp8.as<uint8_t>(),
+      cache.indexer_k_scales.as<__half>(),
+      slots.d_slot_ids,
+      slots.d_seq_len_per_slot,
+      d_all_idx_bt,
+      scores_buf,
+      B, slots.max_slots, slots.max_blocks_per_slot,
+      cache.block_size, score_stride, K_sel);
+  auto st = cuda_status(cudaGetLastError(), "qsa_indexer_score_batched_kernel");
+  if (!st) return st;
+
+  int32_t* mb = miss_blocks.empty() ? nullptr : miss_blocks.as<int32_t>();
+  int32_t* mc = miss_count.empty() ? nullptr : miss_count.as<int32_t>();
+  qsa_indexer_radix_topk_batched_kernel<<<B, 1024, 0, stream>>>(
+      scores_buf,
+      slots.d_slot_ids,
+      slots.d_seq_len_per_slot,
+      slots.d_all_block_tables,
+      selected_blocks.as<int32_t>(),
+      mb,
+      mc,
+      B, slots.max_slots, slots.max_blocks_per_slot,
+      cache.block_size, score_stride, K_sel, K_miss);
+  return cuda_status(cudaGetLastError(), "qsa_indexer_radix_topk_batched_kernel");
 }
 
 Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
@@ -1601,9 +2521,78 @@ Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
                                       void* workspace,
                                       size_t workspace_bytes,
                                       void* cuda_stream) {
-  (void)q_bf16; (void)output_gate_bf16; (void)cache; (void)slots; (void)selected_blocks;
-  (void)out_bf16; (void)softmax_scale; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
-  return Status::error("qsa::qsa_sparse_decode_attn_batched: not yet implemented (pending cb-kernels)");
+  const int32_t B = slots.batch_size;
+  if (B <= 0) return Status::ok();
+  if (q_bf16.empty() || out_bf16.empty() || cache.k_pool.empty() || cache.v_pool.empty() ||
+      slots.d_seq_len_per_slot == nullptr) {
+    return Status::error("qsa::qsa_sparse_decode_attn_batched: empty required tensor or slot view");
+  }
+  const int32_t D = cache.head_dim;
+  if (D != 256 || B > slots.max_slots) {
+    return Status::error("qsa::qsa_sparse_decode_attn_batched: requires head_dim == 256 and B <= max_slots");
+  }
+  const int32_t Hq = static_cast<int32_t>(q_bf16.shape[q_bf16.ndim - 2]);
+  const int32_t Hkv = cache.num_kv_heads_local;
+  const int32_t scales_per_tok =
+      cache.k_scales.empty() ? 1 : static_cast<int32_t>(tensor_last_dim(cache.k_scales));
+  const int32_t K_sel =
+      selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(selected_blocks));
+
+  // Fixed Split-KV count per batch size tuned to 2-3 CTAs/SM across 28 SMs of RTX 3060
+  // (56 / 56 / 84 / 84 CTAs for B=1,2,3,4 -> full SM occupancy & latency hiding, 100% CUDA Graph capturable!)
+  int32_t num_splits = 1;
+  if (workspace != nullptr) {
+    const int32_t target = (B == 1) ? 56 : ((B == 2) ? 28 : ((B == 3) ? 28 : 21));
+    const size_t need =
+        static_cast<size_t>(target) * B * Hq * (D + 2) * sizeof(float) + 1024ULL;
+    num_splits = (workspace_bytes >= need) ? target : 1;
+  }
+
+  cudaStream_t stream = as_stream(cuda_stream);
+  float* split_o = nullptr;
+  float* split_m = nullptr;
+  float* split_l = nullptr;
+  if (num_splits > 1) {
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+    uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+    const size_t o_bytes = align256(static_cast<size_t>(num_splits) * B * Hq * D * sizeof(float));
+    const size_t m_bytes = align256(static_cast<size_t>(num_splits) * B * Hq * sizeof(float));
+    split_o = reinterpret_cast<float*>(ws);
+    split_m = reinterpret_cast<float*>(ws + o_bytes);
+    split_l = reinterpret_cast<float*>(ws + o_bytes + m_bytes);
+  }
+
+  dim3 grid(B, Hkv, num_splits);
+  auto launch_flash = [&]<int kTag>() {
+    qsa_sparse_flash_attn_batched_kernel<kTag><<<grid, 256, 0, stream>>>(
+        q_bf16.as<__nv_bfloat16>(),
+        output_gate_bf16.empty() ? nullptr : output_gate_bf16.as<__nv_bfloat16>(),
+        cache.k_pool.data, cache.v_pool.data,
+        cache.k_scales.empty() ? nullptr : cache.k_scales.as<__half>(),
+        cache.v_scales.empty() ? nullptr : cache.v_scales.as<__half>(),
+        slots.d_slot_ids,
+        slots.d_seq_len_per_slot,
+        slots.d_all_block_tables,
+        selected_blocks.empty() ? nullptr : selected_blocks.as<int32_t>(),
+        out_bf16.as<__nv_bfloat16>(),
+        split_o, split_m, split_l,
+        B, slots.max_slots, slots.max_blocks_per_slot,
+        Hq, Hkv, cache.block_size, scales_per_tok, K_sel, softmax_scale);
+  };
+  if (cache.kv_mode == KvMode::Bf16Tiered) launch_flash.template operator()<0>();
+  else if (cache.kv_mode == KvMode::Fp4Vram) launch_flash.template operator()<1>();
+  else launch_flash.template operator()<2>();
+  auto st = cuda_status(cudaGetLastError(), "qsa_sparse_flash_attn_batched_kernel");
+  if (!st) return st;
+
+  if (num_splits > 1) {
+    qsa_split_kv_reduce_kernel<<<B * Hq, 256, 0, stream>>>(
+        split_o, split_m, split_l,
+        output_gate_bf16.empty() ? nullptr : output_gate_bf16.as<__nv_bfloat16>(),
+        out_bf16.as<__nv_bfloat16>(), num_splits, B, Hq);
+    return cuda_status(cudaGetLastError(), "qsa_split_kv_reduce_batched");
+  }
+  return Status::ok();
 }
 
 }  // namespace ait::kernels::qsa
