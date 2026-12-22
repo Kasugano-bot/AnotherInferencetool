@@ -318,7 +318,8 @@ def test_end_to_end_mini_qwen4_pack(cpp_verifier_bin: Path | None = None) -> Non
             p = out_dir / s["filename"]
             size = p.stat().st_size
             assert size % PACK_PAGE_ALIGNMENT == 0
-            hdr = p.read_bytes()[:PACK_PAGE_ALIGNMENT]
+            with open(p, "rb") as hf:
+                hdr = hf.read(PACK_PAGE_ALIGNMENT)
             parsed = validate_shard_header_bytes(hdr, size)
             assert parsed["num_tensors"] == s["num_tensors"]
 

@@ -77,13 +77,14 @@ def cmd_pack_check(hf_dir: Path, pack_dir: Path, min_w4_cos: float = 0.9945) -> 
         (t["shard"], t["name"]): t for t in manifest["tensors"]
     }
 
-    # 1. Verify every shard header CRC64 & 4096B page alignment
+    # 1. Verify every shard header CRC64 & 4096B page alignment (read ONLY the 4096B header!)
     for s in manifest["shards"]:
         p = pack_dir / s["filename"]
         size = p.stat().st_size
         if size % 4096 != 0:
             raise AssertionError(f"Shard {s['filename']} size {size} is not 4096B aligned")
-        validate_shard_header_bytes(p.read_bytes()[:4096], size)
+        with open(p, "rb") as hf:
+            validate_shard_header_bytes(hf.read(4096), size)
     print(f"[parity] Verified {len(manifest['shards'])} shard headers (CRC64 + 4096B alignment)")
 
     # 2. Verify EP=2 Layer-0 MoE expert 0 (gpu0.bin) AND expert 128 (gpu1.bin)
