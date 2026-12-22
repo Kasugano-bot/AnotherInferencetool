@@ -20,6 +20,11 @@ Status apply_mrope_bf16(TensorView&, TensorView&, const TensorView&, double, flo
                         const std::array<int32_t, 3>&, void*) {
   return Status::error("CUDA disabled");
 }
+Status apply_mrope_batched_bf16(TensorView&, TensorView&, const int32_t*, const int32_t*,
+                                const int32_t*, const int32_t*, int32_t, double, float, bool,
+                                const std::array<int32_t, 3>&, void*) {
+  return Status::error("CUDA disabled");
+}
 Status hc_pre_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorView&, TensorView&,
                        float, void*, size_t, void*) {
   return Status::error("CUDA disabled");
@@ -35,6 +40,13 @@ Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const QuantLinea
                           const QuantLinearDesc&, const TensorView&, const TensorView&,
                           const TensorView&, const TensorView&, TensorView&, TensorView&,
                           float, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status ple_conv_gate_batched_bf16(const TensorView&, const TensorView&, const QuantLinearDesc&,
+                                  const QuantLinearDesc&, const TensorView&, const TensorView&,
+                                  const TensorView&, const TensorView&, TensorView&,
+                                  const int32_t*, int32_t, TensorView&, float, void*, size_t,
+                                  void*) {
   return Status::error("CUDA disabled");
 }
 Status mtp_input_fuse_bf16(const TensorView&, const TensorView&, const TensorView&,
@@ -100,6 +112,12 @@ Status deltanet_decode_step(const TensorView&, const TensorView&, const TensorVi
                             TensorView&, const DeltaNetParams&, void*) {
   return Status::error("CUDA disabled");
 }
+Status deltanet_decode_batched(const TensorView&, const TensorView&, const TensorView&,
+                               const TensorView&, const TensorView&, const TensorView&,
+                               const TensorView&, const TensorView&, TensorView&, TensorView&,
+                               const int32_t*, int32_t, TensorView&, const DeltaNetParams&, void*) {
+  return Status::error("CUDA disabled");
+}
 Status deltanet_prefill_chunkwise(const TensorView&, const TensorView&, const TensorView&,
                                   const TensorView&, const TensorView&, const TensorView&,
                                   const TensorView&, const TensorView&, DeltaNetLayerState&,
@@ -129,6 +147,25 @@ Status qsa_sparse_decode_attn(const TensorView&, const TensorView&, const QsaLay
 Status qsa_prefill_attn(const TensorView&, const TensorView&, const TensorView&,
                         const TensorView&, const QsaLayerCacheView&, const TensorView&,
                         int32_t, TensorView&, float, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status qsa_indexer_compress_k_batched_bf16(const TensorView&, const TensorView&, const TensorView&,
+                                           double, const std::array<int32_t, 3>&, float,
+                                           QsaLayerCacheView&, const QsaBatchedSlotViews&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status qsa_kv_append_batched(const TensorView&, const TensorView&, QsaLayerCacheView&,
+                             const QsaBatchedSlotViews&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status qsa_indexer_topk_batched(const TensorView&, const QsaLayerCacheView&,
+                                const QsaBatchedSlotViews&, TensorView&, TensorView&,
+                                TensorView&, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status qsa_sparse_decode_attn_batched(const TensorView&, const TensorView&,
+                                      const QsaLayerCacheView&, const QsaBatchedSlotViews&,
+                                      const TensorView&, TensorView&, float, void*, size_t, void*) {
   return Status::error("CUDA disabled");
 }
 }  // namespace qsa

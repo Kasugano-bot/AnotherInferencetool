@@ -63,6 +63,27 @@ Status apply_mrope_bf16(TensorView& q_inout,
                         const std::array<int32_t, 3>& mrope_section,
                         void* cuda_stream);
 
+// Batched 3D Multimodal RoPE (mRoPE) for Continuous Batching Decode (B = 1..4, 1 token/slot).
+// Applies mRoPE in-place to Q [B, Hq, D] and optional K [B, Hkv, D] (k_inout may be empty for Indexer Q).
+// Position resolution per batch item b in [0..batch_size-1] (100% CUDA-Graph capturable):
+//   - If d_pos_ids_3d != nullptr: reads explicit 3D int32 positions (t, h, w) from d_pos_ids_3d[dim * B + b]
+//     (layout [3, B] int32, matching apply_mrope_bf16).
+//   - Otherwise (d_pos_ids_3d == nullptr): resolves slot = (d_slot_ids ? d_slot_ids[b] : b),
+//     pos = d_start_pos_per_slot[slot] + (d_mrope_delta_per_slot ? d_mrope_delta_per_slot[slot] : 0),
+//     and uses (pos, pos, pos) for (t, h, w) with zero host position staging!
+Status apply_mrope_batched_bf16(TensorView& q_inout,
+                                TensorView& k_inout,
+                                const int32_t* d_pos_ids_3d,
+                                const int32_t* d_slot_ids,
+                                const int32_t* d_start_pos_per_slot,
+                                const int32_t* d_mrope_delta_per_slot,
+                                int32_t batch_size,
+                                double rope_theta,
+                                float partial_rotary_factor,
+                                bool mrope_interleaved,
+                                const std::array<int32_t, 3>& mrope_section,
+                                void* cuda_stream);
+
 // 4-stream Hyper-Connection (HC-4, stream width 4 x 2048 = 8192) GatedResidual equations:
 //   H_n = GroupedRMSNorm_1p(H, group=2048)
 //   M   = sigmoid(W_up(silu(W_down(H_n) / 4.0)))             -> [T, 4, 2048]
@@ -114,6 +135,32 @@ Status ple_conv_gate_bf16(const TensorView& engram_emb_bf16,  // [T, 2048] from 
                           void* workspace,
                           size_t workspace_bytes,
                           void* cuda_stream);
+
+// Batched Layer-1 PLE / Engram projection + signed-sqrt gating + dilated causal conv1d (k=4, d=3, state_len=9)
+// for Continuous Batching Decode (B active slots, 1 token/slot, 100% CUDA-Graph capturable).
+// Shares 100% of key_proj/val_proj weight reads across all B tokens; updates ONLY conv_states_pool[slot]
+// where slot = (d_slot_ids ? d_slot_ids[b] : b) for b in [0..batch_size-1] (inactive slots untouched).
+//   engram_emb_bf16:  [B, 2048] BF16
+//   hc_stream_in:     [B, 8192] BF16
+//   conv_states_pool: [max_slots, 8192, 9] BF16
+//   d_slot_ids:       device int32 [B] (distinct active slots in [0..max_slots-1]; identity if nullptr)
+//   hc_stream_out:    [B, 8192] BF16 (must not alias hc_stream_in)
+Status ple_conv_gate_batched_bf16(const TensorView& engram_emb_bf16,
+                                  const TensorView& hc_stream_in,
+                                  const QuantLinearDesc& key_proj,
+                                  const QuantLinearDesc& val_proj,
+                                  const TensorView& conv1d_weight,
+                                  const TensorView& norm_query,
+                                  const TensorView& norm_key,
+                                  const TensorView& norm_conv,
+                                  TensorView& conv_states_pool,
+                                  const int32_t* d_slot_ids,
+                                  int32_t batch_size,
+                                  TensorView& hc_stream_out,
+                                  float eps,
+                                  void* workspace,
+                                  size_t workspace_bytes,
+                                  void* cuda_stream);
 
 // MTP input fusion:
 //   e = fc_embedding(GemmaRMSNorm_1p(embed(tok), 2048))
@@ -301,6 +348,37 @@ Status deltanet_decode_step(const TensorView& qkv_proj,
                             const DeltaNetParams& params,
                             void* cuda_stream);
 
+// Batched 1-step Continuous Batching Decode across B active slots (1 token/slot, 100% CUDA-Graph capturable).
+// Processes all B active tokens simultaneously; each batch row b in [0..batch_size-1] reads and updates
+// ONLY slot = (d_slot_ids ? d_slot_ids[b] : b) in ssm_states_pool and conv_states_pool (inactive slots untouched).
+//   qkv_proj:         [B, conv_dim_local] (or [B, 1, 4096]) BF16
+//   z_proj:           [B, num_v_heads_local * val_head_dim] (or [B, 1, 2048]) BF16
+//   conv_weight:      [conv_dim_local, conv_kernel_size] BF16
+//   a_proj, b_proj:   [B, num_v_heads_local] (or [B, 1, 16]) BF16
+//   a_log, dt_bias:   [num_v_heads_local] FP32/BF16
+//   norm_weight:      [val_head_dim] BF16/FP32 (standard-w sigmoid-gated RMSNorm, NO +1.0!)
+//   ssm_states_pool:  [max_slots, num_v_heads_local, key_head_dim, val_head_dim] FP32
+//   conv_states_pool: [max_slots, conv_dim_local, conv_kernel_size - 1] BF16
+//                     (history len = 3 for k=4, matching DeltaNetLayerState::conv_state so slot s == slice_dim0(s, 1))
+//   d_slot_ids:       device int32 [B] (distinct active slots in [0..max_slots-1]; identity if nullptr)
+//   batch_size:       number of active slots B (1..max_slots)
+//   out_bf16:         [B, num_v_heads_local, val_head_dim] BF16
+Status deltanet_decode_batched(const TensorView& qkv_proj,
+                               const TensorView& z_proj,
+                               const TensorView& conv_weight,
+                               const TensorView& a_proj,
+                               const TensorView& b_proj,
+                               const TensorView& a_log,
+                               const TensorView& dt_bias,
+                               const TensorView& norm_weight,
+                               TensorView& ssm_states_pool,
+                               TensorView& conv_states_pool,
+                               const int32_t* d_slot_ids,
+                               int32_t batch_size,
+                               TensorView& out_bf16,
+                               const DeltaNetParams& params,
+                               void* cuda_stream);
+
 // Chunkwise-64 Parallel Prefill:
 // Converts sequential DeltaNet recurrence into intra-chunk Tensor Core GEMMs + inter-chunk state scan.
 Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,      // [batch, seq_len, conv_dim_local]
@@ -361,10 +439,62 @@ struct QsaLayerCacheView {
   // or -1 if the block is currently Cold in Tier-1 Pinned RAM!
   TensorView block_table;  // int32 [max_blocks]
 
+  // Optional physical block map for GPU-resident `indexer_k_fp8` / `indexer_k_scales`:
+  // int32 [max_blocks] mapping logical micro-block ID -> physical indexer block in [0..max_blocks-1].
+  // When empty (default, 100% backwards compatible with B=1), indexer_k_fp8 uses identity `phys = logical`.
+  // When non-empty (e.g. chunked prefill for slot s in 4-way Continuous Batching sharing ONE 65,536-block
+  // pool), qsa_indexer_compress_k_bf16 and qsa_indexer_topk translate `logical_blk -> indexer_block_table[logical_blk]`.
+  TensorView indexer_block_table;  // optional int32 [max_blocks]
+
   // Optional device-side dynamic position pointers for CUDA Graph capture (Decode/MTP M <= 8).
   // When nullptr, kernels fall back to host `start_pos` and `cache.seq_len` (100% backwards compatible).
   const int32_t* d_start_pos = nullptr;  // device int32[1]: dynamic start_pos for compress_k & kv_append
   const int32_t* d_seq_len = nullptr;    // device int32[1]: dynamic post-append seq_len for indexer_topk & sparse_decode_attn
+};
+
+// ===========================================================================
+// Shared Dynamic 256K Paged KV Pool Descriptor for Continuous Batching (B = 1..4)
+//
+// PHYSICAL BLOCK INDEXING INVARIANT (ZERO extra KV/Indexer VRAM across all slots!):
+//   All `max_blocks = 65536` (256K tokens) live in ONE shared `cache.indexer_k_fp8` /
+//   `cache.indexer_k_scales` AND ONE shared `cache.k_pool` / `cache.v_pool` per QSA layer.
+//   Each concurrent slot `s in [0..max_slots-1]` owns a logical->physical row
+//   `d_all_block_tables[s * max_blocks_per_slot + logical_blk]`:
+//     1. Non-tiered VRAM modes (`Fp4Vram` / `Fp8Vram`, where `num_gpu_slots == max_blocks`):
+//        `d_all_indexer_block_tables` is `nullptr`. BOTH `indexer_k_fp8`/`indexer_k_scales`
+//        AND `k_pool`/`v_pool`/`k_scales`/`v_scales` are indexed by the EXACT SAME physical
+//        block ID `phys_blk = d_all_block_tables[s * max_blocks_per_slot + logical_blk]`.
+//     2. Tiered KV modes (`Fp8Tiered` / `Bf16Tiered`, where KV blocks may be evicted to `-1`
+//        in `d_all_block_tables` while all 65,536 FP8 indexer keys remain GPU-resident):
+//        `d_all_indexer_block_tables` (non-null) maps `(s, logical_blk) -> idx_phys_blk in
+//        [0..max_blocks-1]` for `indexer_k_fp8`/`indexer_k_scales`, while `d_all_block_tables`
+//        maps `(s, logical_blk) -> kv_phys_blk in [0..num_gpu_slots-1]` (or `-1` if cold).
+//   `selected_blocks` and `miss_blocks` ALWAYS hold per-slot LOGICAL block IDs in
+//   `[0..seq_len[s]/block_size - 1]` (padded with `-1`), guaranteeing 100% conversation
+//   isolation across slots and seamless cold-miss resolution before attention.
+// ===========================================================================
+struct QsaBatchedSlotViews {
+  int32_t batch_size = 0;                 // Active batch size B (1..max_slots)
+  int32_t max_slots = 4;                  // Total concurrent slot pool capacity (1..4)
+  int32_t max_blocks_per_slot = 65536;    // Logical block table stride per slot (max_context / block_size)
+
+  // Device-resident per-step active slot routing & per-slot sequence lengths (CUDA-Graph capturable):
+  const int32_t* d_slot_ids = nullptr;              // device int32 [B]: active slot index per batch row (identity if nullptr)
+  const int32_t* d_start_pos_per_slot = nullptr;    // device int32 [max_slots]: pre-append token pos per slot
+  const int32_t* d_seq_len_per_slot = nullptr;      // device int32 [max_slots]: post-append seq_len (start_pos + 1) per slot
+  const int32_t* d_mrope_delta_per_slot = nullptr;  // optional device int32 [max_slots]: mRoPE delta if pos_ids omitted
+
+  // Flat [max_slots, max_blocks_per_slot] row-major physical block tables on device:
+  const int32_t* d_all_block_tables = nullptr;          // device int32 [max_slots * max_blocks_per_slot] (KV phys blk or -1)
+  const int32_t* d_all_indexer_block_tables = nullptr;  // optional device int32 [max_slots * max_blocks_per_slot] (nullptr -> reuse d_all_block_tables)
+
+  // Per-slot cross-step incomplete 0..3 token Indexer K tail buffers on device (mutated in-place by compress_k_batched):
+  //   indexer_k_tails_pool:              [max_slots, block_size=4, indexer_kv_heads=1, indexer_head_dim=128] BF16
+  //   d_indexer_tail_start_pos_per_slot: [max_slots, 3] int32 ({t, h, w} 3D mRoPE pos of each slot's tail block token 0)
+  //   d_indexer_tail_len_per_slot:       optional [max_slots] int32 (when nullptr, derived as d_start_pos_per_slot[slot] % block_size)
+  void* indexer_k_tails_pool = nullptr;
+  int32_t* d_indexer_tail_start_pos_per_slot = nullptr;
+  int32_t* d_indexer_tail_len_per_slot = nullptr;
 };
 
 // Compress per-token raw indexer_k_raw_bf16 [batch, num_tokens, 1, 128] across 4-token blocks:
@@ -430,6 +560,69 @@ Status qsa_prefill_attn(const TensorView& q_bf16,          // [batch, chunk_len,
                         void* workspace,
                         size_t workspace_bytes,
                         void* cuda_stream);
+
+// --- Batched Continuous-Batching Decode QSA Kernels (B = 1..4, 1 token/slot, CUDA-Graph capturable) ---
+
+// Compress any newly completed 4-token blocks across B active slots into shared cache.indexer_k_fp8 / scales
+// using each slot's physical block table (`idx_phys_blk = idx_bt[slot * max_blocks + logical_blk]`), and
+// update each slot's incomplete tail in `slots.indexer_k_tails_pool[slot]` & `d_indexer_tail_start_pos_per_slot[slot*3..]`.
+//   indexer_k_raw_bf16: [B, 1, 128] (or [B, 128]) BF16
+//   pos_ids:            [3, B] INT32/INT64 (or empty to derive pos = d_start_pos_per_slot[slot] + delta)
+Status qsa_indexer_compress_k_batched_bf16(const TensorView& indexer_k_raw_bf16,
+                                           const TensorView& k_layernorm_weight,
+                                           const TensorView& pos_ids,
+                                           double rope_theta,
+                                           const std::array<int32_t, 3>& mrope_section,
+                                           float eps,
+                                           QsaLayerCacheView& cache,
+                                           const QsaBatchedSlotViews& slots,
+                                           void* cuda_stream);
+
+// Append 1 new K/V token per active slot b in [0..B-1] into shared cache.k_pool / cache.v_pool (+ scales)
+// using `kv_phys_blk = slots.d_all_block_tables[slot * max_blocks_per_slot + (pos / block_size)]`.
+//   k_bf16, v_bf16: [B, num_kv_heads_local, head_dim] BF16
+Status qsa_kv_append_batched(const TensorView& k_bf16,
+                             const TensorView& v_bf16,
+                             QsaLayerCacheView& cache,
+                             const QsaBatchedSlotViews& slots,
+                             void* cuda_stream);
+
+// Batched Warp-Parallel FP8 Indexer Top-K across B active slots (scores each slot's own physical blocks
+// [0..seq_len[slot]/4 - 1] via `idx_bt` and writes Top-K_sel LOGICAL block IDs into selected_blocks[b, :]).
+// Optionally populates cold KV miss_blocks[b, :] & miss_count[b] where d_all_block_tables[slot, bid] < 0.
+//   indexer_q_bf16:  [B, indexer_n_heads, indexer_head_dim] BF16
+//   selected_blocks: [B, K_sel] INT32 (per-slot logical block IDs, padded with -1)
+//   miss_blocks:     optional [B, K_miss] INT32 (may be empty)
+//   miss_count:      optional [B] INT32 (may be empty)
+Status qsa_indexer_topk_batched(const TensorView& indexer_q_bf16,
+                                const QsaLayerCacheView& cache,
+                                const QsaBatchedSlotViews& slots,
+                                TensorView& selected_blocks,
+                                TensorView& miss_blocks,
+                                TensorView& miss_count,
+                                void* workspace,
+                                size_t workspace_bytes,
+                                void* cuda_stream);
+
+// Batched Sparse FlashDecoding across B active slots (1 query token/slot, 100% isolated per conversation).
+// Attends each slot b's own selected logical blocks selected_blocks[b, :] (or 0..num_complete-1 when
+// num_complete <= K_sel) + slot b's incomplete tail block (0..3 tokens) in shared cache.k_pool / cache.v_pool
+// via `kv_phys_blk = slots.d_all_block_tables[slot * max_blocks_per_slot + logical_blk]`, with optional
+// fused `out *= sigmoid(output_gate_bf16)`.
+//   q_bf16:           [B, Hq_local, head_dim] BF16
+//   output_gate_bf16: [B, Hq_local, head_dim] BF16 or empty
+//   selected_blocks:  [B, K_sel] INT32 (logical block IDs from qsa_indexer_topk_batched)
+//   out_bf16:         [B, Hq_local, head_dim] BF16
+Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
+                                      const TensorView& output_gate_bf16,
+                                      const QsaLayerCacheView& cache,
+                                      const QsaBatchedSlotViews& slots,
+                                      const TensorView& selected_blocks,
+                                      TensorView& out_bf16,
+                                      float softmax_scale,
+                                      void* workspace,
+                                      size_t workspace_bytes,
+                                      void* cuda_stream);
 
 }  // namespace qsa
 

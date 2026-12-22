@@ -2653,4 +2653,47 @@ Status mtp_verify_tokens(const TensorView& target_logits,
   return cuda_status(cudaGetLastError(), "mtp_accept_compare_kernel");
 }
 
+// TODO(cb-kernels): Replace stubs below with true B=1..4 CUDA-Graph capturable batched kernels.
+Status apply_mrope_batched_bf16(TensorView& q_inout,
+                                TensorView& k_inout,
+                                const int32_t* d_pos_ids_3d,
+                                const int32_t* d_slot_ids,
+                                const int32_t* d_start_pos_per_slot,
+                                const int32_t* d_mrope_delta_per_slot,
+                                int32_t batch_size,
+                                double rope_theta,
+                                float partial_rotary_factor,
+                                bool mrope_interleaved,
+                                const std::array<int32_t, 3>& mrope_section,
+                                void* cuda_stream) {
+  (void)q_inout; (void)k_inout; (void)d_pos_ids_3d; (void)d_slot_ids;
+  (void)d_start_pos_per_slot; (void)d_mrope_delta_per_slot; (void)batch_size;
+  (void)rope_theta; (void)partial_rotary_factor; (void)mrope_interleaved;
+  (void)mrope_section; (void)cuda_stream;
+  return Status::error("ops::apply_mrope_batched_bf16: not yet implemented (pending cb-kernels)");
+}
+
+Status ple_conv_gate_batched_bf16(const TensorView& engram_emb_bf16,
+                                  const TensorView& hc_stream_in,
+                                  const QuantLinearDesc& key_proj,
+                                  const QuantLinearDesc& val_proj,
+                                  const TensorView& conv1d_weight,
+                                  const TensorView& norm_query,
+                                  const TensorView& norm_key,
+                                  const TensorView& norm_conv,
+                                  TensorView& conv_states_pool,
+                                  const int32_t* d_slot_ids,
+                                  int32_t batch_size,
+                                  TensorView& hc_stream_out,
+                                  float eps,
+                                  void* workspace,
+                                  size_t workspace_bytes,
+                                  void* cuda_stream) {
+  (void)engram_emb_bf16; (void)hc_stream_in; (void)key_proj; (void)val_proj;
+  (void)conv1d_weight; (void)norm_query; (void)norm_key; (void)norm_conv;
+  (void)conv_states_pool; (void)d_slot_ids; (void)batch_size; (void)hc_stream_out;
+  (void)eps; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
+  return Status::error("ops::ple_conv_gate_batched_bf16: not yet implemented (pending cb-kernels)");
+}
+
 }  // namespace ait::kernels::ops

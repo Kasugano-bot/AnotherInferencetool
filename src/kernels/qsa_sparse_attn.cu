@@ -1553,4 +1553,57 @@ Status qsa_prefill_attn(const TensorView& q_bf16,
   return cuda_status(cudaGetLastError(), "qsa_prefill_attn");
 }
 
+// TODO(cb-kernels): Replace stubs below with true B=1..4 batched QSA shared-pool kernels.
+Status qsa_indexer_compress_k_batched_bf16(const TensorView& indexer_k_raw_bf16,
+                                           const TensorView& k_layernorm_weight,
+                                           const TensorView& pos_ids,
+                                           double rope_theta,
+                                           const std::array<int32_t, 3>& mrope_section,
+                                           float eps,
+                                           QsaLayerCacheView& cache,
+                                           const QsaBatchedSlotViews& slots,
+                                           void* cuda_stream) {
+  (void)indexer_k_raw_bf16; (void)k_layernorm_weight; (void)pos_ids; (void)rope_theta;
+  (void)mrope_section; (void)eps; (void)cache; (void)slots; (void)cuda_stream;
+  return Status::error("qsa::qsa_indexer_compress_k_batched_bf16: not yet implemented (pending cb-kernels)");
+}
+
+Status qsa_kv_append_batched(const TensorView& k_bf16,
+                             const TensorView& v_bf16,
+                             QsaLayerCacheView& cache,
+                             const QsaBatchedSlotViews& slots,
+                             void* cuda_stream) {
+  (void)k_bf16; (void)v_bf16; (void)cache; (void)slots; (void)cuda_stream;
+  return Status::error("qsa::qsa_kv_append_batched: not yet implemented (pending cb-kernels)");
+}
+
+Status qsa_indexer_topk_batched(const TensorView& indexer_q_bf16,
+                                const QsaLayerCacheView& cache,
+                                const QsaBatchedSlotViews& slots,
+                                TensorView& selected_blocks,
+                                TensorView& miss_blocks,
+                                TensorView& miss_count,
+                                void* workspace,
+                                size_t workspace_bytes,
+                                void* cuda_stream) {
+  (void)indexer_q_bf16; (void)cache; (void)slots; (void)selected_blocks;
+  (void)miss_blocks; (void)miss_count; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
+  return Status::error("qsa::qsa_indexer_topk_batched: not yet implemented (pending cb-kernels)");
+}
+
+Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
+                                      const TensorView& output_gate_bf16,
+                                      const QsaLayerCacheView& cache,
+                                      const QsaBatchedSlotViews& slots,
+                                      const TensorView& selected_blocks,
+                                      TensorView& out_bf16,
+                                      float softmax_scale,
+                                      void* workspace,
+                                      size_t workspace_bytes,
+                                      void* cuda_stream) {
+  (void)q_bf16; (void)output_gate_bf16; (void)cache; (void)slots; (void)selected_blocks;
+  (void)out_bf16; (void)softmax_scale; (void)workspace; (void)workspace_bytes; (void)cuda_stream;
+  return Status::error("qsa::qsa_sparse_decode_attn_batched: not yet implemented (pending cb-kernels)");
+}
+
 }  // namespace ait::kernels::qsa

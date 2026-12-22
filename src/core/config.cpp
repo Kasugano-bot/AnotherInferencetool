@@ -154,6 +154,8 @@ int32_t ModelConfig::num_deltanet_layers() const {
 }
 
 void apply_profile_defaults(RuntimeConfig& cfg) {
+  cfg.max_batch_size =
+      std::clamp<uint32_t>(cfg.max_batch_size, 1u, RuntimeConfig::kMaxSupportedBatchSize);
   if (!cfg.kv_mode_explicit) {
     cfg.kv_mode = (cfg.profile == Profile::Speed) ? KvMode::Fp4Vram : KvMode::Fp8Tiered;
   }
@@ -241,6 +243,14 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
         error_msg = "Invalid --prefill-chunk: " + v;
         return false;
       }
+    } else if (arg == "--max-batch-size") {
+      std::string v;
+      uint32_t b = 0;
+      if (!need_val(v) || !parse_u32(v, b)) {
+        error_msg = "Invalid --max-batch-size (expected 1..4): " + v;
+        return false;
+      }
+      out.max_batch_size = std::clamp<uint32_t>(b, 1u, RuntimeConfig::kMaxSupportedBatchSize);
     } else if (arg == "--host") {
       if (!need_val(out.host)) return false;
     } else if (arg == "--port" || arg == "-p") {
@@ -488,22 +498,52 @@ VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeC
   // MTP: 0.8586B total (1 full QSA+MoE+HC layer), EP=2/TP=2 -> 0.429B/GPU -> 0.22 GiB (W4) / 0.25 GiB (W8 dense).
   est.mtp_gib = (rt.mtp_steps > 0) ? (is_w8 ? 0.25 : 0.22) : 0.0;
 
-  // 30L DeltaNet FP32 recurrent state (TP=2: 16 v_heads/GPU x 128 x 128 x 4B) = 0.029 GiB/GPU.
+  // Per-slot recurrent states + paged block tables across max_slots = clamp(max_batch_size, 1, 4):
+  //   - 30L DeltaNet FP32 SSM state (TP=2: 16 v_heads/GPU x 128 x 128 x 4B) = 30.00 MiB/slot/GPU
+  //   - 30L DeltaNet BF16 Conv1D state (4096 x 3 x 2B)                      =  0.70 MiB/slot/GPU
+  //   - Layer-1 PLE dilated Conv1D state (8192 x 9 x 2B)                    =  0.14 MiB/slot/GPU
+  //   - Per-slot QSA block table(s) + 11L indexer 4-token tail buffers      = ~0.26 MiB/slot (VRAM)
+  //                                                                           or ~2.76 MiB/slot (tiered)
+  //   Total ~31.1-33.6 MiB/slot/GPU -> ~124-134 MiB/GPU for 4 concurrent slots (shared 256K KV pool
+  //   adds ZERO extra KV/Indexer VRAM!).
   const double ctx_scale = static_cast<double>(rt.max_context) / 262144.0;
   const int32_t n_dn = model.layer_types.empty() ? 30 : model.num_deltanet_layers();
   // Note: mtp.layers.0 is ALSO a full QSA layer -> 11 QSA layers (10 main + 1 MTP) when MTP enabled!
   const int32_t n_qsa_main = model.layer_types.empty() ? 10 : model.num_qsa_layers();
   const int32_t n_qsa_total = n_qsa_main + (rt.mtp_steps > 0 ? model.num_nextn_predict_layers : 0);
-
-  const double dn_bytes_per_gpu = static_cast<double>(n_dn) *
-                                  (static_cast<double>(model.deltanet_num_v_heads) / 2.0) *
-                                  static_cast<double>(model.deltanet_key_head_dim) *
-                                  static_cast<double>(model.deltanet_value_head_dim) * 4.0;
-  est.deltanet_state_gib = dn_bytes_per_gpu / kGiB;
-
-  // 10+1 QSA layers 256K FP8 Indexer (65,536 blocks x 1 kv_head x 128 dim x 1.0625 B) = 0.091 GiB/GPU.
   const double num_blocks = static_cast<double>(rt.max_context) /
                             static_cast<double>(std::max(1, model.qsa_block_size));
+  const uint32_t max_slots =
+      std::clamp<uint32_t>(rt.max_batch_size, 1u, RuntimeConfig::kMaxSupportedBatchSize);
+  const bool is_tiered_kv =
+      (rt.kv_mode == KvMode::Fp8Tiered || rt.kv_mode == KvMode::Bf16Tiered);
+
+  const double conv_dim_local =
+      (static_cast<double>(model.deltanet_num_k_heads) * model.deltanet_key_head_dim * 2.0 +
+       static_cast<double>(model.deltanet_num_v_heads) * model.deltanet_value_head_dim) /
+      2.0;
+  const double conv_hist = static_cast<double>(std::max<int32_t>(1, model.deltanet_conv_kernel_size - 1));
+  const double dn_ssm_bytes_per_slot = static_cast<double>(n_dn) *
+                                       (static_cast<double>(model.deltanet_num_v_heads) / 2.0) *
+                                       static_cast<double>(model.deltanet_key_head_dim) *
+                                       static_cast<double>(model.deltanet_value_head_dim) * 4.0;
+  const double dn_conv_bytes_per_slot =
+      static_cast<double>(n_dn) * conv_dim_local * conv_hist * 2.0;
+  const double ple_conv_bytes_per_slot =
+      static_cast<double>(model.hc_stream_dim()) *
+      static_cast<double>(model.engram_conv_state_len()) * 2.0;
+  const double slot_bt_bytes_per_slot =
+      static_cast<double>(is_tiered_kv ? n_qsa_total : 1) * num_blocks * 4.0;
+  const double slot_idx_tail_bytes_per_slot =
+      static_cast<double>(n_qsa_total) * static_cast<double>(std::max(1, model.qsa_block_size)) *
+      static_cast<double>(model.qsa_indexer_kv_heads) *
+      static_cast<double>(model.qsa_indexer_head_dim) * 2.0;
+  const double per_slot_state_bytes = dn_ssm_bytes_per_slot + dn_conv_bytes_per_slot +
+                                      ple_conv_bytes_per_slot + slot_bt_bytes_per_slot +
+                                      slot_idx_tail_bytes_per_slot;
+  est.deltanet_state_gib = (static_cast<double>(max_slots) * per_slot_state_bytes) / kGiB;
+
+  // 10+1 QSA layers shared 256K FP8 Indexer (65,536 blocks x 1 kv_head x 128 dim x 1.0625 B) = 0.091 GiB/GPU.
   const double idx_bytes = static_cast<double>(n_qsa_total) * num_blocks *
                            static_cast<double>(model.qsa_indexer_kv_heads) *
                            static_cast<double>(model.qsa_indexer_head_dim) * 1.0625;

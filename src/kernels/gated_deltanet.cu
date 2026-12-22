@@ -805,4 +805,26 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
   return Status::ok();
 }
 
+// TODO(cb-kernels): Replace stub below with true B=1..4 single-launch batched DeltaNet decode kernel.
+Status deltanet_decode_batched(const TensorView& qkv_proj,
+                               const TensorView& z_proj,
+                               const TensorView& conv_weight,
+                               const TensorView& a_proj,
+                               const TensorView& b_proj,
+                               const TensorView& a_log,
+                               const TensorView& dt_bias,
+                               const TensorView& norm_weight,
+                               TensorView& ssm_states_pool,
+                               TensorView& conv_states_pool,
+                               const int32_t* d_slot_ids,
+                               int32_t batch_size,
+                               TensorView& out_bf16,
+                               const DeltaNetParams& params,
+                               void* cuda_stream) {
+  (void)qkv_proj; (void)z_proj; (void)conv_weight; (void)a_proj; (void)b_proj;
+  (void)a_log; (void)dt_bias; (void)norm_weight; (void)ssm_states_pool; (void)conv_states_pool;
+  (void)d_slot_ids; (void)batch_size; (void)out_bf16; (void)params; (void)cuda_stream;
+  return Status::error("deltanet::deltanet_decode_batched: not yet implemented (pending cb-kernels)");
+}
+
 }  // namespace ait::kernels::deltanet

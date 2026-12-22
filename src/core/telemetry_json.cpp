@@ -13,6 +13,8 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   eng["engram_mode"] = snap.engine.engram_mode;
   eng["mtp_steps"] = snap.engine.mtp_steps;
   eng["max_context"] = snap.engine.max_context;
+  eng["max_batch_size"] = snap.engine.max_batch_size;
+  eng["active_batch_size"] = snap.engine.active_batch_size;
   eng["p2p_enabled"] = snap.engine.p2p_enabled;
   eng["transport"] = snap.engine.transport;
   eng["cuda_graph_active"] = snap.engine.cuda_graph_active;
@@ -102,6 +104,8 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   JsonValue inf = JsonValue::object();
   inf["decode_tps"] = snap.inference.decode_tps;
   inf["raw_tps_no_mtp"] = snap.inference.raw_tps_no_mtp;
+  inf["aggregate_decode_tps"] = snap.inference.aggregate_decode_tps;
+  inf["per_slot_decode_tps"] = snap.inference.per_slot_decode_tps;
   inf["prefill_tps"] = snap.inference.prefill_tps;
   inf["last_ttft_ms"] = snap.inference.last_ttft_ms;
   inf["avg_ttft_ms"] = snap.inference.avg_ttft_ms;
