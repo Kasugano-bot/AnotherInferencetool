@@ -1,0 +1,57 @@
+# Build artifacts
+build/
+build-*/
+cmake-build-*/
+out/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.cubin
+*.ptx
+*.fatbin
+compile_commands.json
+.ninja_deps
+.ninja_log
+
+# Model weights, packs, and runtime caches
+*.safetensors
+*.q4pack/
+*.bin
+*.gguf
+*.pt
+*.pth
+*.onnx
+radix_cache/
+data/models/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# WebUI / Node
+webui/node_modules/
+webui/dist/
+webui/.vite/
+npm-debug.log*
+pnpm-debug.log*
+
+# Editor / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.log
+/tmp/
