@@ -1,0 +1,21 @@
+{
+  "name": "ait-webui",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Qwen4-35B-A3B Dual RTX 3060 Hardware Telemetry & Multimodal Inference Console",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview",
+    "mock": "node scripts/mock-server.mjs"
+  },
+  "dependencies": {
+    "dompurify": "^3.2.6"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

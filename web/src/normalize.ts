@@ -1,0 +1,308 @@
+import type {
+  EngramMode,
+  GpuVramBreakdown,
+  KvMode,
+  NormalizedGpu,
+  NormalizedTelemetry,
+  PrecisionProfile,
+  RawGpuTelemetry,
+  RawTelemetrySnapshot,
+} from './types';
+
+function num(v: unknown, fallback = 0): number {
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function optPos(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null;
+}
+
+function clamp(v: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, v));
+}
+
+function parseThrottleFlags(raw: RawGpuTelemetry): {
+  thermal: boolean;
+  power: boolean;
+  labels: string[];
+} {
+  let thermal = Boolean(raw.thermal_throttle);
+  let power = Boolean(raw.power_throttle);
+  const labels: string[] = [];
+
+  if (Array.isArray(raw.throttle_reasons)) {
+    for (const reason of raw.throttle_reasons) {
+      const upper = String(reason).toUpperCase();
+      if (!upper || upper === 'NONE' || upper === 'OK' || upper === 'GPU_IDLE') continue;
+      if (upper.includes('THERM')) thermal = true;
+      if (upper.includes('POWER')) power = true;
+      labels.push(upper.replace(/_/g, ' '));
+    }
+  } else if (typeof raw.throttle_reasons === 'number' && raw.throttle_reasons > 0) {
+    // NVML bitmask conventions
+    const mask = raw.throttle_reasons;
+    if (mask & 0x04) {
+      power = true;
+      labels.push('SW POWER CAP');
+    }
+    if (mask & 0x20) {
+      thermal = true;
+      labels.push('SW THERMAL');
+    }
+    if (mask & 0x40) {
+      thermal = true;
+      labels.push('HW THERMAL');
+    }
+    if (mask & 0x80) {
+      power = true;
+      labels.push('HW POWER BRAKE');
+    }
+  }
+
+  if (thermal && !labels.some((l) => l.includes('THERM'))) labels.push('THERMAL THROTTLE');
+  if (power && !labels.some((l) => l.includes('POWER'))) labels.push('POWER CAP');
+  return { thermal, power, labels };
+}
+
+function normalizeGpu(raw: RawGpuTelemetry, idx: number): NormalizedGpu {
+  const id = typeof raw.id === 'number' ? raw.id : idx;
+  const pciBusId = raw.pci_bus_id || (id === 0 ? '0000:08:00.0' : '0000:09:00.0');
+  const codename =
+    raw.chip_codename ||
+    (pciBusId.includes(':08:') || id === 0 ? 'GA104' : 'GA106');
+  const tempC = num(raw.temp_c, 0);
+  const thermalState: 'cool' | 'warm' | 'hot' =
+    tempC >= 82 ? 'hot' : tempC >= 70 ? 'warm' : 'cool';
+
+  const vb = raw.vram_breakdown ?? {};
+  const breakdown: GpuVramBreakdown = {
+    moe_mb: num(vb.moe_mb),
+    dense_mb: num(vb.dense_mb),
+    lm_head_mb: num(vb.lm_head_mb),
+    mtp_mb: num(vb.mtp_mb),
+    deltanet_state_mb: num(vb.deltanet_state_mb),
+    qsa_indexer_mb: num(vb.qsa_indexer_mb),
+    hot_kv_mb: num(vb.hot_kv_mb),
+    arena_mb: num(vb.arena_mb),
+    arena_peak_mb: num(vb.arena_peak_mb),
+  };
+
+  const pstateRaw = raw.pstate;
+  const pstate =
+    typeof pstateRaw === 'string' && pstateRaw.trim()
+      ? pstateRaw.trim().toUpperCase()
+      : typeof pstateRaw === 'number'
+        ? `P${pstateRaw}`
+        : num(raw.gpu_util_pct) > 15
+          ? 'P0'
+          : 'P8';
+
+  const throttle = parseThrottleFlags(raw);
+  const vramUsableMb =
+    optPos(raw.vram_usable_mb) ?? optPos(raw.vram_total_mb) ?? 11930.0;
+
+  return {
+    id,
+    name: raw.name || 'NVIDIA GeForce RTX 3060',
+    codename,
+    pciBusId,
+    tempC,
+    thermalState,
+    fanPct: clamp(num(raw.fan_pct), 0, 100),
+    powerW: num(raw.power_w),
+    powerLimitW: optPos(raw.power_limit_w) ?? 170.0,
+    smClockMhz: Math.round(num(raw.sm_clock_mhz)),
+    memClockMhz: Math.round(num(raw.mem_clock_mhz)),
+    gpuUtilPct: clamp(num(raw.gpu_util_pct), 0, 100),
+    memUtilPct: clamp(num(raw.mem_util_pct), 0, 100),
+    vramUsedMb: num(raw.vram_used_mb),
+    vramUsableMb,
+    pcieTxMbps: num(raw.pcie_tx_mbps),
+    pcieRxMbps: num(raw.pcie_rx_mbps),
+    pstate,
+    pcieGen: Math.round(optPos(raw.pcie_gen) ?? 4),
+    pcieWidth: Math.round(optPos(raw.pcie_width) ?? 8),
+    thermalThrottle: throttle.thermal,
+    powerThrottle: throttle.power,
+    throttleLabels: throttle.labels,
+    breakdown,
+  };
+}
+
+export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemetry {
+  const eng = raw.engine ?? {};
+  const host = raw.host ?? {};
+  const inf = raw.inference ?? {};
+  const tiers = raw.tiers ?? {};
+
+  const profile: PrecisionProfile = eng.profile === 'fidelity' ? 'fidelity' : 'speed';
+  const kvMode = (eng.kv_mode as KvMode) || (profile === 'fidelity' ? 'fp8-tiered' : 'fp4-vram');
+  const engramMode = (eng.engram_mode as EngramMode) || 'ram-fp8';
+
+  const rawGpus = Array.isArray(raw.gpus) && raw.gpus.length > 0 ? raw.gpus : [{ id: 0 }, { id: 1 }];
+  const gpus = rawGpus.slice(0, 2).map((g, i) => normalizeGpu(g, i));
+
+  const cpuThreadsRaw =
+    host.cpu_threads_util_pct ?? host.cpu_threads_pct ?? host.cpu_per_core_pct;
+  const cpuThreadsPct =
+    Array.isArray(cpuThreadsRaw) && cpuThreadsRaw.length > 0
+      ? cpuThreadsRaw.map((v) => clamp(num(v), 0, 100))
+      : null;
+
+  const cpuClockGhz =
+    optPos(host.cpu_clock_ghz) ??
+    (optPos(host.cpu_clock_mhz) !== null ? (optPos(host.cpu_clock_mhz) as number) / 1000 : null);
+
+  const cpbEnabled =
+    typeof host.cpu_boost_enabled === 'boolean'
+      ? host.cpu_boost_enabled
+      : typeof host.cpb_enabled === 'boolean'
+        ? host.cpb_enabled
+        : null;
+
+  const cpuUtilPct = clamp(num(host.cpu_util_pct), 0, 100);
+  const cpbDisabledWarning =
+    (cpbEnabled === false && (cpuClockGhz === null || cpuClockGhz <= 3.7)) ||
+    (cpbEnabled === null && cpuClockGhz !== null && cpuClockGhz <= 3.63 && cpuClockGhz >= 3.45 && cpuUtilPct >= 15);
+
+  const cpuTempC = optPos(host.cpu_temp_c) ?? optPos(host.k10temp_c);
+
+  let loadAvg: [number, number, number] | null = null;
+  if (Array.isArray(host.load_avg) && host.load_avg.length >= 3) {
+    loadAvg = [num(host.load_avg[0]), num(host.load_avg[1]), num(host.load_avg[2])];
+  } else if (host.load_avg && !Array.isArray(host.load_avg)) {
+    loadAvg = [num(host.load_avg.m1), num(host.load_avg.m5), num(host.load_avg.m15)];
+  } else if (
+    typeof host.load_avg_1m === 'number' ||
+    typeof host.load_avg_5m === 'number' ||
+    typeof host.load_avg_15m === 'number'
+  ) {
+    loadAvg = [num(host.load_avg_1m), num(host.load_avg_5m), num(host.load_avg_15m)];
+  }
+
+  const ramTotalMb = Math.max(1024, optPos(host.ram_total_mb) ?? 65536);
+  const ramUsedMb = clamp(num(host.ram_used_mb), 0, ramTotalMb);
+  const rb = host.ram_breakdown ?? {};
+  const engramMb = num(rb.engram_mb);
+  const embedVitMb = num(rb.embed_mb) + num(rb.vit_mb);
+  const coldKvRadixMb = num(rb.cold_kv_mb) + num(rb.radix_l1_mb);
+  const engineRamSum = engramMb + embedVitMb + coldKvRadixMb;
+  const osMb =
+    typeof rb.os_mb === 'number' && Number.isFinite(rb.os_mb)
+      ? Math.max(0, rb.os_mb)
+      : Math.max(0, ramUsedMb - engineRamSum);
+  const freeMb =
+    typeof rb.free_mb === 'number' && Number.isFinite(rb.free_mb)
+      ? Math.max(0, rb.free_mb)
+      : Math.max(0, ramTotalMb - Math.max(ramUsedMb, engineRamSum + osMb));
+
+  const nvmeTotalGb = optPos(host.nvme_total_gb);
+  const nvmeUsedGb =
+    nvmeTotalGb !== null && typeof host.nvme_used_gb === 'number' && Number.isFinite(host.nvme_used_gb)
+      ? host.nvme_used_gb
+      : null;
+  const nvmeFreeGb =
+    optPos(host.nvme_free_gb) ??
+    (nvmeTotalGb !== null && nvmeUsedGb !== null ? Math.max(0, nvmeTotalGb - nvmeUsedGb) : null);
+
+  const decodeTps = num(inf.decode_tps);
+  const rawTpsNoMtp = num(inf.raw_tps_no_mtp);
+  const mtpAvgAccepted = Math.max(1.0, num(inf.mtp_avg_accepted_tokens, 1.0));
+  const explicitSpeedup = optPos(inf.mtp_speedup);
+  const computedSpeedup =
+    rawTpsNoMtp > 0.5 && decodeTps > 0.5 ? decodeTps / rawTpsNoMtp : mtpAvgAccepted;
+  const mtpSpeedup =
+    explicitSpeedup !== null && (explicitSpeedup > 1.01 || computedSpeedup <= 1.01)
+      ? explicitSpeedup
+      : computedSpeedup;
+
+  const swapTotalMb =
+    typeof host.swap_total_mb === 'number' && Number.isFinite(host.swap_total_mb)
+      ? host.swap_total_mb
+      : null;
+  const swapUsedMb =
+    typeof host.swap_used_mb === 'number' && Number.isFinite(host.swap_used_mb)
+      ? host.swap_used_mb
+      : null;
+  const ioUringHitRate =
+    typeof host.io_uring_hit_rate === 'number' && Number.isFinite(host.io_uring_hit_rate)
+      ? clamp(host.io_uring_hit_rate, 0, 1)
+      : typeof tiers.io_uring_hit_rate === 'number' && Number.isFinite(tiers.io_uring_hit_rate)
+        ? clamp(tiers.io_uring_hit_rate, 0, 1)
+        : null;
+
+  return {
+    timestampMs: num(raw.timestamp_ms, Date.now()),
+    engine: {
+      modelId: eng.model_id || 'Qwen/Qwen4-35B-A3B',
+      profile,
+      kvMode,
+      engramMode,
+      mtpSteps: Math.max(0, Math.round(num(eng.mtp_steps, 3))),
+      maxContext: Math.max(1, Math.round(num(eng.max_context, 262144))),
+      p2pEnabled: Boolean(eng.p2p_enabled),
+      transport: eng.transport || 'pinned_wc',
+      cudaGraphActive: Boolean(eng.cuda_graph_active),
+      ready: eng.ready !== false,
+      uptimeSec: num(eng.uptime_sec),
+      activeRequests: Math.max(0, Math.round(num(eng.active_requests))),
+      queuedRequests: Math.max(0, Math.round(num(eng.queued_requests))),
+    },
+    gpus,
+    host: {
+      cpuModel: host.cpu_model || 'AMD Ryzen 7 5700X (8C / 16T)',
+      cpuUtilPct,
+      cpuThreadsPct,
+      cpuClockGhz,
+      cpbEnabled,
+      cpbDisabledWarning,
+      cpuTempC,
+      loadAvg,
+      ramUsedMb,
+      ramTotalMb,
+      pinnedRamMb: num(host.pinned_ram_mb),
+      swapUsedMb,
+      swapTotalMb,
+      ramBreakdown: {
+        engramMb,
+        embedVitMb,
+        coldKvRadixMb,
+        osMb,
+        freeMb,
+      },
+      nvmeTempC: optPos(host.nvme_temp_c),
+      nvmeReadMbps: num(host.nvme_read_mbps),
+      nvmeWriteMbps: num(host.nvme_write_mbps),
+      nvmeIops: num(host.nvme_iops),
+      nvmeUsedGb,
+      nvmeTotalGb,
+      nvmeFreeGb,
+      ioUringHitRate,
+      radixL2UsedGb: num(host.radix_l2_used_gb),
+      radixL2MaxGb: Math.max(1, num(host.radix_l2_max_gb, 256)),
+    },
+    inference: {
+      decodeTps,
+      rawTpsNoMtp,
+      prefillTps: num(inf.prefill_tps),
+      lastTtftMs: num(inf.last_ttft_ms),
+      avgTtftMs: num(inf.avg_ttft_ms),
+      mtpAcceptRate: clamp(num(inf.mtp_accept_rate), 0, 1),
+      mtpAvgAcceptedTokens: mtpAvgAccepted,
+      mtpSpeedup: Math.max(1.0, mtpSpeedup),
+      allreduceAvgUs: num(inf.allreduce_avg_us),
+      activeContextLen: Math.max(0, Math.round(num(inf.active_context_len))),
+      totalTokensGenerated: Math.max(0, Math.round(num(inf.total_tokens_generated))),
+      totalPromptTokens: Math.max(0, Math.round(num(inf.total_prompt_tokens))),
+    },
+    tiers: {
+      qsaHotKvHitRate: clamp(num(tiers.qsa_hot_kv_hit_rate, 1), 0, 1),
+      qsaMissFetchAvgUs: num(tiers.qsa_miss_fetch_avg_us),
+      engramCacheHitRate: clamp(num(tiers.engram_cache_hit_rate, 1), 0, 1),
+      engramLookupAvgUs: num(tiers.engram_lookup_avg_us),
+      radixPrefixHitRate: clamp(num(tiers.radix_prefix_hit_rate), 0, 1),
+      vitLastEncodeMs: num(tiers.vit_last_encode_ms),
+      vitStreamH2dMs: num(tiers.vit_stream_h2d_ms),
+    },
+  };
+}
