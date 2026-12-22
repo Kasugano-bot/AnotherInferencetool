@@ -94,9 +94,10 @@ def cmd_pack_check(hf_dir: Path, pack_dir: Path, min_w4_cos: float = 0.9945) -> 
             num_e = full_moe.shape[0]
             half_e = num_e // 2
             refs = {
-                "gpu0.bin": (0, bf16_u16_to_fp32(full_moe[0])),
-                "gpu1.bin": (half_e, bf16_u16_to_fp32(full_moe[half_e])),
+                "gpu0.bin": (0, bf16_u16_to_fp32(full_moe[0].copy())),
+                "gpu1.bin": (half_e, bf16_u16_to_fp32(full_moe[half_e].copy())),
             }
+            del full_moe
         for shard, (global_e, ref) in refs.items():
             tq = by_shard_name[(shard, "layers.0.mlp.experts.gate_up.qweight")]
             ts = by_shard_name[(shard, "layers.0.mlp.experts.gate_up.scales")]
@@ -123,7 +124,9 @@ def cmd_pack_check(hf_dir: Path, pack_dir: Path, min_w4_cos: float = 0.9945) -> 
         dk = int(tcfg.get("linear_key_head_dim", 128))
         dv = int(tcfg.get("linear_value_head_dim", 128))
         with SafetensorsMmap(hf_dir / weight_map[dn_src]) as mm:
-            w_dn = bf16_u16_to_fp32(mm.get_bf16_u16(dn_src))
+            arr = mm.get_bf16_u16(dn_src)
+            w_dn = bf16_u16_to_fp32(arr.copy())
+            del arr
         dn_g0, dn_g1 = _split_deltanet_qkv_tp2(w_dn, nk * dk, nk * dk, nv * dv)
         for shard, ref, is_w8 in (
             ("dense_w4_gpu0.bin", dn_g0, False),
@@ -142,7 +145,9 @@ def cmd_pack_check(hf_dir: Path, pack_dir: Path, min_w4_cos: float = 0.9945) -> 
     # 4. Verify lm_head TP=2 shards in BOTH dense_w4 and dense_w8 (GPU0 & GPU1)
     if "lm_head.weight" in weight_map:
         with SafetensorsMmap(hf_dir / weight_map["lm_head.weight"]) as mm:
-            full_lm = bf16_u16_to_fp32(mm.get_bf16_u16("lm_head.weight"))
+            arr = mm.get_bf16_u16("lm_head.weight")
+            full_lm = bf16_u16_to_fp32(arr.copy())
+            del arr
             half = full_lm.shape[0] // 2
             lm_refs = (full_lm[:half], full_lm[half:])
         for gpu_id in (0, 1):
@@ -160,7 +165,9 @@ def cmd_pack_check(hf_dir: Path, pack_dir: Path, min_w4_cos: float = 0.9945) -> 
     eng_src = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
     if eng_src in weight_map and ("engram_fp8.bin", "engram.table") in by_shard_name:
         with SafetensorsMmap(hf_dir / weight_map[eng_src]) as mm:
-            ref_eng = bf16_u16_to_fp32(mm.get_bf16_u16(eng_src)[:256])
+            arr = mm.get_bf16_u16(eng_src)
+            ref_eng = bf16_u16_to_fp32(arr[:256].copy())
+            del arr
         tt = by_shard_name[("engram_fp8.bin", "engram.table")]
         ts = by_shard_name[("engram_fp8.bin", "engram.scales")]
         dim = tt["shape"][1]
