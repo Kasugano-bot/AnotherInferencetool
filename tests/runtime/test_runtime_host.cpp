@@ -32,6 +32,11 @@
 #include "paged_block_allocator.h"
 #include "telemetry_ext.h"
 #include "tokenizer.h"
+#include "web_search.h"
+
+#if defined(AIT_ENABLE_ZLIB) && AIT_ENABLE_ZLIB
+#include <zlib.h>
+#endif
 
 namespace ait::server {
 int run_http_server(const RuntimeConfig& cfg,
@@ -1149,18 +1154,21 @@ void test_tokenizer_and_stream_parser() {
 // 6. TelemetryCollector + MtpScheduler + HTTP/SSE Live Loopback Verification
 // ---------------------------------------------------------------------------
 std::string http_get_local(uint16_t port, const std::string& req_str) {
-  int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-  CHECK(fd >= 0);
   sockaddr_in addr{};
   addr.sin_family = AF_INET;
   addr.sin_port = htons(port);
   ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+  int fd = -1;
   bool connected = false;
   for (int attempt = 0; attempt < 40; ++attempt) {
+    fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    CHECK(fd >= 0);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
       connected = true;
       break;
     }
+    ::close(fd);
+    fd = -1;
     std::this_thread::sleep_for(std::chrono::milliseconds(25));
   }
   CHECK(connected);
@@ -1191,7 +1199,7 @@ void test_telemetry_and_http_server() {
   ait::RuntimeConfig cfg;
   cfg.host = "127.0.0.1";
   cfg.port = static_cast<uint16_t>(18080 + (::getpid() % 1000));
-  cfg.max_context = 256;
+  cfg.max_context = 1024;
   cfg.telemetry_interval_ms = 100;
   const std::string static_dir = "/tmp/ait_test_webui_" + std::to_string(::getpid());
   std::filesystem::remove_all(static_dir);
@@ -1230,7 +1238,7 @@ void test_telemetry_and_http_server() {
     ait::JsonValue hj;
     std::string err;
     CHECK(ait::parse_json(r.substr(pos + 4), hj, err));
-    CHECK(hj.contains("max_batch_size") && hj.find("max_batch_size")->as_int() == 4);
+    CHECK(hj.contains("max_batch_size") && hj.find("max_batch_size")->as_int() == 16);
     CHECK(hj.contains("active_batch_size") && hj.find("active_batch_size")->as_int() == 0);
   }
   // 2. GET /api/telemetry (verify canonical + extended hardware + continuous-batching fields!)
@@ -1246,7 +1254,7 @@ void test_telemetry_and_http_server() {
           j.contains("inference") && j.contains("tiers"));
     const auto* eng = j.find("engine");
     const auto* inf = j.find("inference");
-    CHECK(eng && eng->contains("max_batch_size") && eng->find("max_batch_size")->as_int() == 4);
+    CHECK(eng && eng->contains("max_batch_size") && eng->find("max_batch_size")->as_int() == 16);
     CHECK(eng->contains("active_batch_size") && eng->find("active_batch_size")->as_int() == 0);
     CHECK(eng->contains("active_requests") && eng->contains("queued_requests"));
     CHECK(inf && inf->contains("aggregate_decode_tps") && inf->contains("per_slot_decode_tps"));
@@ -1263,11 +1271,12 @@ void test_telemetry_and_http_server() {
     CHECK(r.find("text/event-stream") != std::string::npos);
     CHECK(r.find("event: telemetry") != std::string::npos);
   }
-  // 4. GET /v1/models
+  // 4. GET /v1/models (includes native web_search capability!)
   {
     std::string r = http_get_local(cfg.port, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
     CHECK(r.find("200 OK") != std::string::npos);
     CHECK(r.find("Qwen/Qwen4-35B-A3B") != std::string::npos);
+    CHECK(r.find("\"web_search\"") != std::string::npos);
   }
   // 5. POST /api/config/profile (hot-switch to fidelity + fp8-tiered)
   {
@@ -1312,7 +1321,7 @@ void test_telemetry_and_http_server() {
   // 8. POST /v1/chat/completions context length guard (`prompt_tokens >= max_context`) -> HTTP 400!
   {
     std::string long_msg;
-    for (int i = 0; i < 320; ++i) long_msg += "overflowword" + std::to_string(i) + " ";
+    for (int i = 0; i < 1100; ++i) long_msg += "overflowword" + std::to_string(i) + " ";
     for (bool stream_flag : {false, true}) {
       ait::JsonValue body = ait::JsonValue::object();
       body["model"] = "Qwen/Qwen4-35B-A3B";
@@ -1398,7 +1407,7 @@ void test_telemetry_and_http_server() {
         }
         ::close(fd);
         if (resp.find("text/event-stream") != std::string::npos &&
-            resp.find("\"max_batch_size\":4") != std::string::npos &&
+            resp.find("\"max_batch_size\":16") != std::string::npos &&
             resp.find("\"aggregate_decode_tps\"") != std::string::npos) {
           sse_ok.fetch_add(1);
         }
@@ -1442,7 +1451,7 @@ void test_telemetry_and_http_server() {
         const std::string path = (i % 2 == 0) ? "/api/telemetry" : "/health";
         std::string r = http_get_local(cfg.port, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n\r\n");
         if (r.find("200 OK") != std::string::npos &&
-            r.find("\"max_batch_size\":4") != std::string::npos) {
+            r.find("\"max_batch_size\":16") != std::string::npos) {
           json_ok.fetch_add(1);
         }
       });
@@ -1553,17 +1562,65 @@ void test_telemetry_and_http_server() {
       CHECK(lcp < 40);
     }
 
-    // POST /v1/responses (Codex 0.178.0 wire format: instructions + input + namespace/web_search + persistent effort)
+    // POST /v1/responses (Codex 0.180.0 wire format: instructions + Turn-2 web_search_call replay + web_search tool)
     const std::string codex_body =
-        R"({"model":"Qwen/Qwen4-35B-A3B","instructions":"Be concise","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"web_search"},{"type":"namespace","name":"shell","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}],"reasoning":{"effort":"persistent"},"stream":true})";
+        R"({"model":"Qwen/Qwen4-35B-A3B","instructions":"Be concise","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]},{"type":"web_search_call","id":"ws_1_0","status":"completed","action":{"type":"search","query":"qwen4","queries":["qwen4"]}},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok","annotations":[{"type":"url_citation","url":"https://example.com","title":"Example","start_index":0,"end_index":0}]}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"follow up"}]}],"tools":[{"type":"web_search","external_web_access":true},{"type":"namespace","name":"shell","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}],"reasoning":{"effort":"persistent"},"stream":true})";
     CHECK(post_json("/v1/responses", codex_body).find("503 Service Unavailable") != std::string::npos);
+
+    // POST /v1/chat/completions with opt-in enable_search & web_search_options
+    CHECK(post_json("/v1/chat/completions",
+                    R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"latest news"}],"enable_search":true,"max_tokens":16})")
+              .find("503 Service Unavailable") != std::string::npos);
+    CHECK(post_json("/v1/chat/completions",
+                    R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"latest news"}],"web_search_options":{"search_context_size":"low"},"max_tokens":16})")
+              .find("503 Service Unavailable") != std::string::npos);
+
+    // GET /api/web-search validation (missing q -> 400)
+    CHECK(http_get_local(cfg.port, "GET /api/web-search HTTP/1.1\r\nHost: localhost\r\n\r\n")
+              .find("400 Bad Request") != std::string::npos);
+
+    // HTTP Content-Encoding: gzip decompression + corrupt gzip (400) + unsupported encoding (415)
+    {
+      const std::string bad_enc =
+          "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+          "Content-Encoding: br\r\nContent-Length: 2\r\n\r\n{}";
+      CHECK(http_get_local(cfg.port, bad_enc).find("415 Unsupported Media Type") != std::string::npos);
+
+#if defined(AIT_ENABLE_ZLIB) && AIT_ENABLE_ZLIB
+      const std::string bad_gz =
+          "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+          "Content-Encoding: gzip\r\nContent-Length: 8\r\n\r\nNOT_GZIP";
+      CHECK(http_get_local(cfg.port, bad_gz).find("400 Bad Request") != std::string::npos);
+
+      const std::string plain_json =
+          R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"gzip compressed hello"}],"max_tokens":16})";
+      z_stream zs{};
+      CHECK(deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8,
+                         Z_DEFAULT_STRATEGY) == Z_OK);
+      std::string gz_body(plain_json.size() + 128, '\0');
+      zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(plain_json.data()));
+      zs.avail_in = static_cast<uInt>(plain_json.size());
+      zs.next_out = reinterpret_cast<Bytef*>(gz_body.data());
+      zs.avail_out = static_cast<uInt>(gz_body.size());
+      CHECK(deflate(&zs, Z_FINISH) == Z_STREAM_END);
+      gz_body.resize(zs.total_out);
+      deflateEnd(&zs);
+
+      const std::string gz_req =
+          "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+          "Content-Encoding: gzip\r\nContent-Length: " +
+          std::to_string(gz_body.size()) + "\r\n\r\n" + gz_body;
+      // Valid gzip decompresses cleanly and reaches standby runner (503, not 400)!
+      CHECK(http_get_local(cfg.port, gz_req).find("503 Service Unavailable") != std::string::npos);
+#endif
+    }
 
     // POST /v1/messages?beta=true (Claude Code wire format + HTTP 413 on context overflow!)
     const std::string anth_ok =
         R"({"model":"Qwen/Qwen4-35B-A3B","system":"sys","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"max_tokens":16})";
     CHECK(post_json("/v1/messages?beta=true", anth_ok).find("503 Service Unavailable") != std::string::npos);
     std::string long_anth = R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":")";
-    for (int i = 0; i < 320; ++i) long_anth += "overflow" + std::to_string(i) + " ";
+    for (int i = 0; i < 1100; ++i) long_anth += "overflow" + std::to_string(i) + " ";
     long_anth += R"("}],"max_tokens":8})";
     CHECK(post_json("/v1/messages?beta=true", long_anth).find("413 Payload Too Large") != std::string::npos);
   }
@@ -1577,6 +1634,82 @@ void test_telemetry_and_http_server() {
   std::cout << "[PASS] TelemetryCollector + MtpScheduler + HTTP/SSE Server (16-way concurrent)\n";
 }
 
+void test_web_search_parsers_and_ssrf() {
+  // 1. Bing RSS XML parser (with CDATA & HTML entities)
+  {
+    const std::string rss =
+        "<rss><channel>"
+        "<item><title><![CDATA[Qwen4 &amp; Release Notes]]></title>"
+        "<link>https://example.com/qwen4</link>"
+        "<description>Fast &lt;b&gt;hybrid&lt;/b&gt; MoE model.</description></item>"
+        "<item><title>Duplicate URL</title>"
+        "<link>https://example.com/qwen4</link>"
+        "<description>Should dedup.</description></item>"
+        "</channel></rss>";
+    auto res = ait::server::parse_bing_rss_xml(rss, 5);
+    CHECK(res.size() == 1);
+    CHECK(res[0].title == "Qwen4 & Release Notes");
+    CHECK(res[0].url == "https://example.com/qwen4");
+    CHECK(res[0].snippet.find("hybrid") != std::string::npos);
+  }
+
+  // 2. DuckDuckGo HTML parser (with uddg redirect unwrap)
+  {
+    const std::string html =
+        "<div class=\"result\"><a class=\"result__a\" "
+        "href=\"//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.example.org%2Fguide&amp;rut=1\">"
+        "Guide &amp; Docs</a><a class=\"result__snippet\">Official guide text.</a></div>";
+    auto res = ait::server::parse_ddg_html(html, 5);
+    CHECK(res.size() == 1);
+    CHECK(res[0].url == "https://docs.example.org/guide");
+    CHECK(res[0].title == "Guide & Docs");
+    CHECK(res[0].snippet == "Official guide text.");
+  }
+
+  // 3. Wikipedia OpenSearch JSON parser
+  {
+    const std::string wj =
+        R"(["qwen",["Qwen"],["Large language model family"],["https://en.wikipedia.org/wiki/Qwen"]])";
+    auto res = ait::server::parse_wikipedia_opensearch_json(wj, 5);
+    CHECK(res.size() == 1);
+    CHECK(res[0].title == "Qwen");
+    CHECK(res[0].url == "https://en.wikipedia.org/wiki/Qwen");
+  }
+
+  // 4. HTML stripper removes script/style and preserves valid UTF-8 on truncation
+  {
+    const std::string html =
+        "<html><head><style>body{color:red}</style><script>alert(1)</script></head>"
+        "<body><h1>Hello &amp; 你好世界</h1></body></html>";
+    const std::string txt = ait::server::strip_html_to_text(html, 6000);
+    CHECK(txt.find("alert") == std::string::npos);
+    CHECK(txt.find("color:red") == std::string::npos);
+    CHECK(txt == "Hello & 你好世界");
+  }
+
+  // 5. Strict SSRF URL guard blocks all private/loopback/link-local/non-http schemes
+  {
+    const char* kBlocked[] = {
+        "file:///etc/passwd",
+        "ftp://example.com/a",
+        "http://localhost:8080/health",
+        "http://127.0.0.1:8080/api/telemetry",
+        "http://10.0.0.1/",
+        "http://172.16.0.5/",
+        "http://192.168.121.3:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::1]:8080/",
+        "http://user:pass@example.com/",
+    };
+    for (const char* u : kBlocked) {
+      std::string h, p, ip, err;
+      CHECK(!ait::server::validate_public_fetch_url(u, h, p, ip, err));
+      CHECK(!err.empty());
+    }
+  }
+  std::cout << "[PASS] WebSearch parsers (Bing RSS / DDG / Wiki / HTML) & SSRF URL guard\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1587,6 +1720,7 @@ int main() {
   test_radix_prefix_cache();
   test_vision_preproc_and_mrope();
   test_tokenizer_and_stream_parser();
+  test_web_search_parsers_and_ssrf();
   test_telemetry_and_http_server();
   std::cout << "[PASS] All @runtime-host unit & HTTP/SSE integration tests passed!\n";
   return 0;

@@ -730,7 +730,7 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
       const uint64_t len = static_cast<uint64_t>(batch.cu_seqlens[static_cast<size_t>(s + 1)] -
                                                  batch.cu_seqlens[static_cast<size_t>(s)]);
       const uint64_t w = len * len;
-      const int target_g = (gpu_work[0] <= gpu_work[1]) ? 0 : 1;
+      const int target_g = (gpu_work[1] <= gpu_work[0]) ? 1 : 0;
       gpu_seqs[target_g].push_back(s);
       gpu_work[target_g] += w;
     }
@@ -870,28 +870,27 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     const MemorySpace patch_space =
         (batch.patches_bf16.mem_space == MemorySpace::PinnedHost) ? MemorySpace::PinnedHost
                                                                   : MemorySpace::Host;
+    // Prefer cooler GPU 1 for single-image ViT encodes (GPU 0 carries host/sampling overhead)
     Status st = impl_->run_vit_slice_on_gpu(
-        0, batch.patches_bf16.data, patch_space, total_patches, batch.grid_thw, batch.cu_seqlens,
-        batch.max_seqlen, cos_sin_all, *gpu_arenas[0], *streams[0], out_llm_embeddings_gpu0.data,
+        1, batch.patches_bf16.data, patch_space, total_patches, batch.grid_thw, batch.cu_seqlens,
+        batch.max_seqlen, cos_sin_all, *gpu_arenas[1], *streams[1], out_llm_embeddings_gpu1.data,
         out_stream_h2d_ms);
     if (!st) return st;
 
-    std::vector<uint8_t> bounce(out_llm_embeddings_gpu0.nbytes());
-    cuda_set_device(streams[0]->device_id());
-    st = cuda_memcpy_async(bounce.data(), out_llm_embeddings_gpu0.data, bounce.size(),
-                           MemorySpace::Host, MemorySpace::Device, streams[0]->native_handle());
-    if (!st) return st;
-    st = streams[0]->synchronize();
-    if (!st) return st;
-
+    std::vector<uint8_t> bounce(out_llm_embeddings_gpu1.nbytes());
     cuda_set_device(streams[1]->device_id());
-    st = cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bounce.size(),
-                           MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
+    st = cuda_memcpy_async(bounce.data(), out_llm_embeddings_gpu1.data, bounce.size(),
+                           MemorySpace::Host, MemorySpace::Device, streams[1]->native_handle());
     if (!st) return st;
     st = streams[1]->synchronize();
     if (!st) return st;
 
     cuda_set_device(streams[0]->device_id());
+    st = cuda_memcpy_async(out_llm_embeddings_gpu0.data, bounce.data(), bounce.size(),
+                           MemorySpace::Device, MemorySpace::Host, streams[0]->native_handle());
+    if (!st) return st;
+    st = streams[0]->synchronize();
+    if (!st) return st;
   }
 
   out_encode_ms =

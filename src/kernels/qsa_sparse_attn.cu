@@ -2634,11 +2634,11 @@ Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
   const int32_t K_sel =
       selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(selected_blocks));
 
-  // Fixed Split-KV count per batch size tuned to 2-3 CTAs/SM across 28 SMs of RTX 3060
-  // (56 / 56 / 84 / 84 CTAs for B=1,2,3,4 -> full SM occupancy & latency hiding, 100% CUDA Graph capturable!)
+  // Fixed Split-KV count per batch size tuned to 2-4 CTAs/SM across 28 SMs of RTX 3060
+  // (100% CUDA Graph capturable across B=1..16 while keeping workspace < 1.5 MiB!)
   int32_t num_splits = 1;
   if (workspace != nullptr) {
-    const int32_t target = (B == 1) ? 56 : ((B == 2) ? 28 : ((B == 3) ? 28 : 21));
+    const int32_t target = (B == 1) ? 56 : ((B <= 3) ? 28 : ((B == 4) ? 21 : ((B <= 8) ? 12 : 6)));
     const size_t need =
         static_cast<size_t>(target) * B * Hq * (D + 2) * sizeof(float) + 1024ULL;
     num_splits = (workspace_bytes >= need) ? target : 1;

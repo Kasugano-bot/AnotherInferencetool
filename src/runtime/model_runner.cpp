@@ -497,8 +497,15 @@ struct SlotState {
 
 struct ModelRunner::Impl {
   static constexpr int32_t kMaxSlots = static_cast<int32_t>(RuntimeConfig::kMaxSupportedBatchSize);
-  static constexpr int32_t kMaxDecodeM = 5;  // Supports MTP K=0..4 (verify M=1..5) and Batched B=1..4
+  static constexpr int32_t kMaxMtpVerifyM = 5;  // Supports MTP K=0..4 (verify M=1..5)
+  static constexpr int32_t kMaxDecodeM =
+      (kMaxSlots > kMaxMtpVerifyM) ? kMaxSlots : kMaxMtpVerifyM;  // Supports Batched B=1..16
+  static constexpr int32_t kMaxSoloGraphSlots = 4;  // Solo B=1 graphs kept lean on slots 0..3
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+
+  static constexpr bool is_batched_graph_size(int32_t b) {
+    return b == 2 || b == 3 || b == 4 || b == 6 || b == 8 || b == 12 || b == 16;
+  }
 
   ModelConfig model_cfg;
   RuntimeConfig rt_cfg;
@@ -689,12 +696,12 @@ struct ModelRunner::Impl {
     int32_t* d_mtp_dyn_start_pos = nullptr;
     int32_t* d_mtp_dyn_seq_len = nullptr;
 
-    // Device-resident per-step batched metadata block (16 contiguous int32s, 1-copy H2D in Graph!)
+    // Device-resident per-step batched metadata block (4 * kMaxSlots contiguous int32s, 1-copy H2D!)
     int32_t* d_batched_meta = nullptr;
-    int32_t* d_slot_ids = nullptr;              // [4]
-    int32_t* d_start_pos_per_slot = nullptr;    // [4]
-    int32_t* d_seq_len_per_slot = nullptr;      // [4]
-    int32_t* d_mrope_delta_per_slot = nullptr;  // [4]
+    int32_t* d_slot_ids = nullptr;              // [kMaxSlots]
+    int32_t* d_start_pos_per_slot = nullptr;    // [kMaxSlots]
+    int32_t* d_seq_len_per_slot = nullptr;      // [kMaxSlots]
+    int32_t* d_mrope_delta_per_slot = nullptr;  // [kMaxSlots]
 
     // Fixed main 40-layer decode scratch (max M = kMaxDecodeM = 5)
     TensorView d_hc;
@@ -822,17 +829,17 @@ struct ModelRunner::Impl {
     size_t qsa_block_kv_bytes = 0;
     int32_t qsa_gpu_slots = 0;
 
-    // Captured CUDA Graphs:
-    //   - Single-slot B=1: decode_graphs[slot][m] (m=1..5) + mtp_draft_graphs[slot]
-    //   - Batched B=2..4:  batched_decode_graphs[B] (dynamic d_slot_ids[B] on device!)
-    std::array<std::array<CudaGraph, 6>, kMaxSlots> decode_graphs;
-    std::array<std::array<bool, 6>, kMaxSlots> graph_captured{};
-    std::array<std::array<bool, 6>, kMaxSlots> graph_warmed_up{};
-    std::array<std::array<bool, 6>, kMaxSlots> graph_failed{};
-    std::array<CudaGraph, kMaxSlots> mtp_draft_graphs;
-    std::array<bool, kMaxSlots> mtp_graph_captured{};
-    std::array<bool, kMaxSlots> mtp_graph_warmed_up{};
-    std::array<bool, kMaxSlots> mtp_graph_failed{};
+    // Captured CUDA Graphs (memory-lean for 16-slot RTX 3060 budget):
+    //   - Single-slot B=1: decode_graphs[0..3][m] (m=1..5) + mtp_draft_graphs[0..3]
+    //   - Batched B:       batched_decode_graphs[B] for key sizes B in {2,3,4,6,8,12,16}
+    std::array<std::array<CudaGraph, 6>, kMaxSoloGraphSlots> decode_graphs;
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_captured{};
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_warmed_up{};
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_failed{};
+    std::array<CudaGraph, kMaxSoloGraphSlots> mtp_draft_graphs;
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_captured{};
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_warmed_up{};
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_failed{};
 
     std::array<CudaGraph, kMaxSlots + 1> batched_decode_graphs;
     std::array<bool, kMaxSlots + 1> batched_graph_captured{};
@@ -956,7 +963,7 @@ struct ModelRunner::Impl {
   void invalidate_cuda_graphs() {
     for (int g = 0; g < 2; ++g) {
       auto& dev = gpus[static_cast<size_t>(g)];
-      for (int s = 0; s < kMaxSlots; ++s) {
+      for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
         for (size_t k = 0; k < dev.decode_graphs[static_cast<size_t>(s)].size(); ++k) {
           dev.decode_graphs[static_cast<size_t>(s)][k].destroy();
           dev.graph_captured[static_cast<size_t>(s)][k] = false;
@@ -983,7 +990,7 @@ struct ModelRunner::Impl {
     for (int b = 2; b <= kMaxSlots; ++b) {
       if (dev0.batched_graph_captured[static_cast<size_t>(b)]) return true;
     }
-    for (int s = 0; s < kMaxSlots; ++s) {
+    for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
       for (size_t m = 1; m < 6; ++m) {
         if (dev0.graph_captured[static_cast<size_t>(s)][m]) return true;
       }
@@ -1000,7 +1007,8 @@ struct ModelRunner::Impl {
 
     const int32_t H = model_cfg.hidden_size;             // 2048
     const int32_t HC_DIM = model_cfg.hc_stream_dim();    // 8192
-    const int32_t M = kMaxDecodeM;                       // 5
+    const int32_t M = kMaxDecodeM;                       // 16
+    const int32_t MV = kMaxMtpVerifyM;                   // 5 (B=1 MTP verify replay only)
     const int32_t n_dn = std::max<int32_t>(1, model_cfg.num_deltanet_layers());
     const int32_t n_qsa = std::max<int32_t>(1, model_cfg.num_qsa_layers());
     const int32_t v_local = std::max<int32_t>(1, model_cfg.deltanet_num_v_heads / 2);
@@ -1019,11 +1027,12 @@ struct ModelRunner::Impl {
     d.ws_bytes = kSharedWsBytes;
     d.ws = dev.arena.alloc(d.ws_bytes, 256);
 
-    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(32 * sizeof(int32_t), 256));
+    const size_t dyn_elems = static_cast<size_t>(16 + 4 * kMaxSlots);
+    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(dyn_elems * sizeof(int32_t), 256));
     if (!d.ws || !dyn_block) {
       return Status::error("Failed to reserve fixed DecodeScratch from DeviceArena");
     }
-    memset_device_zero(dev.device_id, dyn_block, 32 * sizeof(int32_t),
+    memset_device_zero(dev.device_id, dyn_block, dyn_elems * sizeof(int32_t),
                        dev.compute_stream.native_handle());
     d.d_dyn_start_pos = dyn_block + 0;
     d.d_dyn_seq_len = dyn_block + 1;
@@ -1031,10 +1040,10 @@ struct ModelRunner::Impl {
     d.d_mtp_dyn_seq_len = dyn_block + 3;
 
     d.d_batched_meta = dyn_block + 16;
-    d.d_slot_ids = d.d_batched_meta + 0;
-    d.d_start_pos_per_slot = d.d_batched_meta + 4;
-    d.d_seq_len_per_slot = d.d_batched_meta + 8;
-    d.d_mrope_delta_per_slot = d.d_batched_meta + 12;
+    d.d_slot_ids = d.d_batched_meta + 0 * kMaxSlots;
+    d.d_start_pos_per_slot = d.d_batched_meta + 1 * kMaxSlots;
+    d.d_seq_len_per_slot = d.d_batched_meta + 2 * kMaxSlots;
+    d.d_mrope_delta_per_slot = d.d_batched_meta + 3 * kMaxSlots;
 
     d.d_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
     d.d_hc_ple = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
@@ -1072,12 +1081,12 @@ struct ModelRunner::Impl {
     d.d_h39_verify = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
 
     d.d_mtp_h_cur = dev.arena.alloc_tensor({1, HC_DIM}, DType::BF16);
-    d.d_mtp_emb = dev.arena.alloc_tensor({M, H}, DType::BF16);
-    d.d_mtp_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
-    d.d_mtp_h_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    d.d_mtp_emb = dev.arena.alloc_tensor({MV, H}, DType::BF16);
+    d.d_mtp_hc = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
+    d.d_mtp_h_in = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
     d.d_tok_out = dev.arena.alloc_tensor({M}, DType::INT32);
-    d.d_draft_in = dev.arena.alloc_tensor({M}, DType::INT32);
-    d.d_acc_out = dev.arena.alloc_tensor({M}, DType::INT32);
+    d.d_draft_in = dev.arena.alloc_tensor({MV}, DType::INT32);
+    d.d_acc_out = dev.arena.alloc_tensor({MV}, DType::INT32);
     d.d_num_acc_out = dev.arena.alloc_tensor({1}, DType::INT32);
     d.d_pen_ids = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
     d.d_pen_cnts = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
@@ -1087,15 +1096,15 @@ struct ModelRunner::Impl {
     d.verify_dn_a.resize(static_cast<size_t>(n_dn));
     d.verify_dn_b.resize(static_cast<size_t>(n_dn));
     for (int32_t i = 0; i < n_dn; ++i) {
-      d.verify_dn_qkv[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, qkv_dim_local}, DType::BF16);
-      d.verify_dn_z[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, z_dim_local}, DType::BF16);
-      d.verify_dn_a[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
-      d.verify_dn_b[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
+      d.verify_dn_qkv[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, qkv_dim_local}, DType::BF16);
+      d.verify_dn_z[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, z_dim_local}, DType::BF16);
+      d.verify_dn_a[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, v_local}, DType::BF16);
+      d.verify_dn_b[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, v_local}, DType::BF16);
     }
-    d.verify_ple_hc_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    d.verify_ple_hc_in = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
     d.verify_qsa_idx_k.resize(static_cast<size_t>(n_qsa));
     for (int32_t q = 0; q < n_qsa; ++q) {
-      d.verify_qsa_idx_k[static_cast<size_t>(q)] = dev.arena.alloc_tensor({1, M, idx_hkv, idx_hd}, DType::BF16);
+      d.verify_qsa_idx_k[static_cast<size_t>(q)] = dev.arena.alloc_tensor({1, MV, idx_hkv, idx_hd}, DType::BF16);
     }
 
     if (d.d_logits.empty() || d.d_h39_pool.empty() || d.verify_dn_qkv.back().empty() ||
@@ -1710,11 +1719,21 @@ struct ModelRunner::Impl {
 
   // Immediately release a completed/cancelled slot's physical blocks & tiered KV hot slots!
   void release_slot_resources(int32_t slot_id) {
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (is_tiered) {
+      // Ensure any in-flight D2H cold-RAM archive finishes BEFORE freeing physical IDs / hot slots!
+      run_dual_gpu([&](int g) -> Status {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        dev.copy_stream.synchronize();
+        dev.kv_copy_ev_recorded = false;
+        return Status::ok();
+      });
+    }
+
     std::vector<int32_t> freed_phys;
     block_allocator.free_slot(slot_id, &freed_phys);
 
-    const bool is_tiered =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     if (is_tiered && !freed_phys.empty()) {
       const int32_t n_qsa = static_cast<int32_t>(gpus[0].qsa_caches.size());
       for (int g = 0; g < 2; ++g) {
@@ -1818,7 +1837,7 @@ struct ModelRunner::Impl {
 
     const bool use_fixed = (!is_prefill && dev.dec.allocated && num_tokens <= kMaxDecodeM);
     const bool direct_replay_idx_k =
-        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM &&
+        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
          qsa_cache_idx >= 0 &&
          static_cast<size_t>(qsa_cache_idx) < dev.dec.verify_qsa_idx_k.size());
 
@@ -2017,6 +2036,7 @@ struct ModelRunner::Impl {
     st = kernels::qsa::qsa_indexer_topk(d_idx_q, cache, d_sel, d_miss, d_miss_cnt, ws, ws_bytes, cs);
     if (!st) return st;
 
+    bool subchunked_prefill_done = false;
     if (is_tiered && !graph_capture_mode) {
       const int32_t num_queries_stat = is_prefill ? num_tokens : 1;
       if (!host::kv_tier_has_evictions(kv_tier, g, qsa_cache_idx)) {
@@ -2079,12 +2099,16 @@ struct ModelRunner::Impl {
             dev.miss_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
             dev.prot_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
           }
-          uint32_t gen = ++dev.seen_gen_counter;
-          if (gen == 0) {
-            std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
-            std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
-            gen = ++dev.seen_gen_counter;
-          }
+          auto next_gen = [&]() -> uint32_t {
+            uint32_t g_val = ++dev.seen_gen_counter;
+            if (g_val == 0) {
+              std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
+              std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
+              g_val = ++dev.seen_gen_counter;
+            }
+            return g_val;
+          };
+          const uint32_t gen = next_gen();
 
           auto& dedup_misses = dev.dedup_misses_scratch;
           auto& protected_phys = dev.protected_phys_scratch;
@@ -2123,7 +2147,111 @@ struct ModelRunner::Impl {
             }
           }
 
-          if (!dedup_misses.empty()) {
+          // Guard against ultra-long (>84K) adversarial prefill chunks whose union of selected
+          // blocks exceeds the GPU hot pool capacity: greedily sub-slice queries [q0, q1) so
+          // each sub-slice's union fits cleanly inside safe_pool_cap (zero self-eviction!).
+          const size_t safe_pool_cap =
+              static_cast<size_t>(std::max<int32_t>(1, dev.qsa_gpu_slots - 32));
+          if (is_prefill && !dedup_misses.empty() && protected_phys.size() > safe_pool_cap) {
+            subchunked_prefill_done = true;
+            const size_t out_row_bytes =
+                static_cast<size_t>(qsa_hq_local) * static_cast<size_t>(qsa_hd) * sizeof(uint16_t);
+            std::vector<int32_t> row_new_phys;
+            row_new_phys.reserve(static_cast<size_t>(model_cfg.qsa_top_k_blocks));
+            int32_t q0 = 0;
+            while (q0 < num_tokens) {
+              const uint32_t sgen = next_gen();
+              protected_phys.clear();
+              for (int32_t pid : write_phys_ids) {
+                if (pid >= 0 && pid < max_blocks_per_slot &&
+                    dev.prot_seen_gen[static_cast<size_t>(pid)] != sgen) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+              }
+              int32_t q1 = q0;
+              while (q1 < num_tokens) {
+                row_new_phys.clear();
+                const uint32_t rgen = next_gen();
+                const size_t row_base =
+                    static_cast<size_t>(q1) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(slot_id, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.prot_seen_gen[static_cast<size_t>(phys)] != sgen &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != rgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = rgen;
+                    row_new_phys.push_back(phys);
+                  }
+                }
+                if (q1 > q0 && protected_phys.size() + row_new_phys.size() > safe_pool_cap) {
+                  break;
+                }
+                for (int32_t pid : row_new_phys) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+                ++q1;
+              }
+              const int32_t sq = q1 - q0;
+              const uint32_t mgen = next_gen();
+              dedup_misses.clear();
+              for (int32_t r = q0; r < q1; ++r) {
+                const size_t row_base =
+                    static_cast<size_t>(r) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(slot_id, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != mgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = mgen;
+                    if (host::kv_tier_get_hot_slot(kv_tier, g, qsa_cache_idx, phys) < 0) {
+                      dedup_misses.push_back({slot_id, bid, phys, false});
+                    }
+                  }
+                }
+              }
+              if (!dedup_misses.empty()) {
+                std::sort(dedup_misses.begin(), dedup_misses.end(),
+                          [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                            return a.idx_phys_blk < b.idx_phys_blk;
+                          });
+                st = host::kv_tier_resolve_misses_paged(
+                    kv_tier, g, qsa_cache_idx, dedup_misses.data(),
+                    static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                    static_cast<int32_t>(protected_phys.size()),
+                    dev.d_layer_block_tables[static_cast<size_t>(qsa_cache_idx)],
+                    max_blocks_per_slot, cache.k_pool.data, cache.v_pool.data,
+                    cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+                    cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, sq);
+                if (!st) return st;
+                st = dev.copy_stream.synchronize();
+                if (!st) return st;
+              } else {
+                host::kv_tier_record_hot_hit(kv_tier, sq);
+              }
+              TensorView d_q_sub = d_q.slice_dim0(q0, sq);
+              TensorView d_gate_sub = d_gate.slice_dim0(q0, sq);
+              TensorView d_k_sub = d_k.slice_dim0(q0, sq);
+              TensorView d_v_sub = d_v.slice_dim0(q0, sq);
+              TensorView d_sel_sub = d_sel.slice_dim0(q0, sq);
+              TensorView d_attn_out_sub = TensorView::make_contiguous(
+                  static_cast<uint8_t*>(d_attn_out.data) + static_cast<size_t>(q0) * out_row_bytes,
+                  {1, sq, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+              st = kernels::qsa::qsa_prefill_attn(d_q_sub, d_gate_sub, d_k_sub, d_v_sub, cache,
+                                                  d_sel_sub, start_pos + q0, d_attn_out_sub,
+                                                  qsa_scale, ws, ws_bytes, cs);
+              if (!st) return st;
+              if (q1 < num_tokens) {
+                st = dev.compute_stream.synchronize();
+                if (!st) return st;
+              }
+              q0 = q1;
+            }
+          } else if (!dedup_misses.empty()) {
             std::sort(dedup_misses.begin(), dedup_misses.end(),
                       [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
                         return a.idx_phys_blk < b.idx_phys_blk;
@@ -2148,14 +2276,16 @@ struct ModelRunner::Impl {
       }
     }
 
-    if (is_prefill) {
-      st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
-                                          d_attn_out, qsa_scale, ws, ws_bytes, cs);
-    } else {
-      st = kernels::qsa::qsa_sparse_decode_attn(d_q, d_gate, cache, d_sel, d_attn_out, qsa_scale,
-                                                ws, ws_bytes, cs);
+    if (!subchunked_prefill_done) {
+      if (is_prefill) {
+        st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
+                                            d_attn_out, qsa_scale, ws, ws_bytes, cs);
+      } else {
+        st = kernels::qsa::qsa_sparse_decode_attn(d_q, d_gate, cache, d_sel, d_attn_out, qsa_scale,
+                                                  ws, ws_bytes, cs);
+      }
+      if (!st) return st;
     }
-    if (!st) return st;
 
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {num_tokens, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device,
@@ -2307,7 +2437,7 @@ struct ModelRunner::Impl {
           dev.engram_h2d_ev.wait_on(dev.compute_stream);
         }
 
-        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM) {
+        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM) {
           st = cuda_memcpy_async(dev.dec.verify_ple_hc_in.data, d_hc.data, d_hc.nbytes(),
                                  MemorySpace::Device, MemorySpace::Device, cs);
           if (!st) return st;
@@ -2338,7 +2468,7 @@ struct ModelRunner::Impl {
 
         TensorView d_qkv, d_z, d_a, d_b, d_dn_out;
         const bool direct_replay =
-            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM &&
+            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
              dn_idx >= 0 && static_cast<size_t>(dn_idx) < dev.dec.verify_dn_qkv.size());
         if (use_fixed) {
           void* qkv_p = direct_replay ? dev.dec.verify_dn_qkv[static_cast<size_t>(dn_idx)].data
@@ -2531,9 +2661,11 @@ struct ModelRunner::Impl {
     }
 
     const size_t s_idx = static_cast<size_t>(slot_id);
+    const bool solo_graph_slot_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
     const bool graph_eligible =
-        (!is_prefill && rt_cfg.enable_cuda_graph && num_tokens >= 1 && num_tokens <= kMaxDecodeM &&
-         rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
+        (!is_prefill && solo_graph_slot_ok && rt_cfg.enable_cuda_graph && num_tokens >= 1 &&
+         num_tokens <= kMaxMtpVerifyM && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
+         gpus[0].dec.allocated &&
          !gpus[0].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
          !gpus[1].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
          tiered_graph_safe &&
@@ -2627,6 +2759,9 @@ struct ModelRunner::Impl {
 
           std::vector<std::vector<int32_t>> tiered_slots;
           if (is_tiered) {
+            if (dev.kv_copy_ev_recorded) {
+              dev.kv_copy_ev.wait_on(dev.compute_stream);
+            }
             tiered_slots.resize(static_cast<size_t>(n_main_qsa));
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -2937,6 +3072,7 @@ struct ModelRunner::Impl {
     if (!st) return st;
 
     // Resolve cold KV misses across ALL B active slots simultaneously without evicting any active slot's blocks!
+    bool subbatched_decode_done = false;
     if (is_tiered && !graph_capture_mode) {
       if (!host::kv_tier_has_evictions(kv_tier, g, qsa_idx)) {
         host::kv_tier_record_hot_hit(kv_tier, B);
@@ -2983,12 +3119,16 @@ struct ModelRunner::Impl {
             dev.miss_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
             dev.prot_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
           }
-          uint32_t gen = ++dev.seen_gen_counter;
-          if (gen == 0) {
-            std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
-            std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
-            gen = ++dev.seen_gen_counter;
-          }
+          auto next_gen = [&]() -> uint32_t {
+            uint32_t g_val = ++dev.seen_gen_counter;
+            if (g_val == 0) {
+              std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
+              std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
+              g_val = ++dev.seen_gen_counter;
+            }
+            return g_val;
+          };
+          const uint32_t gen = next_gen();
           auto& dedup_misses = dev.dedup_misses_scratch;
           auto& protected_phys = dev.protected_phys_scratch;
           dedup_misses.clear();
@@ -3028,7 +3168,114 @@ struct ModelRunner::Impl {
             }
           }
 
-          if (!dedup_misses.empty()) {
+          // Guard against B=5..16 concurrent long-context tiered decode whose combined Top-512
+          // working set exceeds GPU hot pool capacity: greedily sub-batch slots [b0, b1) so no
+          // slot's miss-resolution can EVER evict another in-flight slot's attended KV blocks!
+          const size_t safe_pool_cap =
+              static_cast<size_t>(std::max<int32_t>(1, dev.qsa_gpu_slots - 32));
+          if (!dedup_misses.empty() && protected_phys.size() > safe_pool_cap) {
+            subbatched_decode_done = true;
+            const size_t out_row_bytes =
+                static_cast<size_t>(qsa_hq_local) * static_cast<size_t>(qsa_hd) * sizeof(uint16_t);
+            std::vector<int32_t> slot_new_phys;
+            slot_new_phys.reserve(static_cast<size_t>(model_cfg.qsa_top_k_blocks));
+            int32_t b0 = 0;
+            while (b0 < B) {
+              const uint32_t sgen = next_gen();
+              protected_phys.clear();
+              for (int32_t pid : write_phys_ids) {
+                if (pid >= 0 && pid < max_blocks_per_slot &&
+                    dev.prot_seen_gen[static_cast<size_t>(pid)] != sgen) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+              }
+              int32_t b1 = b0;
+              while (b1 < B) {
+                slot_new_phys.clear();
+                const uint32_t rgen = next_gen();
+                const int32_t sid = h_slot_ids[b1];
+                const size_t row_base =
+                    static_cast<size_t>(b1) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(sid, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.prot_seen_gen[static_cast<size_t>(phys)] != sgen &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != rgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = rgen;
+                    slot_new_phys.push_back(phys);
+                  }
+                }
+                if (b1 > b0 && protected_phys.size() + slot_new_phys.size() > safe_pool_cap) {
+                  break;
+                }
+                for (int32_t pid : slot_new_phys) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+                ++b1;
+              }
+              const int32_t sb = b1 - b0;
+              const uint32_t mgen = next_gen();
+              dedup_misses.clear();
+              for (int32_t bi = b0; bi < b1; ++bi) {
+                const int32_t sid = h_slot_ids[bi];
+                const size_t row_base =
+                    static_cast<size_t>(bi) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(sid, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != mgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = mgen;
+                    if (host::kv_tier_get_hot_slot(kv_tier, g, qsa_idx, phys) < 0) {
+                      dedup_misses.push_back({sid, bid, phys, false});
+                    }
+                  }
+                }
+              }
+              if (!dedup_misses.empty()) {
+                std::sort(dedup_misses.begin(), dedup_misses.end(),
+                          [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                            return a.idx_phys_blk < b.idx_phys_blk;
+                          });
+                st = host::kv_tier_resolve_misses_paged(
+                    kv_tier, g, qsa_idx, dedup_misses.data(),
+                    static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                    static_cast<int32_t>(protected_phys.size()),
+                    dev.d_layer_block_tables[static_cast<size_t>(qsa_idx)], max_blocks_per_slot,
+                    cache.k_pool.data, cache.v_pool.data,
+                    cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+                    cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, sb);
+                if (!st) return st;
+                st = dev.copy_stream.synchronize();
+                if (!st) return st;
+              } else {
+                host::kv_tier_record_hot_hit(kv_tier, sb);
+              }
+              kernels::qsa::QsaBatchedSlotViews sub_views = slot_views;
+              sub_views.batch_size = sb;
+              sub_views.d_slot_ids = slot_views.d_slot_ids + b0;
+              TensorView d_q_sub = d_q.slice_dim0(b0, sb);
+              TensorView d_gate_sub = d_gate.slice_dim0(b0, sb);
+              TensorView d_sel_sub = d_sel.slice_dim0(b0, sb);
+              TensorView d_attn_out_sub = TensorView::make_contiguous(
+                  static_cast<uint8_t*>(d_attn_out.data) + static_cast<size_t>(b0) * out_row_bytes,
+                  {sb, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+              st = kernels::qsa::qsa_sparse_decode_attn_batched(
+                  d_q_sub, d_gate_sub, cache, sub_views, d_sel_sub, d_attn_out_sub, qsa_scale, ws,
+                  ws_bytes, cs);
+              if (!st) return st;
+              if (b1 < B) {
+                st = dev.compute_stream.synchronize();
+                if (!st) return st;
+              }
+              b0 = b1;
+            }
+          } else if (!dedup_misses.empty()) {
             std::sort(dedup_misses.begin(), dedup_misses.end(),
                       [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
                         return a.idx_phys_blk < b.idx_phys_blk;
@@ -3054,9 +3301,11 @@ struct ModelRunner::Impl {
     }
 
     // 4. Batched Sparse FlashDecoding across all B isolated conversations!
-    st = kernels::qsa::qsa_sparse_decode_attn_batched(d_q, d_gate, cache, slot_views, d_sel,
-                                                      d_attn_out, qsa_scale, ws, ws_bytes, cs);
-    if (!st) return st;
+    if (!subbatched_decode_done) {
+      st = kernels::qsa::qsa_sparse_decode_attn_batched(d_q, d_gate, cache, slot_views, d_sel,
+                                                        d_attn_out, qsa_scale, ws, ws_bytes, cs);
+      if (!st) return st;
+    }
 
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {B, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
@@ -3101,10 +3350,10 @@ struct ModelRunner::Impl {
         dev.dec.d_topk_w.data, {B, model_cfg.num_experts_per_tok}, DType::FP32,
         MemorySpace::Device, dev_id);
 
-    // 1 single 64-byte H2D copy loads d_slot_ids[4], d_start_pos_per_slot[4], d_seq_len_per_slot[4], d_mrope_delta_per_slot[4]!
+    // 1 single H2D copy loads d_slot_ids, d_start_pos_per_slot, d_seq_len_per_slot, d_mrope_delta_per_slot!
     Status st = cuda_memcpy_async(dev.dec.d_batched_meta, h_batched_meta_stage.host_ptr,
-                                  16 * sizeof(int32_t), MemorySpace::Device,
-                                  MemorySpace::PinnedHost, cs);
+                                  static_cast<size_t>(4 * kMaxSlots) * sizeof(int32_t),
+                                  MemorySpace::Device, MemorySpace::PinnedHost, cs);
     if (!st) return st;
     st = cuda_memcpy_async(d_hc.data, h_hc_stage.host_ptr, d_hc.nbytes(),
                            MemorySpace::Device, MemorySpace::PinnedHost, cs);
@@ -3270,17 +3519,17 @@ struct ModelRunner::Impl {
     }
 
     // 1. Stage B HC-4 embeddings, batched metadata, and B Engram 3-token windows on host!
-    std::array<int32_t, kMaxSlots> tok_ids_b = {0, 0, 0, 0};
+    std::array<int32_t, kMaxSlots> tok_ids_b{};
     std::array<host::EngramBatchedTokenWindow, kMaxSlots> engram_wins;
     auto* meta = static_cast<int32_t*>(h_batched_meta_stage.host_ptr);
-    std::memset(meta, 0, 16 * sizeof(int32_t));
+    std::memset(meta, 0, static_cast<size_t>(4 * kMaxSlots) * sizeof(int32_t));
 
     for (int32_t s = 0; s < kMaxSlots; ++s) {
       const auto& sl = slots[static_cast<size_t>(s)];
       if (sl.phase != SlotState::Phase::Free) {
-        meta[4 + s] = sl.qsa_seq_len;
-        meta[8 + s] = sl.qsa_seq_len + 1;
-        meta[12 + s] = sl.mrope_delta;
+        meta[1 * kMaxSlots + s] = sl.qsa_seq_len;
+        meta[2 * kMaxSlots + s] = sl.qsa_seq_len + 1;
+        meta[3 * kMaxSlots + s] = sl.mrope_delta;
       }
     }
     for (int32_t b = 0; b < B; ++b) {
@@ -3316,9 +3565,10 @@ struct ModelRunner::Impl {
 
     const size_t b_idx = static_cast<size_t>(B);
     const bool graph_eligible =
-        (rt_cfg.enable_cuda_graph && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
-         gpus[0].dec.allocated && !gpus[0].batched_graph_failed[b_idx] &&
-         !gpus[1].batched_graph_failed[b_idx] && tiered_graph_safe);
+        (is_batched_graph_size(B) && rt_cfg.enable_cuda_graph &&
+         rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
+         !gpus[0].batched_graph_failed[b_idx] && !gpus[1].batched_graph_failed[b_idx] &&
+         tiered_graph_safe);
 
     auto copy_h39_rows_to_slots = [&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
@@ -3349,8 +3599,8 @@ struct ModelRunner::Impl {
           auto& dev = gpus[static_cast<size_t>(g)];
           Status s = dev.batched_decode_graphs[b_idx].begin_capture(dev.compute_stream);
           if (s.is_ok()) {
-            s = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4, /*graph_capture_mode=*/true,
-                                                 nullptr, 0);
+            s = execute_40_layers_batched_on_gpu(g, B, meta, meta + kMaxSlots,
+                                                 /*graph_capture_mode=*/true, nullptr, 0);
             Status end_s = dev.batched_decode_graphs[b_idx].end_capture(dev.compute_stream);
             if (s.is_ok()) s = end_s;
           }
@@ -3382,7 +3632,7 @@ struct ModelRunner::Impl {
           tiered_phys.resize(static_cast<size_t>(B));
           for (int32_t b = 0; b < B; ++b) {
             const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
-            const int32_t sp = meta[4 + sid];
+            const int32_t sp = meta[kMaxSlots + sid];
             const int32_t lb = sp / blk_sz;
             const int32_t phys = block_allocator.get_phys(sid, lb);
             tiered_refs[static_cast<size_t>(b)] = {sid, lb, phys, (sp % blk_sz) != 0};
@@ -3397,6 +3647,9 @@ struct ModelRunner::Impl {
 
           std::vector<std::vector<int32_t>> tiered_slots;
           if (is_tiered) {
+            if (dev.kv_copy_ev_recorded) {
+              dev.kv_copy_ev.wait_on(dev.compute_stream);
+            }
             tiered_slots.resize(static_cast<size_t>(n_main_qsa));
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -3444,7 +3697,7 @@ struct ModelRunner::Impl {
     HostSyncGate engram_gate;
 
     Status fwd_st = run_dual_gpu([&](int g) -> Status {
-      Status st = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4,
+      Status st = execute_40_layers_batched_on_gpu(g, B, meta, meta + kMaxSlots,
                                                    /*graph_capture_mode=*/false, &engram_gate,
                                                    engram_ticket);
       if (!st) return st;
@@ -3706,8 +3959,9 @@ struct ModelRunner::Impl {
           !is_tiered || ((block_allocator.allocated_total() + 1 < gpus[0].qsa_gpu_slots) &&
                          !host::kv_tier_has_evictions(kv_tier, 0, mtp_qsa_idx) &&
                          !host::kv_tier_has_evictions(kv_tier, 1, mtp_qsa_idx));
+      const bool mtp_slot_graph_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
       const bool graph_eligible =
-          (rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
+          (mtp_slot_graph_ok && rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
            !gpus[1].mtp_graph_failed[s_idx] && tiered_graph_safe);
 
       if (graph_eligible && gpus[0].mtp_graph_warmed_up[s_idx]) {
@@ -3749,6 +4003,9 @@ struct ModelRunner::Impl {
             void* xs = dev.copy_stream.native_handle();
             std::vector<int32_t> hot_slots;
             if (is_tiered) {
+              if (dev.kv_copy_ev_recorded) {
+                dev.kv_copy_ev.wait_on(dev.compute_stream);
+              }
               bool dummy_ev = false;
               Status ps = host::kv_tier_prepare_write_slots_paged(
                   kv_tier, g, mtp_qsa_idx, &mtp_ref, 1,
@@ -4086,18 +4343,16 @@ struct ModelRunner::Impl {
     if (block_allocator.slot_blocks(slot_id) < num_blocks) return false;
     const int32_t* slot_phys = block_allocator.slot_table_data(slot_id);
 
-    // In tiered mode, verify all `num_blocks` are resident hot in GPU before snapshotting
+    // In tiered mode, blocks up to qsa_gpu_slots can be packed seamlessly from GPU hot slots
+    // OR directly from Tier-1 Pinned Cold RAM if a concurrent slot evicted any block earlier!
     if (is_tiered) {
       if (num_blocks > gpus[0].qsa_gpu_slots) return false;
-      for (int g = 0; g < 2; ++g) {
-        for (int32_t q = 0; q < n_qsa; ++q) {
-          const int32_t layer_blks =
-              (q == n_qsa - 1) ? ((mtp_seq_len + blk_sz - 1) / blk_sz) : num_blocks;
-          for (int32_t lb = 0; lb < layer_blks; ++lb) {
-            if (host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) < 0) return false;
-          }
-        }
-      }
+      run_dual_gpu([&](int g) -> Status {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        dev.copy_stream.synchronize();
+        dev.kv_copy_ev_recorded = false;
+        return Status::ok();
+      });
     }
 
     QsaRadixSnapHeader hdr{};
@@ -4204,20 +4459,40 @@ struct ModelRunner::Impl {
           kv_src_slots[static_cast<size_t>(lb)] =
               is_tiered ? host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) : slot_phys[lb];
         }
-        gather_runs_d2h(p, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        uint8_t* dst_k_base = p;
+        gather_runs_d2h(dst_k_base, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
         p += kv_slice;
-        gather_runs_d2h(p, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        uint8_t* dst_v_base = p;
+        gather_runs_d2h(dst_v_base, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
         p += kv_slice;
+        uint8_t* dst_ks_base = nullptr;
+        uint8_t* dst_vs_base = nullptr;
         if (scale_slice > 0) {
-          gather_runs_d2h(p, c.k_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
+          dst_ks_base = p;
+          gather_runs_d2h(dst_ks_base, c.k_scales.data, kv_src_slots.data(), num_blocks,
+                          scale_blk_b, cs);
           p += scale_slice;
-          gather_runs_d2h(p, c.v_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
+          dst_vs_base = p;
+          gather_runs_d2h(dst_vs_base, c.v_scales.data, kv_src_slots.data(), num_blocks,
+                          scale_blk_b, cs);
           p += scale_slice;
+        }
+        if (is_tiered) {
+          for (int32_t lb = 0; lb < num_blocks; ++lb) {
+            if (kv_src_slots[static_cast<size_t>(lb)] < 0) {
+              host::kv_tier_copy_block_from_cold(
+                  kv_tier, g, q, slot_phys[lb],
+                  dst_k_base + static_cast<size_t>(lb) * kv_blk_b,
+                  dst_v_base + static_cast<size_t>(lb) * kv_blk_b,
+                  dst_ks_base ? (dst_ks_base + static_cast<size_t>(lb) * scale_blk_b) : nullptr,
+                  dst_vs_base ? (dst_vs_base + static_cast<size_t>(lb) * scale_blk_b) : nullptr);
+            }
+          }
         }
         if (bt_slice > 0) {
           auto* bt_out = reinterpret_cast<int32_t*>(p);
           for (int32_t lb = 0; lb < num_blocks; ++lb) {
-            bt_out[lb] = (kv_src_slots[static_cast<size_t>(lb)] >= 0) ? lb : -1;
+            bt_out[lb] = lb;
           }
         }
       }
@@ -4355,6 +4630,8 @@ struct ModelRunner::Impl {
 
         std::vector<int32_t> kv_dst_slots(static_cast<size_t>(num_blocks), -1);
         if (is_tiered) {
+          dev.copy_stream.synchronize();
+          dev.kv_copy_ev_recorded = false;
           std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(num_blocks));
           for (int32_t lb = 0; lb < num_blocks; ++lb) {
             refs[static_cast<size_t>(lb)] = {slot_id, lb, slot_phys[lb], false};
@@ -6175,10 +6452,12 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
                                    impl_->h_dyn_pos_stage);
   if (!st) return st;
   std::memset(impl_->h_dyn_pos_stage.host_ptr, 0, 16 * sizeof(int32_t));
-  st = impl_->pinned_pool.allocate(16 * sizeof(int32_t), false, "batched_meta_stage",
+  const size_t batched_meta_bytes =
+      static_cast<size_t>(4 * ModelRunner::Impl::kMaxSlots) * sizeof(int32_t);
+  st = impl_->pinned_pool.allocate(batched_meta_bytes, false, "batched_meta_stage",
                                    impl_->h_batched_meta_stage);
   if (!st) return st;
-  std::memset(impl_->h_batched_meta_stage.host_ptr, 0, 16 * sizeof(int32_t));
+  std::memset(impl_->h_batched_meta_stage.host_ptr, 0, batched_meta_bytes);
   const size_t bt_shadow_bytes = static_cast<size_t>(impl_->max_slots) *
                                  static_cast<size_t>(impl_->max_blocks_per_slot) * sizeof(int32_t);
   st = impl_->pinned_pool.allocate(bt_shadow_bytes, false, "bt_shadow", impl_->h_bt_shadow);

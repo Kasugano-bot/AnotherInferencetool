@@ -5,6 +5,11 @@
 #include "../host/mrope_utils.h"
 #include "../host/telemetry_ext.h"
 #include "../host/tokenizer.h"
+#include "web_search.h"
+
+#if defined(AIT_ENABLE_ZLIB) && AIT_ENABLE_ZLIB
+#include <zlib.h>
+#endif
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -111,6 +116,7 @@ const char* status_text(int code) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 413: return "Payload Too Large";
+    case 415: return "Unsupported Media Type";
     case 500: return "Internal Server Error";
     case 503: return "Service Unavailable";
     default: return "OK";
@@ -184,6 +190,86 @@ bool send_sse_headers(int fd) {
 std::string lower_ascii(std::string s) {
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
   return s;
+}
+
+bool decompress_http_body(const std::string& encoding_raw,
+                          std::string& body,
+                          size_t max_bytes,
+                          int& out_error_code) {
+  std::string enc = lower_ascii(encoding_raw);
+  size_t b = 0;
+  while (b < enc.size() && std::isspace(static_cast<unsigned char>(enc[b]))) ++b;
+  size_t e = enc.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(enc[e - 1]))) --e;
+  enc = enc.substr(b, e - b);
+  if (enc.empty() || enc == "identity") return true;
+
+  const bool is_gzip = (enc == "gzip" || enc == "x-gzip");
+  const bool is_deflate = (enc == "deflate");
+  if (!is_gzip && !is_deflate) {
+    out_error_code = 415;
+    return false;
+  }
+  if (body.empty()) {
+    out_error_code = 400;
+    return false;
+  }
+
+#if defined(AIT_ENABLE_ZLIB) && AIT_ENABLE_ZLIB
+  auto try_inflate = [&](int window_bits, std::string& out_str, int& err_code) -> bool {
+    out_str.clear();
+    z_stream zs{};
+    zs.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(body.data()));
+    zs.avail_in = static_cast<uInt>(body.size());
+    if (inflateInit2(&zs, window_bits) != Z_OK) {
+      err_code = 400;
+      return false;
+    }
+    char out_buf[32768];
+    int ret = Z_OK;
+    while (ret == Z_OK) {
+      zs.next_out = reinterpret_cast<Bytef*>(out_buf);
+      zs.avail_out = static_cast<uInt>(sizeof(out_buf));
+      ret = inflate(&zs, Z_NO_FLUSH);
+      const size_t have = sizeof(out_buf) - static_cast<size_t>(zs.avail_out);
+      if (out_str.size() + have > max_bytes) {
+        inflateEnd(&zs);
+        err_code = 413;
+        return false;
+      }
+      if (have > 0) out_str.append(out_buf, have);
+    }
+    inflateEnd(&zs);
+    if (ret != Z_STREAM_END) {
+      err_code = 400;
+      return false;
+    }
+    return true;
+  };
+
+  std::string decompressed;
+  int err_code = 0;
+  if (is_gzip) {
+    if (!try_inflate(16 + MAX_WBITS, decompressed, err_code)) {
+      out_error_code = err_code;
+      return false;
+    }
+  } else {
+    // RFC 7230 deflate may be zlib-wrapped (MAX_WBITS) or raw deflate (-MAX_WBITS)
+    if (!try_inflate(MAX_WBITS, decompressed, err_code)) {
+      if (err_code == 413 || !try_inflate(-MAX_WBITS, decompressed, err_code)) {
+        out_error_code = err_code;
+        return false;
+      }
+    }
+  }
+  body = std::move(decompressed);
+  return true;
+#else
+  (void)max_bytes;
+  out_error_code = 415;
+  return false;
+#endif
 }
 
 bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
@@ -329,6 +415,11 @@ bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
         cursor = 0;
       }
     }
+    if (auto it = req.headers.find("content-encoding"); it != req.headers.end()) {
+      if (!decompress_http_body(it->second, req.body, kMaxBodyBytes, out_error_code)) {
+        return false;
+      }
+    }
     return true;
   }
 
@@ -355,6 +446,11 @@ bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
     }
   } else if (content_len < req.body.size()) {
     req.body.resize(content_len);
+  }
+  if (auto it = req.headers.find("content-encoding"); it != req.headers.end()) {
+    if (!decompress_http_body(it->second, req.body, kMaxBodyBytes, out_error_code)) {
+      return false;
+    }
   }
   return true;
 }
@@ -613,6 +709,213 @@ uint64_t make_random_seed(uint64_t seq) {
   return z ^ (z >> 31);
 }
 
+constexpr const char* kBuiltinWebSearchTool = "web_search";
+constexpr const char* kBuiltinWebFetchTool = "web_fetch";
+constexpr const char* kFallbackWebSearchTool = "__ait_web_search";
+constexpr const char* kFallbackWebFetchTool = "__ait_web_fetch";
+constexpr int kMaxWebSearchRounds = 3;
+
+bool user_tools_contain_name(const JsonValue& tools_arr, const std::string& name) {
+  if (!tools_arr.is_array()) return false;
+  for (const auto& t : tools_arr.as_array()) {
+    if (!t.is_object()) continue;
+    if (const auto* fn = t.find("function"); fn && fn->is_object()) {
+      if (const auto* n = fn->find("name"); n && n->is_string() && n->as_string() == name) {
+        return true;
+      }
+    } else if (const auto* n = t.find("name"); n && n->is_string() && n->as_string() == name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+JsonValue make_builtin_web_search_tool(const std::string& tool_name = kBuiltinWebSearchTool) {
+  JsonValue wrap = JsonValue::object();
+  wrap["type"] = "function";
+  JsonValue fn = JsonValue::object();
+  fn["name"] = tool_name;
+  fn["description"] =
+      "Search the live public internet for up-to-date facts, news, releases, documentation, and web sources.";
+  JsonValue params = JsonValue::object();
+  params["type"] = "object";
+  JsonValue props = JsonValue::object();
+  JsonValue q = JsonValue::object();
+  q["type"] = "string";
+  q["description"] = "Concise search query keywords";
+  props["query"] = std::move(q);
+  params["properties"] = std::move(props);
+  JsonValue req = JsonValue::array();
+  req.push_back("query");
+  params["required"] = std::move(req);
+  fn["parameters"] = std::move(params);
+  wrap["function"] = std::move(fn);
+  return wrap;
+}
+
+JsonValue make_builtin_web_fetch_tool(const std::string& tool_name = kBuiltinWebFetchTool) {
+  JsonValue wrap = JsonValue::object();
+  wrap["type"] = "function";
+  JsonValue fn = JsonValue::object();
+  fn["name"] = tool_name;
+  fn["description"] = "Fetch and read the plain text of a specific public http/https URL.";
+  JsonValue params = JsonValue::object();
+  params["type"] = "object";
+  JsonValue props = JsonValue::object();
+  JsonValue u = JsonValue::object();
+  u["type"] = "string";
+  u["description"] = "Public http:// or https:// URL to fetch";
+  props["url"] = std::move(u);
+  params["properties"] = std::move(props);
+  JsonValue req = JsonValue::array();
+  req.push_back("url");
+  params["required"] = std::move(req);
+  fn["parameters"] = std::move(params);
+  wrap["function"] = std::move(fn);
+  return wrap;
+}
+
+void inject_web_search_system_hint(JsonValue& working_messages,
+                                   const std::string& search_tool_name = kBuiltinWebSearchTool,
+                                   const std::string& fetch_tool_name = kBuiltinWebFetchTool) {
+  const std::string hint =
+      "Current date: " + current_server_date_iso() +
+      ". Live internet search is available via the " + search_tool_name + "(query) and " +
+      fetch_tool_name +
+      "(url) tools. Whenever the user asks to search the web, check recent releases/news, or verify current facts, call " +
+      search_tool_name +
+      "(query) first before answering, then ground your answer in the retrieved sources and cite their URLs.";
+  if (working_messages.is_array() && !working_messages.as_array().empty()) {
+    auto& first = working_messages.as_array_mut()[0];
+    if (first.is_object()) {
+      const std::string role = first.find("role") ? first.find("role")->as_string_or("") : "";
+      if (role == "system" || role == "developer") {
+        auto* c = first.find("content");
+        if (c && c->is_string()) {
+          const std::string cur = c->as_string();
+          first["content"] = cur.empty() ? hint : (cur + "\n\n" + hint);
+          return;
+        }
+      }
+    }
+  }
+  JsonValue sys = JsonValue::object();
+  sys["role"] = "system";
+  sys["content"] = hint;
+  JsonValue next = JsonValue::array();
+  next.push_back(std::move(sys));
+  if (working_messages.is_array()) {
+    for (const auto& m : working_messages.as_array()) {
+      next.push_back(m);
+    }
+  }
+  working_messages = std::move(next);
+}
+
+void append_unique_citations(std::vector<WebSearchResult>& dst,
+                             const std::vector<WebSearchResult>& src) {
+  std::unordered_set<std::string> seen;
+  for (const auto& c : dst) seen.insert(c.url);
+  for (const auto& c : src) {
+    if (c.url.empty() || dst.size() >= 12) break;
+    if (seen.insert(c.url).second) {
+      dst.push_back(c);
+    }
+  }
+}
+
+void execute_builtin_web_tool(const host::ParsedToolCall& tc,
+                              const std::string& fetch_tool_name,
+                              std::vector<WebSearchResult>& all_citations,
+                              std::string& out_query_display,
+                              std::string& out_tool_text,
+                              std::string& out_error,
+                              const std::shared_ptr<std::atomic<bool>>& cancel_flag) {
+  out_query_display.clear();
+  out_tool_text.clear();
+  out_error.clear();
+
+  JsonValue args;
+  std::string perr;
+  parse_json(tc.arguments_json, args, perr);
+
+  if (tc.name == fetch_tool_name) {
+    std::string url =
+        (args.is_object() && args.find("url")) ? args.find("url")->as_string_or("") : "";
+    out_query_display = url;
+    const auto fr = web_fetch(url, cancel_flag);
+    if (!fr.error.empty()) {
+      out_error = fr.error;
+      out_tool_text = "web_fetch error for " + url + ": " + fr.error;
+      return;
+    }
+    WebSearchResult cit;
+    cit.url = fr.url;
+    cit.title = fr.title.empty() ? fr.url : fr.title;
+    cit.snippet = fr.text.substr(0, std::min<size_t>(fr.text.size(), 240));
+    cit.source = "web_fetch";
+    append_unique_citations(all_citations, {cit});
+    out_tool_text = "Fetched URL: " + fr.url +
+                    (fr.title.empty() ? "" : ("\nTitle: " + fr.title)) + "\nContent:\n" + fr.text;
+    return;
+  }
+
+  std::string query;
+  if (args.is_object()) {
+    if (const auto* q = args.find("query")) query = q->as_string_or("");
+    else if (const auto* q2 = args.find("q")) query = q2->as_string_or("");
+  }
+  out_query_display = query;
+  const auto sr = web_search(query, 6, cancel_flag);
+  if (sr.results.empty()) {
+    out_error = sr.error.empty() ? "No search results found" : sr.error;
+    out_tool_text = "Web search for \"" + query + "\" returned no results (" + out_error + ").";
+    return;
+  }
+  append_unique_citations(all_citations, sr.results);
+  std::ostringstream oss;
+  oss << "Web search results for \"" << sr.query << "\" (provider=" << sr.provider << "):\n";
+  for (size_t i = 0; i < sr.results.size(); ++i) {
+    const auto& r = sr.results[i];
+    oss << "[" << (i + 1) << "] " << r.title << "\nURL: " << r.url << "\n";
+    if (!r.snippet.empty()) oss << "Snippet: " << r.snippet << "\n";
+  }
+  out_tool_text = oss.str();
+}
+
+void build_chat_annotations_and_citations(const std::vector<WebSearchResult>& cits,
+                                          JsonValue& out_annotations,
+                                          JsonValue& out_citations) {
+  out_annotations = JsonValue::array();
+  out_citations = JsonValue::array();
+  for (const auto& c : cits) {
+    JsonValue uc = JsonValue::object();
+    uc["url"] = c.url;
+    uc["title"] = c.title;
+    uc["snippet"] = c.snippet;
+
+    JsonValue ann = JsonValue::object();
+    ann["type"] = "url_citation";
+    ann["url_citation"] = uc;
+    out_annotations.push_back(std::move(ann));
+    out_citations.push_back(std::move(uc));
+  }
+}
+
+JsonValue build_responses_url_annotations(const std::vector<WebSearchResult>& cits) {
+  JsonValue anns = JsonValue::array();
+  for (const auto& c : cits) {
+    JsonValue ann = JsonValue::object();
+    ann["type"] = "url_citation";
+    ann["url"] = c.url;
+    ann["title"] = c.title;
+    ann["start_index"] = 0;
+    ann["end_index"] = 0;
+    anns.push_back(std::move(ann));
+  }
+  return anns;
+}
+
 struct ServerContext {
   RuntimeConfig cfg;
   bool verbose_log = false;
@@ -860,6 +1163,8 @@ struct ServerContext {
     if (!read_http_request(cfd, req, read_err)) {
       if (read_err == 413) {
         send_error_json(cfd, 413, "Request payload exceeds maximum 128 MiB limit");
+      } else if (read_err == 415) {
+        send_error_json(cfd, 415, "Unsupported Content-Encoding (expected identity, gzip, or deflate)");
       } else if (read_err == 400) {
         send_error_json(cfd, 400, "Malformed HTTP request body");
       }
@@ -1134,6 +1439,39 @@ struct ServerContext {
       return;
     }
 
+    // 6b. GET /api/web-search?q=...&limit=... (Zero-config search diagnostics & E2E endpoint)
+    if (req.method == "GET" && req.path == "/api/web-search") {
+      const std::string q = url_decode(query_param(req.query, "q"));
+      if (q.empty()) {
+        send_error_json(cfd, 400, "Missing required query parameter 'q'");
+        ::close(cfd);
+        return;
+      }
+      int limit = 6;
+      const std::string lim_s = query_param(req.query, "limit");
+      if (!lim_s.empty()) limit = std::clamp(std::atoi(lim_s.c_str()), 1, 10);
+      const auto sr = web_search(q, limit);
+      JsonValue j = JsonValue::object();
+      j["query"] = sr.query;
+      j["provider"] = sr.provider;
+      j["elapsed_ms"] = sr.elapsed_ms;
+      j["count"] = static_cast<uint64_t>(sr.results.size());
+      if (!sr.error.empty()) j["error"] = sr.error;
+      JsonValue arr = JsonValue::array();
+      for (const auto& r : sr.results) {
+        JsonValue item = JsonValue::object();
+        item["title"] = r.title;
+        item["url"] = r.url;
+        item["snippet"] = r.snippet;
+        item["source"] = r.source;
+        arr.push_back(std::move(item));
+      }
+      j["results"] = std::move(arr);
+      send_json(cfd, 200, j);
+      ::close(cfd);
+      return;
+    }
+
     // 7. GET /v1/models
     if (req.method == "GET" && req.path == "/v1/models") {
       JsonValue root = JsonValue::object();
@@ -1150,6 +1488,7 @@ struct ServerContext {
       caps.push_back("video");
       caps.push_back("reasoning");
       caps.push_back("tools");
+      caps.push_back("web_search");
       m["capabilities"] = std::move(caps);
       data.push_back(std::move(m));
       root["data"] = std::move(data);
@@ -1215,11 +1554,69 @@ struct ServerContext {
       return;
     }
 
-    const JsonValue* tools = body.find("tools");
+    const JsonValue* raw_tools = body.find("tools");
+    bool tool_choice_none = false;
     if (const auto* tc = body.find("tool_choice"); tc && tc->is_string() &&
         lower_ascii(tc->as_string()) == "none") {
-      tools = nullptr;
+      tool_choice_none = true;
+      raw_tools = nullptr;
     }
+
+    // Opt-in server-side web search detection (100% zero impact when disabled!):
+    //   - Qwen standard: "enable_search": true
+    //   - OpenAI Chat Completions standard: "web_search_options": { ... }
+    //   - OpenAI tools[] standard: {"type": "web_search"} / {"type": "web_search_preview"}
+    bool web_search_enabled = false;
+    if (!tool_choice_none) {
+      if (const auto* es = body.find("enable_search"); es && es->is_bool() && es->as_bool()) {
+        web_search_enabled = true;
+      }
+      if (const auto* wso = body.find("web_search_options"); wso && wso->is_object()) {
+        web_search_enabled = true;
+      }
+    }
+    JsonValue clean_user_tools = JsonValue::array();
+    bool has_raw_builtin_search_tool = false;
+    if (raw_tools && raw_tools->is_array()) {
+      for (const auto& t : raw_tools->as_array()) {
+        if (t.is_object()) {
+          const std::string ttype =
+              t.find("type") ? t.find("type")->as_string_or("function") : "function";
+          if (ttype == "web_search" || ttype == "web_search_preview") {
+            has_raw_builtin_search_tool = true;
+            bool ext_ok = true;
+            if (const auto* ewa = t.find("external_web_access"); ewa && ewa->is_bool()) {
+              ext_ok = ewa->as_bool();
+            }
+            if (!tool_choice_none && ext_ok) web_search_enabled = true;
+            continue;
+          }
+        }
+        clean_user_tools.push_back(t);
+      }
+    }
+    JsonValue search_tools_with_builtin = clean_user_tools;
+    const std::string ws_tool_name =
+        user_tools_contain_name(clean_user_tools, kBuiltinWebSearchTool)
+            ? kFallbackWebSearchTool
+            : kBuiltinWebSearchTool;
+    const std::string wf_tool_name =
+        user_tools_contain_name(clean_user_tools, kBuiltinWebFetchTool)
+            ? kFallbackWebFetchTool
+            : kBuiltinWebFetchTool;
+    auto is_builtin_web_tool_name = [&](const std::string& n) {
+      return n == ws_tool_name || n == wf_tool_name;
+    };
+    if (web_search_enabled) {
+      search_tools_with_builtin.push_back(make_builtin_web_search_tool(ws_tool_name));
+      search_tools_with_builtin.push_back(make_builtin_web_fetch_tool(wf_tool_name));
+    }
+    const JsonValue* tools =
+        web_search_enabled
+            ? &search_tools_with_builtin
+            : (has_raw_builtin_search_tool
+                   ? (clean_user_tools.as_array().empty() ? nullptr : &clean_user_tools)
+                   : raw_tools);
 
     const bool stream = body.find("stream") ? body.find("stream")->as_bool(false) : false;
 
@@ -1292,8 +1689,16 @@ struct ServerContext {
     }
     apply_thinking_opts(body);
 
+    JsonValue working_messages;
+    const JsonValue* active_messages_ptr = messages;
+    if (web_search_enabled) {
+      working_messages = *messages;
+      inject_web_search_system_hint(working_messages, ws_tool_name, wf_tool_name);
+      active_messages_ptr = &working_messages;
+    }
+
     bool prefilled_think_open = true;
-    Status est = tokenizer.encode_chat(*messages, tools, copts,
+    Status est = tokenizer.encode_chat(*active_messages_ptr, tools, copts,
                                        greq.media_inputs.empty() ? nullptr : &vexp,
                                        greq.prompt_tokens, prefilled_think_open);
     if (!est) {
@@ -1363,13 +1768,13 @@ struct ServerContext {
     const std::string model_id =
         requested_model.empty() ? runner->model_config().hf_repo_id : requested_model;
 
-    host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools);
-    StopSequenceFilter stop_filter;
-    stop_filter.init(stop_seqs);
     uint32_t completion_tokens = 0;
     uint64_t cached_prompt_tokens = 0;
     runtime::StreamedToken last_metrics;
     std::string final_reason = "stop";
+    size_t final_user_tool_count = 0;
+    int search_rounds_executed = 0;
+    std::vector<WebSearchResult> all_citations;
     const auto req_wall_t0 = std::chrono::steady_clock::now();
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
@@ -1395,11 +1800,57 @@ struct ServerContext {
           << " cached=" << std::min<uint64_t>(cached_prompt_tokens, greq.prompt_tokens.size())
           << " gen=" << completion_tokens << " finish=" << final_reason
           << " cancel=" << (cancelled ? 1 : 0)
-          << " tools=" << parser.all_tool_calls().size()
-          << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
+          << " tools=" << final_user_tool_count;
+      if (web_search_enabled) {
+        oss << " web_search_rounds=" << search_rounds_executed
+            << " citations=" << all_citations.size();
+      }
+      oss << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
           << " ttft_ms=" << last_metrics.ttft_ms << " decode_tps=" << last_metrics.decode_tps;
       if (!err_msg.empty()) oss << " err=\"" << err_msg << "\"";
       log_diag(http_code >= 500 ? "ait-err" : "ait-req", oss.str(), http_code >= 500);
+    };
+
+    const uint32_t orig_req_max_new =
+        static_cast<uint32_t>(std::clamp<int64_t>(req_max_tokens, 1, 65536));
+
+    auto prepare_next_search_round = [&](int next_round,
+                                         const JsonValue*& round_tools_out) -> Status {
+      // Keep the same tools schema on the budgeted final round (next_round == kMaxWebSearchRounds)
+      // so the Radix prefix cache hits 100% of prior rounds, and append a clear stop-searching
+      // directive to the latest tool result. Only strip builtin web tools on an overflow fallback.
+      const bool strip_builtin = (next_round > kMaxWebSearchRounds);
+      round_tools_out = strip_builtin
+                            ? (clean_user_tools.as_array().empty() ? nullptr : &clean_user_tools)
+                            : &search_tools_with_builtin;
+      if (next_round == kMaxWebSearchRounds && working_messages.is_array() &&
+          !working_messages.as_array().empty()) {
+        auto& last_m = working_messages.as_array_mut().back();
+        if (last_m.is_object() && last_m.find("content") && last_m.find("content")->is_string()) {
+          last_m["content"] = last_m.find("content")->as_string() +
+                              "\n\n[Web search limit reached (" +
+                              std::to_string(kMaxWebSearchRounds) + "/" +
+                              std::to_string(kMaxWebSearchRounds) + "). Do NOT call " +
+                              ws_tool_name + " or " + wf_tool_name +
+                              " again. Write your final answer directly in plain text now based "
+                              "on the retrieved results above and cite source URLs.]";
+        }
+      }
+      greq.prompt_tokens.clear();
+      Status re_st = tokenizer.encode_chat(working_messages, round_tools_out, copts,
+                                           greq.media_inputs.empty() ? nullptr : &vexp,
+                                           greq.prompt_tokens, prefilled_think_open);
+      if (!re_st) return re_st;
+      if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
+        return Status::error("Context exceeded max_context during web search synthesis");
+      }
+      const uint32_t rem_budget =
+          (orig_req_max_new > completion_tokens) ? (orig_req_max_new - completion_tokens) : 256U;
+      greq.max_new_tokens = std::min<uint32_t>(
+          std::max<uint32_t>(rem_budget, 256U),
+          max_ctx - static_cast<uint32_t>(greq.prompt_tokens.size()));
+      cached_prompt_tokens = 0;
+      return Status::ok();
     };
 
     if (stream) {
@@ -1420,6 +1871,12 @@ struct ServerContext {
         c0["finish_reason"] = finish_reason;
         choices.push_back(std::move(c0));
         chunk["choices"] = std::move(choices);
+
+        if (include_usage && !all_citations.empty()) {
+          JsonValue anns, cits;
+          build_chat_annotations_and_citations(all_citations, anns, cits);
+          chunk["citations"] = std::move(cits);
+        }
 
         if (include_usage && include_usage_stream) {
           const uint64_t prompt_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
@@ -1456,56 +1913,6 @@ struct ServerContext {
         return ok;
       };
 
-      std::unordered_set<int32_t> announced_tool_indices;
-      auto emit_stream_delta = [&](const host::StreamDelta& delta) -> bool {
-        std::string safe_content = stop_filter.push(delta.content_delta);
-
-        // Emit early tool-call headers immediately so clients see live progress on large payloads!
-        if (!delta.tool_call_starts.empty()) {
-          JsonValue dj = JsonValue::object();
-          JsonValue tcs = JsonValue::array();
-          for (const auto& tc : delta.tool_call_starts) {
-            announced_tool_indices.insert(tc.index);
-            JsonValue jtc = JsonValue::object();
-            jtc["index"] = tc.index;
-            jtc["id"] = tc.id;
-            jtc["type"] = "function";
-            JsonValue fn = JsonValue::object();
-            fn["name"] = tc.name;
-            fn["arguments"] = "";
-            jtc["function"] = std::move(fn);
-            tcs.push_back(std::move(jtc));
-          }
-          dj["tool_calls"] = std::move(tcs);
-          if (!emit_chunk(dj, JsonValue(nullptr), false)) return false;
-        }
-
-        if (!delta.reasoning_delta.empty() || !safe_content.empty() || !delta.tool_calls.empty()) {
-          JsonValue dj = JsonValue::object();
-          if (!delta.reasoning_delta.empty()) dj["reasoning_content"] = delta.reasoning_delta;
-          if (!safe_content.empty()) dj["content"] = safe_content;
-          if (!delta.tool_calls.empty()) {
-            JsonValue tcs = JsonValue::array();
-            for (const auto& tc : delta.tool_calls) {
-              JsonValue jtc = JsonValue::object();
-              jtc["index"] = tc.index;
-              JsonValue fn = JsonValue::object();
-              if (announced_tool_indices.count(tc.index) == 0) {
-                jtc["id"] = tc.id;
-                jtc["type"] = "function";
-                fn["name"] = tc.name;
-              }
-              fn["arguments"] = tc.arguments_json;
-              jtc["function"] = std::move(fn);
-              tcs.push_back(std::move(jtc));
-            }
-            dj["tool_calls"] = std::move(tcs);
-          }
-          if (!emit_chunk(dj, JsonValue(nullptr), false)) return false;
-        }
-        return true;
-      };
-
       // Initial assistant role delta
       {
         JsonValue d = JsonValue::object();
@@ -1513,23 +1920,100 @@ struct ServerContext {
         if (!emit_chunk(d, JsonValue(nullptr), false)) return;
       }
 
-      Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
-        if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
-        ++completion_tokens;
-        last_metrics = tok;
-        cached_prompt_tokens = std::max<uint64_t>(
-            cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
-        auto delta = parser.push_token(tok.token_id);
-        if (!emit_stream_delta(delta)) return false;
-        if (stop_filter.triggered) {
-          final_reason = "stop";
-          return false;
+      const JsonValue* round_tools = tools;
+      for (int search_round = 0;; ++search_round) {
+        if (search_round > 0) {
+          Status rst = prepare_next_search_round(search_round, round_tools);
+          if (!rst) {
+            JsonValue err_ev = JsonValue::object();
+            JsonValue inner = JsonValue::object();
+            inner["message"] = rst.message;
+            inner["type"] = "server_error";
+            err_ev["error"] = std::move(inner);
+            send_str(cfd, "data: " + err_ev.dump() + "\n\n");
+            send_str(cfd, "data: [DONE]\n\n");
+            log_req_summary(500, rst.message);
+            return;
+          }
         }
-        if (tok.is_finished && !tok.finish_reason.empty()) final_reason = tok.finish_reason;
-        return client_ok_ptr->load(std::memory_order_relaxed);
-      });
 
-      if (client_ok_ptr->load(std::memory_order_relaxed)) {
+        host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        StopSequenceFilter stop_filter;
+        stop_filter.init(stop_seqs);
+        std::unordered_set<int32_t> announced_tool_indices;
+
+        auto emit_stream_delta = [&](const host::StreamDelta& delta) -> bool {
+          std::string safe_content = stop_filter.push(delta.content_delta);
+
+          if (!delta.tool_call_starts.empty()) {
+            JsonValue tcs = JsonValue::array();
+            for (const auto& tc : delta.tool_call_starts) {
+              if (web_search_enabled && is_builtin_web_tool_name(tc.name)) continue;
+              announced_tool_indices.insert(tc.index);
+              JsonValue jtc = JsonValue::object();
+              jtc["index"] = tc.index;
+              jtc["id"] = tc.id;
+              jtc["type"] = "function";
+              JsonValue fn = JsonValue::object();
+              fn["name"] = tc.name;
+              fn["arguments"] = "";
+              jtc["function"] = std::move(fn);
+              tcs.push_back(std::move(jtc));
+            }
+            if (!tcs.as_array().empty()) {
+              JsonValue dj = JsonValue::object();
+              dj["tool_calls"] = std::move(tcs);
+              if (!emit_chunk(dj, JsonValue(nullptr), false)) return false;
+            }
+          }
+
+          JsonValue user_tcs = JsonValue::array();
+          for (const auto& tc : delta.tool_calls) {
+            if (web_search_enabled && is_builtin_web_tool_name(tc.name)) continue;
+            JsonValue jtc = JsonValue::object();
+            jtc["index"] = tc.index;
+            JsonValue fn = JsonValue::object();
+            if (announced_tool_indices.count(tc.index) == 0) {
+              jtc["id"] = tc.id;
+              jtc["type"] = "function";
+              fn["name"] = tc.name;
+            }
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            user_tcs.push_back(std::move(jtc));
+          }
+
+          if (!delta.reasoning_delta.empty() || !safe_content.empty() ||
+              !user_tcs.as_array().empty()) {
+            JsonValue dj = JsonValue::object();
+            if (!delta.reasoning_delta.empty()) dj["reasoning_content"] = delta.reasoning_delta;
+            if (!safe_content.empty()) dj["content"] = safe_content;
+            if (!user_tcs.as_array().empty()) dj["tool_calls"] = std::move(user_tcs);
+            if (!emit_chunk(dj, JsonValue(nullptr), false)) return false;
+          }
+          return true;
+        };
+
+        Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
+          if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
+          ++completion_tokens;
+          last_metrics = tok;
+          cached_prompt_tokens = std::max<uint64_t>(
+              cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
+          auto delta = parser.push_token(tok.token_id);
+          if (!emit_stream_delta(delta)) return false;
+          if (stop_filter.triggered) {
+            final_reason = "stop";
+            return false;
+          }
+          if (tok.is_finished && !tok.finish_reason.empty()) final_reason = tok.finish_reason;
+          return client_ok_ptr->load(std::memory_order_relaxed);
+        });
+
+        if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+          log_req_summary(499, "");
+          return;
+        }
         if (!gst) {
           JsonValue err_ev = JsonValue::object();
           JsonValue inner = JsonValue::object();
@@ -1543,115 +2027,322 @@ struct ServerContext {
         }
         auto tail = parser.finish();
         if (!stop_filter.triggered) {
-          emit_stream_delta(tail);
+          if (!emit_stream_delta(tail)) {
+            log_req_summary(499, "");
+            return;
+          }
           std::string rem = stop_filter.flush();
           if (!rem.empty()) {
             JsonValue dj = JsonValue::object();
             dj["content"] = rem;
-            emit_chunk(dj, JsonValue(nullptr), false);
+            if (!emit_chunk(dj, JsonValue(nullptr), false)) {
+              log_req_summary(499, "");
+              return;
+            }
           }
         }
-        if (parser.has_tool_calls() && final_reason == "stop") final_reason = "tool_calls";
+
+        std::vector<host::ParsedToolCall> builtin_calls;
+        std::vector<host::ParsedToolCall> user_calls;
+        for (const auto& tc : parser.all_tool_calls()) {
+          if (web_search_enabled && is_builtin_web_tool_name(tc.name)) {
+            builtin_calls.push_back(tc);
+          } else {
+            user_calls.push_back(tc);
+          }
+        }
+
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round < kMaxWebSearchRounds && !stop_filter.triggered) {
+          ++search_rounds_executed;
+          JsonValue asst_msg = JsonValue::object();
+          asst_msg["role"] = "assistant";
+          asst_msg["content"] = parser.full_content();
+          if (!parser.full_reasoning().empty()) asst_msg["reasoning_content"] = parser.full_reasoning();
+          JsonValue asst_tcs = JsonValue::array();
+          for (const auto& tc : builtin_calls) {
+            JsonValue jtc = JsonValue::object();
+            jtc["id"] = tc.id;
+            jtc["type"] = "function";
+            JsonValue fn = JsonValue::object();
+            fn["name"] = tc.name;
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            asst_tcs.push_back(std::move(jtc));
+          }
+          asst_msg["tool_calls"] = std::move(asst_tcs);
+          working_messages.push_back(std::move(asst_msg));
+
+          for (const auto& tc : builtin_calls) {
+            if (is_client_socket_disconnected(cfd)) {
+              client_ok_ptr->store(false, std::memory_order_relaxed);
+              if (greq.cancel_flag) greq.cancel_flag->store(true, std::memory_order_relaxed);
+              log_req_summary(499, "");
+              return;
+            }
+            // Preview query/url before running curl so UI shows live searching pill immediately
+            std::string preview_q;
+            {
+              JsonValue qa;
+              std::string qerr;
+              if (parse_json(tc.arguments_json, qa, qerr) && qa.is_object()) {
+                if (qa.find("query")) preview_q = qa.find("query")->as_string_or("");
+                else if (qa.find("url")) preview_q = qa.find("url")->as_string_or("");
+              }
+            }
+            {
+              JsonValue dj = JsonValue::object();
+              JsonValue st_obj = JsonValue::object();
+              st_obj["status"] = "searching";
+              st_obj["query"] = preview_q;
+              st_obj["count"] = static_cast<uint64_t>(all_citations.size());
+              dj["web_search_status"] = std::move(st_obj);
+              if (!emit_chunk(dj, JsonValue(nullptr), false)) {
+                log_req_summary(499, "");
+                return;
+              }
+            }
+            std::string q_disp, tool_text, werr;
+            execute_builtin_web_tool(tc, wf_tool_name, all_citations, q_disp, tool_text, werr,
+                                     greq.cancel_flag);
+            log_diag("ait-search",
+                     "id=" + greq.request_id + " tool=" + tc.name + " q=\"" + q_disp +
+                         "\" total_cits=" + std::to_string(all_citations.size()) +
+                         (werr.empty() ? "" : (" err=\"" + werr + "\"")));
+            {
+              JsonValue dj = JsonValue::object();
+              JsonValue st_obj = JsonValue::object();
+              st_obj["status"] = werr.empty() ? "completed" : "error";
+              st_obj["query"] = q_disp.empty() ? preview_q : q_disp;
+              st_obj["count"] = static_cast<uint64_t>(all_citations.size());
+              dj["web_search_status"] = std::move(st_obj);
+              if (!emit_chunk(dj, JsonValue(nullptr), false)) {
+                log_req_summary(499, "");
+                return;
+              }
+            }
+            JsonValue tmsg = JsonValue::object();
+            tmsg["role"] = "tool";
+            tmsg["tool_call_id"] = tc.id;
+            tmsg["content"] = tool_text;
+            working_messages.push_back(std::move(tmsg));
+          }
+          continue;
+        }
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round == kMaxWebSearchRounds && parser.full_content().empty() &&
+            !stop_filter.triggered) {
+          JsonValue umsg = JsonValue::object();
+          umsg["role"] = "user";
+          umsg["content"] =
+              "Web search budget reached. Now write your final answer directly in plain text "
+              "using the results already retrieved above and cite source URLs.";
+          working_messages.push_back(std::move(umsg));
+          continue;
+        }
+
+        final_user_tool_count = user_calls.size();
+        if (!all_citations.empty()) {
+          JsonValue anns, cits;
+          build_chat_annotations_and_citations(all_citations, anns, cits);
+          JsonValue dj = JsonValue::object();
+          dj["annotations"] = std::move(anns);
+          dj["citations"] = std::move(cits);
+          if (!emit_chunk(dj, JsonValue(nullptr), false)) {
+            log_req_summary(499, "");
+            return;
+          }
+        }
+        if (!user_calls.empty() && final_reason == "stop") final_reason = "tool_calls";
         emit_chunk(JsonValue::object(), JsonValue(final_reason), true);
         send_str(cfd, "data: [DONE]\n\n");
         log_req_summary(200, "");
-      } else {
-        log_req_summary(499, "");
+        return;
       }
     } else {
-      std::string filtered_content;
-      Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
-        ++completion_tokens;
-        last_metrics = tok;
-        cached_prompt_tokens = std::max<uint64_t>(
-            cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
-        auto delta = parser.push_token(tok.token_id);
-        filtered_content += stop_filter.push(delta.content_delta);
-        if (stop_filter.triggered) {
-          final_reason = "stop";
-          return false;
+      const JsonValue* round_tools = tools;
+      for (int search_round = 0;; ++search_round) {
+        if (search_round > 0) {
+          Status rst = prepare_next_search_round(search_round, round_tools);
+          if (!rst) {
+            send_error_json(cfd, 500, rst.message);
+            log_req_summary(500, rst.message);
+            return;
+          }
         }
-        if (tok.is_finished && !tok.finish_reason.empty()) final_reason = tok.finish_reason;
-        return true;
-      });
-      if (!client_ok_ptr->load(std::memory_order_relaxed)) {
-        log_req_summary(499, "");
-        return;
-      }
-      if (!gst) {
-        send_error_json(cfd, 500, gst.message);
-        log_req_summary(500, gst.message);
-        return;
-      }
-      auto tail = parser.finish();
-      if (!stop_filter.triggered) {
-        filtered_content += stop_filter.push(tail.content_delta);
-        filtered_content += stop_filter.flush();
-      }
-      if (parser.has_tool_calls() && final_reason == "stop") final_reason = "tool_calls";
 
-      JsonValue resp = JsonValue::object();
-      resp["id"] = greq.request_id;
-      resp["object"] = "chat.completion";
-      resp["created"] = created_ts;
-      resp["model"] = model_id;
+        host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        StopSequenceFilter stop_filter;
+        stop_filter.init(stop_seqs);
+        std::string filtered_content;
 
-      JsonValue msg = JsonValue::object();
-      msg["role"] = "assistant";
-      msg["content"] = stop_seqs.empty() ? parser.full_content() : filtered_content;
-      if (!parser.full_reasoning().empty()) {
-        msg["reasoning_content"] = parser.full_reasoning();
-      }
-      if (!parser.all_tool_calls().empty()) {
-        JsonValue tcs = JsonValue::array();
+        Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
+          ++completion_tokens;
+          last_metrics = tok;
+          cached_prompt_tokens = std::max<uint64_t>(
+              cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
+          auto delta = parser.push_token(tok.token_id);
+          filtered_content += stop_filter.push(delta.content_delta);
+          if (stop_filter.triggered) {
+            final_reason = "stop";
+            return false;
+          }
+          if (tok.is_finished && !tok.finish_reason.empty()) final_reason = tok.finish_reason;
+          return true;
+        });
+        if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+          log_req_summary(499, "");
+          return;
+        }
+        if (!gst) {
+          send_error_json(cfd, 500, gst.message);
+          log_req_summary(500, gst.message);
+          return;
+        }
+        auto tail = parser.finish();
+        if (!stop_filter.triggered) {
+          filtered_content += stop_filter.push(tail.content_delta);
+          filtered_content += stop_filter.flush();
+        }
+
+        std::vector<host::ParsedToolCall> builtin_calls;
+        std::vector<host::ParsedToolCall> user_calls;
         for (const auto& tc : parser.all_tool_calls()) {
-          JsonValue jtc = JsonValue::object();
-          jtc["id"] = tc.id;
-          jtc["type"] = "function";
-          JsonValue fn = JsonValue::object();
-          fn["name"] = tc.name;
-          fn["arguments"] = tc.arguments_json;
-          jtc["function"] = std::move(fn);
-          tcs.push_back(std::move(jtc));
+          if (web_search_enabled && is_builtin_web_tool_name(tc.name)) {
+            builtin_calls.push_back(tc);
+          } else {
+            user_calls.push_back(tc);
+          }
         }
-        msg["tool_calls"] = std::move(tcs);
+
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round < kMaxWebSearchRounds && !stop_filter.triggered) {
+          ++search_rounds_executed;
+          JsonValue asst_msg = JsonValue::object();
+          asst_msg["role"] = "assistant";
+          asst_msg["content"] = parser.full_content();
+          if (!parser.full_reasoning().empty()) asst_msg["reasoning_content"] = parser.full_reasoning();
+          JsonValue asst_tcs = JsonValue::array();
+          for (const auto& tc : builtin_calls) {
+            JsonValue jtc = JsonValue::object();
+            jtc["id"] = tc.id;
+            jtc["type"] = "function";
+            JsonValue fn = JsonValue::object();
+            fn["name"] = tc.name;
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            asst_tcs.push_back(std::move(jtc));
+          }
+          asst_msg["tool_calls"] = std::move(asst_tcs);
+          working_messages.push_back(std::move(asst_msg));
+
+          for (const auto& tc : builtin_calls) {
+            if (is_client_socket_disconnected(cfd)) {
+              client_ok_ptr->store(false, std::memory_order_relaxed);
+              if (greq.cancel_flag) greq.cancel_flag->store(true, std::memory_order_relaxed);
+              log_req_summary(499, "");
+              return;
+            }
+            std::string q_disp, tool_text, werr;
+            execute_builtin_web_tool(tc, wf_tool_name, all_citations, q_disp, tool_text, werr,
+                                     greq.cancel_flag);
+            log_diag("ait-search",
+                     "id=" + greq.request_id + " tool=" + tc.name + " q=\"" + q_disp +
+                         "\" total_cits=" + std::to_string(all_citations.size()) +
+                         (werr.empty() ? "" : (" err=\"" + werr + "\"")));
+            JsonValue tmsg = JsonValue::object();
+            tmsg["role"] = "tool";
+            tmsg["tool_call_id"] = tc.id;
+            tmsg["content"] = tool_text;
+            working_messages.push_back(std::move(tmsg));
+          }
+          continue;
+        }
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round == kMaxWebSearchRounds && parser.full_content().empty() &&
+            !stop_filter.triggered) {
+          JsonValue umsg = JsonValue::object();
+          umsg["role"] = "user";
+          umsg["content"] =
+              "Web search budget reached. Now write your final answer directly in plain text "
+              "using the results already retrieved above and cite source URLs.";
+          working_messages.push_back(std::move(umsg));
+          continue;
+        }
+
+        final_user_tool_count = user_calls.size();
+        if (!user_calls.empty() && final_reason == "stop") final_reason = "tool_calls";
+
+        JsonValue resp = JsonValue::object();
+        resp["id"] = greq.request_id;
+        resp["object"] = "chat.completion";
+        resp["created"] = created_ts;
+        resp["model"] = model_id;
+
+        JsonValue msg = JsonValue::object();
+        msg["role"] = "assistant";
+        msg["content"] = stop_seqs.empty() ? parser.full_content() : filtered_content;
+        if (!parser.full_reasoning().empty()) {
+          msg["reasoning_content"] = parser.full_reasoning();
+        }
+        if (!user_calls.empty()) {
+          JsonValue tcs = JsonValue::array();
+          for (const auto& tc : user_calls) {
+            JsonValue jtc = JsonValue::object();
+            jtc["id"] = tc.id;
+            jtc["type"] = "function";
+            JsonValue fn = JsonValue::object();
+            fn["name"] = tc.name;
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            tcs.push_back(std::move(jtc));
+          }
+          msg["tool_calls"] = std::move(tcs);
+        }
+        if (!all_citations.empty()) {
+          JsonValue anns, cits;
+          build_chat_annotations_and_citations(all_citations, anns, cits);
+          msg["annotations"] = std::move(anns);
+          resp["citations"] = std::move(cits);
+        }
+
+        JsonValue c0 = JsonValue::object();
+        c0["index"] = 0;
+        c0["message"] = std::move(msg);
+        c0["finish_reason"] = final_reason;
+        JsonValue choices = JsonValue::array();
+        choices.push_back(std::move(c0));
+        resp["choices"] = std::move(choices);
+
+        const uint64_t prompt_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+        const uint64_t cached_toks = std::min<uint64_t>(cached_prompt_tokens, prompt_toks);
+        JsonValue usage = JsonValue::object();
+        usage["prompt_tokens"] = prompt_toks;
+        usage["completion_tokens"] = static_cast<uint64_t>(completion_tokens);
+        usage["total_tokens"] = prompt_toks + static_cast<uint64_t>(completion_tokens);
+        JsonValue ptd = JsonValue::object();
+        ptd["cached_tokens"] = cached_toks;
+        usage["prompt_tokens_details"] = std::move(ptd);
+        usage["prompt_cache_hit_tokens"] = cached_toks;
+        usage["prompt_cache_miss_tokens"] = prompt_toks - cached_toks;
+        resp["usage"] = std::move(usage);
+
+        JsonValue metrics = JsonValue::object();
+        metrics["profile"] = profile_name(runner->runtime_config().profile);
+        metrics["ttft_ms"] = last_metrics.ttft_ms;
+        metrics["decode_tps"] = last_metrics.decode_tps;
+        metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
+        metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;
+        metrics["prefix_cache_hit_tokens"] = cached_toks;
+        metrics["qsa_hot_hit_rate"] = last_metrics.qsa_hot_hit_rate;
+        metrics["vit_encode_ms"] = last_metrics.vit_encode_ms;
+        resp["ait_metrics"] = metrics;
+        resp["timings"] = std::move(metrics);
+
+        send_json(cfd, 200, resp);
+        log_req_summary(200, "");
+        return;
       }
-
-      JsonValue c0 = JsonValue::object();
-      c0["index"] = 0;
-      c0["message"] = std::move(msg);
-      c0["finish_reason"] = final_reason;
-      JsonValue choices = JsonValue::array();
-      choices.push_back(std::move(c0));
-      resp["choices"] = std::move(choices);
-
-      const uint64_t prompt_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
-      const uint64_t cached_toks = std::min<uint64_t>(cached_prompt_tokens, prompt_toks);
-      JsonValue usage = JsonValue::object();
-      usage["prompt_tokens"] = prompt_toks;
-      usage["completion_tokens"] = static_cast<uint64_t>(completion_tokens);
-      usage["total_tokens"] = prompt_toks + static_cast<uint64_t>(completion_tokens);
-      JsonValue ptd = JsonValue::object();
-      ptd["cached_tokens"] = cached_toks;
-      usage["prompt_tokens_details"] = std::move(ptd);
-      usage["prompt_cache_hit_tokens"] = cached_toks;
-      usage["prompt_cache_miss_tokens"] = prompt_toks - cached_toks;
-      resp["usage"] = std::move(usage);
-
-      JsonValue metrics = JsonValue::object();
-      metrics["profile"] = profile_name(runner->runtime_config().profile);
-      metrics["ttft_ms"] = last_metrics.ttft_ms;
-      metrics["decode_tps"] = last_metrics.decode_tps;
-      metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
-      metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;
-      metrics["prefix_cache_hit_tokens"] = cached_toks;
-      metrics["qsa_hot_hit_rate"] = last_metrics.qsa_hot_hit_rate;
-      metrics["vit_encode_ms"] = last_metrics.vit_encode_ms;
-      resp["ait_metrics"] = metrics;
-      resp["timings"] = std::move(metrics);
-
-      send_json(cfd, 200, resp);
-      log_req_summary(200, "");
     }
   }
 
@@ -1816,6 +2507,10 @@ struct ServerContext {
           }
           tc["function"] = std::move(fn);
           pending_tcs.push_back(std::move(tc));
+        } else if (itype == "web_search_call") {
+          // Server-side web_search_call replayed by Codex 0.180.0 / ChatGPT Desktop App on Turn 2+:
+          // cleanly ignore without breaking consecutive assistant item grouping!
+          continue;
         } else if (itype == "function_call_output") {
           flush_assistant();
           JsonValue tm = JsonValue::object();
@@ -1862,8 +2557,10 @@ struct ServerContext {
       return;
     }
 
-    // 2. Normalize Codex 0.178.0 tools[] (function flat, namespace flattened, custom, skip web_search!)
+    // 2. Normalize Codex 0.178.0 / 0.180.0 tools[] (function flat, namespace flattened, custom,
+    //    AND opt-in native server-side web_search / web_search_preview!)
     JsonValue norm_tools = JsonValue::array();
+    bool web_search_enabled = false;
     bool disable_tools = false;
     if (const auto* tc = body.find("tool_choice"); tc && tc->is_string() &&
         lower_ascii(tc->as_string()) == "none") {
@@ -1874,9 +2571,16 @@ struct ServerContext {
         auto add_tool_entry = [&](const JsonValue& t) {
           if (!t.is_object()) return;
           const std::string ttype = t.find("type") ? t.find("type")->as_string_or("function") : "function";
-          if (ttype == "web_search" || ttype == "web_search_preview" || ttype == "code_interpreter" ||
-              ttype == "file_search") {
-            return;  // Built-in server-side OpenAI tools have no function name — skip cleanly!
+          if (ttype == "web_search" || ttype == "web_search_preview") {
+            bool ext_ok = true;
+            if (const auto* ewa = t.find("external_web_access"); ewa && ewa->is_bool()) {
+              ext_ok = ewa->as_bool();
+            }
+            if (ext_ok) web_search_enabled = true;
+            return;
+          }
+          if (ttype == "code_interpreter" || ttype == "file_search") {
+            return;  // Unsupported built-in OpenAI tools have no function name — skip cleanly!
           }
           if (ttype == "function") {
             if (t.find("function") && t.find("function")->is_object()) {
@@ -1930,7 +2634,26 @@ struct ServerContext {
         }
       }
     }
-    const JsonValue* tools_ptr = norm_tools.as_array().empty() ? nullptr : &norm_tools;
+    JsonValue search_tools_with_builtin = norm_tools;
+    const std::string ws_tool_name =
+        user_tools_contain_name(norm_tools, kBuiltinWebSearchTool)
+            ? kFallbackWebSearchTool
+            : kBuiltinWebSearchTool;
+    const std::string wf_tool_name =
+        user_tools_contain_name(norm_tools, kBuiltinWebFetchTool)
+            ? kFallbackWebFetchTool
+            : kBuiltinWebFetchTool;
+    auto is_builtin_web_tool_name = [&](const std::string& n) {
+      return n == ws_tool_name || n == wf_tool_name;
+    };
+    if (web_search_enabled) {
+      search_tools_with_builtin.push_back(make_builtin_web_search_tool(ws_tool_name));
+      search_tools_with_builtin.push_back(make_builtin_web_fetch_tool(wf_tool_name));
+      inject_web_search_system_hint(messages, ws_tool_name, wf_tool_name);
+    }
+    const JsonValue* tools_ptr =
+        web_search_enabled ? &search_tools_with_builtin
+                           : (norm_tools.as_array().empty() ? nullptr : &norm_tools);
 
     // 3. Build GenerationRequest, extract media, encode Qwen4 prompt
     const uint64_t seq = req_seq.fetch_add(1);
@@ -2033,13 +2756,13 @@ struct ServerContext {
 
     std::vector<std::string> stop_seqs;
     parse_stop_sequences(body.find("stop"), stop_seqs);
-    StopSequenceFilter stop_filter;
-    stop_filter.init(stop_seqs);
 
-    host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools_ptr);
     uint32_t completion_tokens = 0;
     uint64_t cached_input_tokens = 0;
     runtime::StreamedToken last_metrics;
+    size_t final_user_tool_count = 0;
+    int search_rounds_executed = 0;
+    std::vector<WebSearchResult> all_citations;
     const auto req_wall_t0 = std::chrono::steady_clock::now();
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
@@ -2064,11 +2787,54 @@ struct ServerContext {
           << " prompt=" << greq.prompt_tokens.size()
           << " cached=" << std::min<uint64_t>(cached_input_tokens, greq.prompt_tokens.size())
           << " gen=" << completion_tokens << " cancel=" << (cancelled ? 1 : 0)
-          << " tools=" << parser.all_tool_calls().size()
-          << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
+          << " tools=" << final_user_tool_count;
+      if (web_search_enabled) {
+        oss << " web_search_rounds=" << search_rounds_executed
+            << " citations=" << all_citations.size();
+      }
+      oss << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
           << " ttft_ms=" << last_metrics.ttft_ms << " decode_tps=" << last_metrics.decode_tps;
       if (!err_msg.empty()) oss << " err=\"" << err_msg << "\"";
       log_diag(http_code >= 500 ? "ait-err" : "ait-req", oss.str(), http_code >= 500);
+    };
+
+    const uint32_t orig_req_max_new =
+        static_cast<uint32_t>(std::clamp<int64_t>(req_max_tokens, 1, 65536));
+
+    auto prepare_next_resp_search_round = [&](int next_round,
+                                              const JsonValue*& round_tools_out) -> Status {
+      const bool strip_builtin = (next_round > kMaxWebSearchRounds);
+      round_tools_out = strip_builtin
+                            ? (norm_tools.as_array().empty() ? nullptr : &norm_tools)
+                            : &search_tools_with_builtin;
+      if (next_round == kMaxWebSearchRounds && messages.is_array() &&
+          !messages.as_array().empty()) {
+        auto& last_m = messages.as_array_mut().back();
+        if (last_m.is_object() && last_m.find("content") && last_m.find("content")->is_string()) {
+          last_m["content"] = last_m.find("content")->as_string() +
+                              "\n\n[Web search limit reached (" +
+                              std::to_string(kMaxWebSearchRounds) + "/" +
+                              std::to_string(kMaxWebSearchRounds) + "). Do NOT call " +
+                              ws_tool_name + " or " + wf_tool_name +
+                              " again. Write your final answer directly in plain text now based "
+                              "on the retrieved results above and cite source URLs.]";
+        }
+      }
+      greq.prompt_tokens.clear();
+      Status re_st = tokenizer.encode_chat(messages, round_tools_out, copts,
+                                           greq.media_inputs.empty() ? nullptr : &vexp,
+                                           greq.prompt_tokens, prefilled_think_open);
+      if (!re_st) return re_st;
+      if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
+        return Status::error("Context exceeded max_context during web search synthesis");
+      }
+      const uint32_t rem_budget =
+          (orig_req_max_new > completion_tokens) ? (orig_req_max_new - completion_tokens) : 256U;
+      greq.max_new_tokens = std::min<uint32_t>(
+          std::max<uint32_t>(rem_budget, 256U),
+          max_ctx - static_cast<uint32_t>(greq.prompt_tokens.size()));
+      cached_input_tokens = 0;
+      return Status::ok();
     };
 
     auto make_response_obj = [&](const std::string& status, const JsonValue& output_arr,
@@ -2126,205 +2892,220 @@ struct ServerContext {
 
       JsonValue final_output = JsonValue::array();
       int32_t next_out_idx = 0;
+      int32_t ws_call_counter = 0;
 
-      bool reasoning_open = false;
-      int32_t rs_out_idx = -1;
-      const std::string rs_id = "rs_" + std::to_string(seq);
-      std::string rs_accum;
+      const JsonValue* round_tools = tools_ptr;
+      for (int search_round = 0;; ++search_round) {
+        if (search_round > 0) {
+          Status rst = prepare_next_resp_search_round(search_round, round_tools);
+          if (!rst) {
+            JsonValue fp = JsonValue::object();
+            JsonValue r = make_response_obj("failed", final_output, true);
+            JsonValue err = JsonValue::object();
+            err["code"] = "server_error";
+            err["message"] = rst.message;
+            r["error"] = std::move(err);
+            fp["response"] = std::move(r);
+            emit_ev("response.failed", std::move(fp));
+            log_resp_summary(500, rst.message);
+            return;
+          }
+        }
 
-      bool msg_open = false;
-      int32_t msg_out_idx = -1;
-      const std::string msg_id = "msg_" + std::to_string(seq);
-      std::string msg_accum;
+        host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        StopSequenceFilter stop_filter;
+        stop_filter.init(stop_seqs);
 
-      struct ActiveFcState {
-        std::string fc_id;
-        std::string call_id;
-        std::string name;
-        int32_t output_index = -1;
-      };
-      std::unordered_map<int32_t, ActiveFcState> open_fcs;
+        bool reasoning_open = false;
+        int32_t rs_out_idx = -1;
+        const std::string rs_id =
+            (search_round == 0) ? ("rs_" + std::to_string(seq))
+                                : ("rs_" + std::to_string(seq) + "_" + std::to_string(search_round));
+        std::string rs_accum;
 
-      auto close_reasoning = [&]() -> bool {
-        if (!reasoning_open) return true;
-        reasoning_open = false;
-        {
-          JsonValue p = JsonValue::object();
-          p["item_id"] = rs_id;
-          p["output_index"] = rs_out_idx;
-          p["summary_index"] = 0;
-          p["text"] = rs_accum;
-          if (!emit_ev("response.reasoning_summary_text.done", std::move(p))) return false;
-        }
-        JsonValue part = JsonValue::object();
-        part["type"] = "summary_text";
-        part["text"] = rs_accum;
-        {
-          JsonValue p = JsonValue::object();
-          p["item_id"] = rs_id;
-          p["output_index"] = rs_out_idx;
-          p["summary_index"] = 0;
-          p["part"] = part;
-          if (!emit_ev("response.reasoning_summary_part.done", std::move(p))) return false;
-        }
-        JsonValue item = JsonValue::object();
-        item["id"] = rs_id;
-        item["type"] = "reasoning";
-        item["status"] = "completed";
-        JsonValue sum = JsonValue::array();
-        sum.push_back(std::move(part));
-        item["summary"] = std::move(sum);
-        {
-          JsonValue p = JsonValue::object();
-          p["output_index"] = rs_out_idx;
-          p["item"] = item;
-          if (!emit_ev("response.output_item.done", std::move(p))) return false;
-        }
-        final_output.push_back(std::move(item));
-        return true;
-      };
+        bool msg_open = false;
+        int32_t msg_out_idx = -1;
+        const std::string msg_id =
+            (search_round == 0) ? ("msg_" + std::to_string(seq))
+                                : ("msg_" + std::to_string(seq) + "_" + std::to_string(search_round));
+        std::string msg_accum;
 
-      auto close_message = [&]() -> bool {
-        if (!msg_open) return true;
-        msg_open = false;
-        {
-          JsonValue p = JsonValue::object();
-          p["item_id"] = msg_id;
-          p["output_index"] = msg_out_idx;
-          p["content_index"] = 0;
-          p["text"] = msg_accum;
-          if (!emit_ev("response.output_text.done", std::move(p))) return false;
-        }
-        JsonValue part = JsonValue::object();
-        part["type"] = "output_text";
-        part["text"] = msg_accum;
-        part["annotations"] = JsonValue::array();
-        {
-          JsonValue p = JsonValue::object();
-          p["item_id"] = msg_id;
-          p["output_index"] = msg_out_idx;
-          p["content_index"] = 0;
-          p["part"] = part;
-          if (!emit_ev("response.content_part.done", std::move(p))) return false;
-        }
-        JsonValue item = JsonValue::object();
-        item["id"] = msg_id;
-        item["type"] = "message";
-        item["role"] = "assistant";
-        item["status"] = "completed";
-        JsonValue content = JsonValue::array();
-        content.push_back(std::move(part));
-        item["content"] = std::move(content);
-        {
-          JsonValue p = JsonValue::object();
-          p["output_index"] = msg_out_idx;
-          p["item"] = item;
-          if (!emit_ev("response.output_item.done", std::move(p))) return false;
-        }
-        final_output.push_back(std::move(item));
-        return true;
-      };
+        struct ActiveFcState {
+          std::string fc_id;
+          std::string call_id;
+          std::string name;
+          int32_t output_index = -1;
+        };
+        std::unordered_map<int32_t, ActiveFcState> open_fcs;
 
-      auto emit_resp_delta = [&](const host::StreamDelta& delta) -> bool {
-        if (!delta.reasoning_delta.empty()) {
-          if (!reasoning_open) {
-            reasoning_open = true;
-            rs_out_idx = next_out_idx++;
-            JsonValue item = JsonValue::object();
-            item["id"] = rs_id;
-            item["type"] = "reasoning";
-            item["status"] = "in_progress";
-            item["summary"] = JsonValue::array();
+        auto close_reasoning = [&]() -> bool {
+          if (!reasoning_open) return true;
+          reasoning_open = false;
+          {
+            JsonValue p = JsonValue::object();
+            p["item_id"] = rs_id;
+            p["output_index"] = rs_out_idx;
+            p["summary_index"] = 0;
+            p["text"] = rs_accum;
+            if (!emit_ev("response.reasoning_summary_text.done", std::move(p))) return false;
+          }
+          JsonValue part = JsonValue::object();
+          part["type"] = "summary_text";
+          part["text"] = rs_accum;
+          {
+            JsonValue p = JsonValue::object();
+            p["item_id"] = rs_id;
+            p["output_index"] = rs_out_idx;
+            p["summary_index"] = 0;
+            p["part"] = part;
+            if (!emit_ev("response.reasoning_summary_part.done", std::move(p))) return false;
+          }
+          JsonValue item = JsonValue::object();
+          item["id"] = rs_id;
+          item["type"] = "reasoning";
+          item["status"] = "completed";
+          JsonValue sum = JsonValue::array();
+          sum.push_back(std::move(part));
+          item["summary"] = std::move(sum);
+          {
             JsonValue p = JsonValue::object();
             p["output_index"] = rs_out_idx;
-            p["item"] = std::move(item);
-            if (!emit_ev("response.output_item.added", std::move(p))) return false;
-
-            JsonValue pp = JsonValue::object();
-            pp["item_id"] = rs_id;
-            pp["output_index"] = rs_out_idx;
-            pp["summary_index"] = 0;
-            JsonValue sp = JsonValue::object();
-            sp["type"] = "summary_text";
-            sp["text"] = "";
-            pp["part"] = std::move(sp);
-            if (!emit_ev("response.reasoning_summary_part.added", std::move(pp))) return false;
+            p["item"] = item;
+            if (!emit_ev("response.output_item.done", std::move(p))) return false;
           }
-          rs_accum += delta.reasoning_delta;
-          JsonValue dp = JsonValue::object();
-          dp["item_id"] = rs_id;
-          dp["output_index"] = rs_out_idx;
-          dp["summary_index"] = 0;
-          dp["delta"] = delta.reasoning_delta;
-          if (!emit_ev("response.reasoning_summary_text.delta", std::move(dp))) return false;
-        }
+          final_output.push_back(std::move(item));
+          return true;
+        };
 
-        const std::string safe_c = stop_filter.push(delta.content_delta);
-        if (!safe_c.empty()) {
-          if (!close_reasoning()) return false;
-          if (!msg_open) {
-            msg_open = true;
-            msg_out_idx = next_out_idx++;
-            JsonValue item = JsonValue::object();
-            item["id"] = msg_id;
-            item["type"] = "message";
-            item["role"] = "assistant";
-            item["status"] = "in_progress";
-            item["content"] = JsonValue::array();
+        auto close_message = [&](bool attach_citations) -> bool {
+          if (!msg_open) return true;
+          msg_open = false;
+          JsonValue anns = attach_citations ? build_responses_url_annotations(all_citations)
+                                            : JsonValue::array();
+          if (attach_citations && !anns.as_array().empty()) {
+            for (size_t ai = 0; ai < anns.as_array().size(); ++ai) {
+              JsonValue ap = JsonValue::object();
+              ap["item_id"] = msg_id;
+              ap["output_index"] = msg_out_idx;
+              ap["content_index"] = 0;
+              ap["annotation_index"] = static_cast<int32_t>(ai);
+              ap["annotation"] = anns.as_array()[ai];
+              if (!emit_ev("response.output_text.annotation.added", std::move(ap))) return false;
+            }
+          }
+          {
+            JsonValue p = JsonValue::object();
+            p["item_id"] = msg_id;
+            p["output_index"] = msg_out_idx;
+            p["content_index"] = 0;
+            p["text"] = msg_accum;
+            if (!emit_ev("response.output_text.done", std::move(p))) return false;
+          }
+          JsonValue part = JsonValue::object();
+          part["type"] = "output_text";
+          part["text"] = msg_accum;
+          part["annotations"] = std::move(anns);
+          {
+            JsonValue p = JsonValue::object();
+            p["item_id"] = msg_id;
+            p["output_index"] = msg_out_idx;
+            p["content_index"] = 0;
+            p["part"] = part;
+            if (!emit_ev("response.content_part.done", std::move(p))) return false;
+          }
+          JsonValue item = JsonValue::object();
+          item["id"] = msg_id;
+          item["type"] = "message";
+          item["role"] = "assistant";
+          item["status"] = "completed";
+          JsonValue content = JsonValue::array();
+          content.push_back(std::move(part));
+          item["content"] = std::move(content);
+          {
             JsonValue p = JsonValue::object();
             p["output_index"] = msg_out_idx;
-            p["item"] = std::move(item);
-            if (!emit_ev("response.output_item.added", std::move(p))) return false;
-
-            JsonValue cp = JsonValue::object();
-            cp["item_id"] = msg_id;
-            cp["output_index"] = msg_out_idx;
-            cp["content_index"] = 0;
-            JsonValue part = JsonValue::object();
-            part["type"] = "output_text";
-            part["text"] = "";
-            part["annotations"] = JsonValue::array();
-            cp["part"] = std::move(part);
-            if (!emit_ev("response.content_part.added", std::move(cp))) return false;
+            p["item"] = item;
+            if (!emit_ev("response.output_item.done", std::move(p))) return false;
           }
-          msg_accum += safe_c;
-          JsonValue dp = JsonValue::object();
-          dp["item_id"] = msg_id;
-          dp["output_index"] = msg_out_idx;
-          dp["content_index"] = 0;
-          dp["delta"] = safe_c;
-          if (!emit_ev("response.output_text.delta", std::move(dp))) return false;
-        }
+          final_output.push_back(std::move(item));
+          return true;
+        };
 
-        for (const auto& tc : delta.tool_call_starts) {
-          if (!close_reasoning() || !close_message()) return false;
-          ActiveFcState st;
-          st.fc_id = "fc_" + tc.id;
-          st.call_id = tc.id;
-          st.name = tc.name;
-          st.output_index = next_out_idx++;
-          JsonValue item = JsonValue::object();
-          item["id"] = st.fc_id;
-          item["type"] = "function_call";
-          item["call_id"] = st.call_id;
-          item["name"] = st.name;
-          item["arguments"] = "";
-          item["status"] = "in_progress";
-          JsonValue p = JsonValue::object();
-          p["output_index"] = st.output_index;
-          p["item"] = std::move(item);
-          if (!emit_ev("response.output_item.added", std::move(p))) return false;
-          open_fcs[tc.index] = std::move(st);
-        }
+        auto emit_resp_delta = [&](const host::StreamDelta& delta) -> bool {
+          if (!delta.reasoning_delta.empty()) {
+            if (!reasoning_open) {
+              reasoning_open = true;
+              rs_out_idx = next_out_idx++;
+              JsonValue item = JsonValue::object();
+              item["id"] = rs_id;
+              item["type"] = "reasoning";
+              item["status"] = "in_progress";
+              item["summary"] = JsonValue::array();
+              JsonValue p = JsonValue::object();
+              p["output_index"] = rs_out_idx;
+              p["item"] = std::move(item);
+              if (!emit_ev("response.output_item.added", std::move(p))) return false;
 
-        for (const auto& tc : delta.tool_calls) {
-          if (!close_reasoning() || !close_message()) return false;
-          auto it = open_fcs.find(tc.index);
-          ActiveFcState st;
-          if (it != open_fcs.end()) {
-            st = it->second;
-            open_fcs.erase(it);
-          } else {
+              JsonValue pp = JsonValue::object();
+              pp["item_id"] = rs_id;
+              pp["output_index"] = rs_out_idx;
+              pp["summary_index"] = 0;
+              JsonValue sp = JsonValue::object();
+              sp["type"] = "summary_text";
+              sp["text"] = "";
+              pp["part"] = std::move(sp);
+              if (!emit_ev("response.reasoning_summary_part.added", std::move(pp))) return false;
+            }
+            rs_accum += delta.reasoning_delta;
+            JsonValue dp = JsonValue::object();
+            dp["item_id"] = rs_id;
+            dp["output_index"] = rs_out_idx;
+            dp["summary_index"] = 0;
+            dp["delta"] = delta.reasoning_delta;
+            if (!emit_ev("response.reasoning_summary_text.delta", std::move(dp))) return false;
+          }
+
+          const std::string safe_c = stop_filter.push(delta.content_delta);
+          if (!safe_c.empty()) {
+            if (!close_reasoning()) return false;
+            if (!msg_open) {
+              msg_open = true;
+              msg_out_idx = next_out_idx++;
+              JsonValue item = JsonValue::object();
+              item["id"] = msg_id;
+              item["type"] = "message";
+              item["role"] = "assistant";
+              item["status"] = "in_progress";
+              item["content"] = JsonValue::array();
+              JsonValue p = JsonValue::object();
+              p["output_index"] = msg_out_idx;
+              p["item"] = std::move(item);
+              if (!emit_ev("response.output_item.added", std::move(p))) return false;
+
+              JsonValue cp = JsonValue::object();
+              cp["item_id"] = msg_id;
+              cp["output_index"] = msg_out_idx;
+              cp["content_index"] = 0;
+              JsonValue part = JsonValue::object();
+              part["type"] = "output_text";
+              part["text"] = "";
+              part["annotations"] = JsonValue::array();
+              cp["part"] = std::move(part);
+              if (!emit_ev("response.content_part.added", std::move(cp))) return false;
+            }
+            msg_accum += safe_c;
+            JsonValue dp = JsonValue::object();
+            dp["item_id"] = msg_id;
+            dp["output_index"] = msg_out_idx;
+            dp["content_index"] = 0;
+            dp["delta"] = safe_c;
+            if (!emit_ev("response.output_text.delta", std::move(dp))) return false;
+          }
+
+          for (const auto& tc : delta.tool_call_starts) {
+            if (web_search_enabled && is_builtin_web_tool_name(tc.name)) continue;
+            if (!close_reasoning() || !close_message(false)) return false;
+            ActiveFcState st;
             st.fc_id = "fc_" + tc.id;
             st.call_id = tc.id;
             st.name = tc.name;
@@ -2340,52 +3121,82 @@ struct ServerContext {
             p["output_index"] = st.output_index;
             p["item"] = std::move(item);
             if (!emit_ev("response.output_item.added", std::move(p))) return false;
+            open_fcs[tc.index] = std::move(st);
           }
-          {
-            JsonValue dp = JsonValue::object();
-            dp["item_id"] = st.fc_id;
-            dp["output_index"] = st.output_index;
-            dp["delta"] = tc.arguments_json;
-            if (!emit_ev("response.function_call_arguments.delta", std::move(dp))) return false;
+
+          for (const auto& tc : delta.tool_calls) {
+            if (web_search_enabled && is_builtin_web_tool_name(tc.name)) continue;
+            if (!close_reasoning() || !close_message(false)) return false;
+            auto it = open_fcs.find(tc.index);
+            ActiveFcState st;
+            if (it != open_fcs.end()) {
+              st = it->second;
+              open_fcs.erase(it);
+            } else {
+              st.fc_id = "fc_" + tc.id;
+              st.call_id = tc.id;
+              st.name = tc.name;
+              st.output_index = next_out_idx++;
+              JsonValue item = JsonValue::object();
+              item["id"] = st.fc_id;
+              item["type"] = "function_call";
+              item["call_id"] = st.call_id;
+              item["name"] = st.name;
+              item["arguments"] = "";
+              item["status"] = "in_progress";
+              JsonValue p = JsonValue::object();
+              p["output_index"] = st.output_index;
+              p["item"] = std::move(item);
+              if (!emit_ev("response.output_item.added", std::move(p))) return false;
+            }
+            {
+              JsonValue dp = JsonValue::object();
+              dp["item_id"] = st.fc_id;
+              dp["output_index"] = st.output_index;
+              dp["delta"] = tc.arguments_json;
+              if (!emit_ev("response.function_call_arguments.delta", std::move(dp))) return false;
+            }
+            {
+              JsonValue dp = JsonValue::object();
+              dp["item_id"] = st.fc_id;
+              dp["output_index"] = st.output_index;
+              dp["arguments"] = tc.arguments_json;
+              if (!emit_ev("response.function_call_arguments.done", std::move(dp))) return false;
+            }
+            JsonValue done_item = JsonValue::object();
+            done_item["id"] = st.fc_id;
+            done_item["type"] = "function_call";
+            done_item["call_id"] = st.call_id;
+            done_item["name"] = st.name;
+            done_item["arguments"] = tc.arguments_json;
+            done_item["status"] = "completed";
+            {
+              JsonValue dp = JsonValue::object();
+              dp["output_index"] = st.output_index;
+              dp["item"] = done_item;
+              if (!emit_ev("response.output_item.done", std::move(dp))) return false;
+            }
+            final_output.push_back(std::move(done_item));
           }
-          {
-            JsonValue dp = JsonValue::object();
-            dp["item_id"] = st.fc_id;
-            dp["output_index"] = st.output_index;
-            dp["arguments"] = tc.arguments_json;
-            if (!emit_ev("response.function_call_arguments.done", std::move(dp))) return false;
-          }
-          JsonValue done_item = JsonValue::object();
-          done_item["id"] = st.fc_id;
-          done_item["type"] = "function_call";
-          done_item["call_id"] = st.call_id;
-          done_item["name"] = st.name;
-          done_item["arguments"] = tc.arguments_json;
-          done_item["status"] = "completed";
-          {
-            JsonValue dp = JsonValue::object();
-            dp["output_index"] = st.output_index;
-            dp["item"] = done_item;
-            if (!emit_ev("response.output_item.done", std::move(dp))) return false;
-          }
-          final_output.push_back(std::move(done_item));
+          return true;
+        };
+
+        Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
+          if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
+          ++completion_tokens;
+          last_metrics = tok;
+          cached_input_tokens = std::max<uint64_t>(
+              cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
+          auto delta = parser.push_token(tok.token_id);
+          if (!emit_resp_delta(delta)) return false;
+          if (stop_filter.triggered) return false;
+          return client_ok_ptr->load(std::memory_order_relaxed);
+        });
+
+        if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+          log_resp_summary(499, "");
+          return;
         }
-        return true;
-      };
-
-      Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
-        if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
-        ++completion_tokens;
-        last_metrics = tok;
-        cached_input_tokens = std::max<uint64_t>(
-            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
-        auto delta = parser.push_token(tok.token_id);
-        if (!emit_resp_delta(delta)) return false;
-        if (stop_filter.triggered) return false;
-        return client_ok_ptr->load(std::memory_order_relaxed);
-      });
-
-      if (client_ok_ptr->load(std::memory_order_relaxed)) {
         if (!gst) {
           JsonValue fp = JsonValue::object();
           JsonValue r = make_response_obj("failed", final_output, true);
@@ -2400,96 +3211,370 @@ struct ServerContext {
         }
         auto tail = parser.finish();
         if (!stop_filter.triggered) {
-          emit_resp_delta(tail);
+          if (!emit_resp_delta(tail)) {
+            log_resp_summary(499, "");
+            return;
+          }
           const std::string rem = stop_filter.flush();
           if (!rem.empty()) {
             host::StreamDelta rem_d;
             rem_d.content_delta = rem;
             stop_filter.init({});
-            emit_resp_delta(rem_d);
+            if (!emit_resp_delta(rem_d)) {
+              log_resp_summary(499, "");
+              return;
+            }
           }
         }
+
+        std::vector<host::ParsedToolCall> builtin_calls;
+        std::vector<host::ParsedToolCall> user_calls;
+        for (const auto& tc : parser.all_tool_calls()) {
+          if (web_search_enabled && is_builtin_web_tool_name(tc.name)) {
+            builtin_calls.push_back(tc);
+          } else {
+            user_calls.push_back(tc);
+          }
+        }
+
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round < kMaxWebSearchRounds && !stop_filter.triggered) {
+          if (!close_reasoning() || !close_message(false)) {
+            log_resp_summary(499, "");
+            return;
+          }
+          ++search_rounds_executed;
+
+          JsonValue asst_msg = JsonValue::object();
+          asst_msg["role"] = "assistant";
+          asst_msg["content"] = parser.full_content();
+          if (!parser.full_reasoning().empty()) asst_msg["reasoning_content"] = parser.full_reasoning();
+          JsonValue asst_tcs = JsonValue::array();
+          for (const auto& tc : builtin_calls) {
+            JsonValue jtc = JsonValue::object();
+            jtc["id"] = tc.id;
+            jtc["type"] = "function";
+            JsonValue fn = JsonValue::object();
+            fn["name"] = tc.name;
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            asst_tcs.push_back(std::move(jtc));
+          }
+          asst_msg["tool_calls"] = std::move(asst_tcs);
+          messages.push_back(std::move(asst_msg));
+
+          for (const auto& tc : builtin_calls) {
+            if (is_client_socket_disconnected(cfd)) {
+              client_ok_ptr->store(false, std::memory_order_relaxed);
+              if (greq.cancel_flag) greq.cancel_flag->store(true, std::memory_order_relaxed);
+              log_resp_summary(499, "");
+              return;
+            }
+            std::string preview_q;
+            {
+              JsonValue qa;
+              std::string qerr;
+              if (parse_json(tc.arguments_json, qa, qerr) && qa.is_object()) {
+                if (qa.find("query")) preview_q = qa.find("query")->as_string_or("");
+                else if (qa.find("url")) preview_q = qa.find("url")->as_string_or("");
+              }
+            }
+            const std::string ws_id =
+                "ws_" + std::to_string(seq) + "_" + std::to_string(ws_call_counter++);
+            const int32_t ws_out_idx = next_out_idx++;
+            {
+              JsonValue ws_item = JsonValue::object();
+              ws_item["id"] = ws_id;
+              ws_item["type"] = "web_search_call";
+              ws_item["status"] = "in_progress";
+              JsonValue act = JsonValue::object();
+              if (tc.name == wf_tool_name) {
+                act["type"] = "open_page";
+                act["url"] = preview_q;
+              } else {
+                act["type"] = "search";
+                act["query"] = preview_q;
+              }
+              ws_item["action"] = std::move(act);
+              JsonValue p = JsonValue::object();
+              p["output_index"] = ws_out_idx;
+              p["item"] = std::move(ws_item);
+              if (!emit_ev("response.output_item.added", std::move(p))) {
+                log_resp_summary(499, "");
+                return;
+              }
+            }
+            {
+              JsonValue p = JsonValue::object();
+              p["item_id"] = ws_id;
+              p["output_index"] = ws_out_idx;
+              if (!emit_ev("response.web_search_call.in_progress", std::move(p))) {
+                log_resp_summary(499, "");
+                return;
+              }
+            }
+            {
+              JsonValue p = JsonValue::object();
+              p["item_id"] = ws_id;
+              p["output_index"] = ws_out_idx;
+              if (!emit_ev("response.web_search_call.searching", std::move(p))) {
+                log_resp_summary(499, "");
+                return;
+              }
+            }
+
+            std::string q_disp, tool_text, werr;
+            execute_builtin_web_tool(tc, wf_tool_name, all_citations, q_disp, tool_text, werr,
+                                     greq.cancel_flag);
+            const std::string final_q = q_disp.empty() ? preview_q : q_disp;
+            log_diag("ait-search",
+                     "id=" + greq.request_id + " tool=" + tc.name + " q=\"" + final_q +
+                         "\" total_cits=" + std::to_string(all_citations.size()) +
+                         (werr.empty() ? "" : (" err=\"" + werr + "\"")));
+
+            {
+              JsonValue p = JsonValue::object();
+              p["item_id"] = ws_id;
+              p["output_index"] = ws_out_idx;
+              if (!emit_ev("response.web_search_call.completed", std::move(p))) {
+                log_resp_summary(499, "");
+                return;
+              }
+            }
+            {
+              JsonValue ws_done = JsonValue::object();
+              ws_done["id"] = ws_id;
+              ws_done["type"] = "web_search_call";
+              ws_done["status"] = "completed";
+              JsonValue act = JsonValue::object();
+              if (tc.name == wf_tool_name) {
+                act["type"] = "open_page";
+                act["url"] = final_q;
+              } else {
+                act["type"] = "search";
+                act["query"] = final_q;
+                JsonValue qs = JsonValue::array();
+                qs.push_back(final_q);
+                act["queries"] = std::move(qs);
+              }
+              ws_done["action"] = std::move(act);
+              JsonValue p = JsonValue::object();
+              p["output_index"] = ws_out_idx;
+              p["item"] = ws_done;
+              if (!emit_ev("response.output_item.done", std::move(p))) {
+                log_resp_summary(499, "");
+                return;
+              }
+              final_output.push_back(std::move(ws_done));
+            }
+            JsonValue tmsg = JsonValue::object();
+            tmsg["role"] = "tool";
+            tmsg["tool_call_id"] = tc.id;
+            tmsg["content"] = tool_text;
+            messages.push_back(std::move(tmsg));
+          }
+          continue;
+        }
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round == kMaxWebSearchRounds && parser.full_content().empty() &&
+            !stop_filter.triggered) {
+          JsonValue umsg = JsonValue::object();
+          umsg["role"] = "user";
+          umsg["content"] =
+              "Web search budget reached. Now write your final answer directly in plain text "
+              "using the results already retrieved above and cite source URLs.";
+          messages.push_back(std::move(umsg));
+          continue;
+        }
+
+        final_user_tool_count = user_calls.size();
         close_reasoning();
-        close_message();
+        close_message(!all_citations.empty());
         JsonValue cp = JsonValue::object();
         cp["response"] = make_response_obj("completed", final_output, true);
         emit_ev("response.completed", std::move(cp));
         log_resp_summary(200, "");
-      } else {
-        log_resp_summary(499, "");
+        return;
       }
     } else {
-      std::string filtered_content;
-      Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
-        ++completion_tokens;
-        last_metrics = tok;
-        cached_input_tokens = std::max<uint64_t>(
-            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
-        auto delta = parser.push_token(tok.token_id);
-        filtered_content += stop_filter.push(delta.content_delta);
-        if (stop_filter.triggered) return false;
-        return true;
-      });
-      if (!client_ok_ptr->load(std::memory_order_relaxed)) {
-        log_resp_summary(499, "");
+      JsonValue completed_ws_items = JsonValue::array();
+      int32_t ws_call_counter = 0;
+      const JsonValue* round_tools = tools_ptr;
+      for (int search_round = 0;; ++search_round) {
+        if (search_round > 0) {
+          Status rst = prepare_next_resp_search_round(search_round, round_tools);
+          if (!rst) {
+            send_error_json(cfd, 500, rst.message);
+            log_resp_summary(500, rst.message);
+            return;
+          }
+        }
+
+        host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        StopSequenceFilter stop_filter;
+        stop_filter.init(stop_seqs);
+        std::string filtered_content;
+
+        Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
+          ++completion_tokens;
+          last_metrics = tok;
+          cached_input_tokens = std::max<uint64_t>(
+              cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
+          auto delta = parser.push_token(tok.token_id);
+          filtered_content += stop_filter.push(delta.content_delta);
+          if (stop_filter.triggered) return false;
+          return true;
+        });
+        if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+          log_resp_summary(499, "");
+          return;
+        }
+        if (!gst) {
+          send_error_json(cfd, 500, gst.message);
+          log_resp_summary(500, gst.message);
+          return;
+        }
+        auto tail = parser.finish();
+        if (!stop_filter.triggered) {
+          filtered_content += stop_filter.push(tail.content_delta);
+          filtered_content += stop_filter.flush();
+        }
+
+        std::vector<host::ParsedToolCall> builtin_calls;
+        std::vector<host::ParsedToolCall> user_calls;
+        for (const auto& tc : parser.all_tool_calls()) {
+          if (web_search_enabled && is_builtin_web_tool_name(tc.name)) {
+            builtin_calls.push_back(tc);
+          } else {
+            user_calls.push_back(tc);
+          }
+        }
+
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round < kMaxWebSearchRounds && !stop_filter.triggered) {
+          ++search_rounds_executed;
+          JsonValue asst_msg = JsonValue::object();
+          asst_msg["role"] = "assistant";
+          asst_msg["content"] = parser.full_content();
+          if (!parser.full_reasoning().empty()) asst_msg["reasoning_content"] = parser.full_reasoning();
+          JsonValue asst_tcs = JsonValue::array();
+          for (const auto& tc : builtin_calls) {
+            JsonValue jtc = JsonValue::object();
+            jtc["id"] = tc.id;
+            jtc["type"] = "function";
+            JsonValue fn = JsonValue::object();
+            fn["name"] = tc.name;
+            fn["arguments"] = tc.arguments_json;
+            jtc["function"] = std::move(fn);
+            asst_tcs.push_back(std::move(jtc));
+          }
+          asst_msg["tool_calls"] = std::move(asst_tcs);
+          messages.push_back(std::move(asst_msg));
+
+          for (const auto& tc : builtin_calls) {
+            if (is_client_socket_disconnected(cfd)) {
+              client_ok_ptr->store(false, std::memory_order_relaxed);
+              if (greq.cancel_flag) greq.cancel_flag->store(true, std::memory_order_relaxed);
+              log_resp_summary(499, "");
+              return;
+            }
+            std::string q_disp, tool_text, werr;
+            execute_builtin_web_tool(tc, wf_tool_name, all_citations, q_disp, tool_text, werr,
+                                     greq.cancel_flag);
+            log_diag("ait-search",
+                     "id=" + greq.request_id + " tool=" + tc.name + " q=\"" + q_disp +
+                         "\" total_cits=" + std::to_string(all_citations.size()) +
+                         (werr.empty() ? "" : (" err=\"" + werr + "\"")));
+            JsonValue ws_done = JsonValue::object();
+            ws_done["id"] = "ws_" + std::to_string(seq) + "_" + std::to_string(ws_call_counter++);
+            ws_done["type"] = "web_search_call";
+            ws_done["status"] = "completed";
+            JsonValue act = JsonValue::object();
+            if (tc.name == wf_tool_name) {
+              act["type"] = "open_page";
+              act["url"] = q_disp;
+            } else {
+              act["type"] = "search";
+              act["query"] = q_disp;
+              JsonValue qs = JsonValue::array();
+              qs.push_back(q_disp);
+              act["queries"] = std::move(qs);
+            }
+            ws_done["action"] = std::move(act);
+            completed_ws_items.push_back(std::move(ws_done));
+
+            JsonValue tmsg = JsonValue::object();
+            tmsg["role"] = "tool";
+            tmsg["tool_call_id"] = tc.id;
+            tmsg["content"] = tool_text;
+            messages.push_back(std::move(tmsg));
+          }
+          continue;
+        }
+        if (web_search_enabled && !builtin_calls.empty() && user_calls.empty() &&
+            search_round == kMaxWebSearchRounds && parser.full_content().empty() &&
+            !stop_filter.triggered) {
+          JsonValue umsg = JsonValue::object();
+          umsg["role"] = "user";
+          umsg["content"] =
+              "Web search budget reached. Now write your final answer directly in plain text "
+              "using the results already retrieved above and cite source URLs.";
+          messages.push_back(std::move(umsg));
+          continue;
+        }
+
+        final_user_tool_count = user_calls.size();
+        const std::string final_text = stop_seqs.empty() ? parser.full_content() : filtered_content;
+
+        JsonValue output = JsonValue::array();
+        for (const auto& wsi : completed_ws_items.as_array()) {
+          output.push_back(wsi);
+        }
+        if (!parser.full_reasoning().empty()) {
+          JsonValue rs = JsonValue::object();
+          rs["id"] = "rs_" + std::to_string(seq);
+          rs["type"] = "reasoning";
+          rs["status"] = "completed";
+          JsonValue sum = JsonValue::array();
+          JsonValue sp = JsonValue::object();
+          sp["type"] = "summary_text";
+          sp["text"] = parser.full_reasoning();
+          sum.push_back(std::move(sp));
+          rs["summary"] = std::move(sum);
+          output.push_back(std::move(rs));
+        }
+        if (!final_text.empty() || user_calls.empty()) {
+          JsonValue msg = JsonValue::object();
+          msg["id"] = "msg_" + std::to_string(seq);
+          msg["type"] = "message";
+          msg["role"] = "assistant";
+          msg["status"] = "completed";
+          JsonValue content = JsonValue::array();
+          JsonValue tp = JsonValue::object();
+          tp["type"] = "output_text";
+          tp["text"] = final_text;
+          tp["annotations"] = build_responses_url_annotations(all_citations);
+          content.push_back(std::move(tp));
+          msg["content"] = std::move(content);
+          output.push_back(std::move(msg));
+        }
+        for (const auto& tc : user_calls) {
+          JsonValue fc = JsonValue::object();
+          fc["id"] = "fc_" + tc.id;
+          fc["type"] = "function_call";
+          fc["call_id"] = tc.id;
+          fc["name"] = tc.name;
+          fc["arguments"] = tc.arguments_json;
+          fc["status"] = "completed";
+          output.push_back(std::move(fc));
+        }
+
+        JsonValue resp = make_response_obj("completed", output, true);
+        resp["output_text"] = final_text;
+        send_json(cfd, 200, resp);
+        log_resp_summary(200, "");
         return;
       }
-      if (!gst) {
-        send_error_json(cfd, 500, gst.message);
-        log_resp_summary(500, gst.message);
-        return;
-      }
-      auto tail = parser.finish();
-      if (!stop_filter.triggered) {
-        filtered_content += stop_filter.push(tail.content_delta);
-        filtered_content += stop_filter.flush();
-      }
-      const std::string final_text = stop_seqs.empty() ? parser.full_content() : filtered_content;
-
-      JsonValue output = JsonValue::array();
-      if (!parser.full_reasoning().empty()) {
-        JsonValue rs = JsonValue::object();
-        rs["id"] = "rs_" + std::to_string(seq);
-        rs["type"] = "reasoning";
-        rs["status"] = "completed";
-        JsonValue sum = JsonValue::array();
-        JsonValue sp = JsonValue::object();
-        sp["type"] = "summary_text";
-        sp["text"] = parser.full_reasoning();
-        sum.push_back(std::move(sp));
-        rs["summary"] = std::move(sum);
-        output.push_back(std::move(rs));
-      }
-      if (!final_text.empty() || parser.all_tool_calls().empty()) {
-        JsonValue msg = JsonValue::object();
-        msg["id"] = "msg_" + std::to_string(seq);
-        msg["type"] = "message";
-        msg["role"] = "assistant";
-        msg["status"] = "completed";
-        JsonValue content = JsonValue::array();
-        JsonValue tp = JsonValue::object();
-        tp["type"] = "output_text";
-        tp["text"] = final_text;
-        tp["annotations"] = JsonValue::array();
-        content.push_back(std::move(tp));
-        msg["content"] = std::move(content);
-        output.push_back(std::move(msg));
-      }
-      for (const auto& tc : parser.all_tool_calls()) {
-        JsonValue fc = JsonValue::object();
-        fc["id"] = "fc_" + tc.id;
-        fc["type"] = "function_call";
-        fc["call_id"] = tc.id;
-        fc["name"] = tc.name;
-        fc["arguments"] = tc.arguments_json;
-        fc["status"] = "completed";
-        output.push_back(std::move(fc));
-      }
-
-      JsonValue resp = make_response_obj("completed", output, true);
-      resp["output_text"] = final_text;
-      send_json(cfd, 200, resp);
-      log_resp_summary(200, "");
     }
   }
 
@@ -3205,7 +4290,7 @@ int run_http_server(const RuntimeConfig& cfg,
   }
   g_listen_fd.store(lfd);
 
-  constexpr size_t kHttpWorkerThreads = 24;
+  constexpr size_t kHttpWorkerThreads = 32;
   std::cout << "[ait-server] Listening on http://" << cfg.host << ":" << cfg.port
             << " (profile=" << profile_name(cfg.profile)
             << ", kv=" << kv_mode_name(cfg.kv_mode)
@@ -3255,6 +4340,10 @@ int run_http_server(const RuntimeConfig& cfg,
     }
     pool_cv.notify_one();
   }
+
+  // Immediately cancel all active/queued GPU requests (including long benchmarks!) so
+  // SIGTERM / `systemctl restart` drains cleanly in < 1s instead of waiting for TimeoutStopSec!
+  runner.cancel_all_requests();
 
   {
     std::lock_guard<std::mutex> lock(pool_mu);

@@ -85,7 +85,7 @@ struct EngineTelemetry {
   std::string engram_mode = "ram-fp8";  // "ram-fp8" | "nvme-bf16" | "disabled"
   uint32_t mtp_steps = 3;
   uint32_t max_context = 262144;
-  uint32_t max_batch_size = 4;     // Max concurrent continuous-batching slots (1..4)
+  uint32_t max_batch_size = 16;    // Max concurrent continuous-batching slots (1..16)
   uint32_t active_batch_size = 0;  // Active slots currently running in parallel (0..max_batch_size)
   bool p2p_enabled = false;
   std::string transport = "pinned_wc";  // "p2p" | "pinned_wc"

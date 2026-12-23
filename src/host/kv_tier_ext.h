@@ -160,4 +160,15 @@ int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
                              int32_t qsa_layer_idx,
                              int32_t idx_phys_blk);
 
+// Copy one archived block's K/V (and optional K/V scales) directly from Tier-1 Pinned Cold RAM
+// into host snapshot buffers (used when packing Radix snapshots after tiered evictions!).
+bool kv_tier_copy_block_from_cold(const KvTierManager& mgr,
+                                  int32_t gpu_id,
+                                  int32_t qsa_layer_idx,
+                                  int32_t idx_phys_blk,
+                                  void* dst_k,
+                                  void* dst_v,
+                                  void* dst_ks,
+                                  void* dst_vs);
+
 }  // namespace ait::host

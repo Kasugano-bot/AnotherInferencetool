@@ -79,12 +79,12 @@ void test_config_cli_and_vram_budget() {
   CHECK(rt1.kv_mode == ait::KvMode::Fp4Vram);
   CHECK(rt1.engram_mode == ait::EngramMode::RamFp8);
   CHECK(rt1.mtp_steps == 3);
-  CHECK(rt1.max_batch_size == 4);
+  CHECK(rt1.max_batch_size == 16);
   const auto b1 = ait::estimate_vram_budget(mc, rt1);
   CHECK(!b1.exceeds_usable_vram);
   CHECK(b1.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);
 
-  // --max-batch-size flag: valid 1..4, clamping (0 -> 1, 8 -> 4), and per-slot VRAM accounting
+  // --max-batch-size flag: valid 1..16, clamping (0 -> 1, 32 -> 16), and per-slot VRAM accounting
   {
     const char* argv_b1[] = {"ait-server", "--profile", "speed", "--max-batch-size", "1"};
     ait::RuntimeConfig rt_b1;
@@ -92,16 +92,16 @@ void test_config_cli_and_vram_budget() {
     CHECK(rt_b1.max_batch_size == 1);
     const auto est_b1 = ait::estimate_vram_budget(mc, rt_b1);
     CHECK(!est_b1.exceeds_usable_vram);
-    // 3 extra slots add ~93-95 MiB/GPU (~0.091 GiB) with ZERO extra KV/Indexer VRAM!
+    // 15 extra slots add ~466 MiB/GPU (~0.455 GiB) with ZERO extra KV/Indexer VRAM!
     const double delta_gib = b1.total_per_gpu_gib - est_b1.total_per_gpu_gib;
-    CHECK(delta_gib > 0.08 && delta_gib < 0.12);
+    CHECK(delta_gib > 0.40 && delta_gib < 0.52);
     CHECK(std::abs(b1.kv_vram_gib - est_b1.kv_vram_gib) < 1e-9);
     CHECK(std::abs(b1.qsa_indexer_gib - est_b1.qsa_indexer_gib) < 1e-9);
 
-    const char* argv_hi[] = {"ait-server", "--max-batch-size", "8"};
+    const char* argv_hi[] = {"ait-server", "--max-batch-size", "32"};
     ait::RuntimeConfig rt_hi;
     CHECK(ait::parse_cli_args(3, const_cast<char**>(argv_hi), rt_hi, err));
-    CHECK(rt_hi.max_batch_size == 4);
+    CHECK(rt_hi.max_batch_size == 16);
 
     const char* argv_lo[] = {"ait-server", "--max-batch-size", "0"};
     ait::RuntimeConfig rt_lo;

@@ -1110,7 +1110,7 @@ Status kv_tier_prepare_write_slots_paged(KvTierManager& mgr,
       dirty_max[static_cast<size_t>(r.slot_id)] =
           std::max(dirty_max[static_cast<size_t>(r.slot_id)], r.logical_blk);
 
-      if (r.is_partial && layer.evictions_this_seq.load(std::memory_order_relaxed) > 0) {
+      if (r.is_partial) {
         partial_restores.push_back({r.idx_phys_blk, hot_slot});
       }
     }
@@ -1355,6 +1355,36 @@ int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
   std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
   return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]
       ->lru.block_to_slot[static_cast<size_t>(idx_phys_blk)];
+}
+
+bool kv_tier_copy_block_from_cold(const KvTierManager& mgr,
+                                  int32_t gpu_id,
+                                  int32_t qsa_layer_idx,
+                                  int32_t idx_phys_blk,
+                                  void* dst_k,
+                                  void* dst_v,
+                                  void* dst_ks,
+                                  void* dst_vs) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s || !s->is_tiered || gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 ||
+      qsa_layer_idx >= s->num_qsa_layers || idx_phys_blk < 0 || idx_phys_blk >= s->max_blocks) {
+    return false;
+  }
+  ColdLayerPtrs cp{};
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    cp = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]->cold_ptrs();
+  }
+  if (!cp.cold_k || !cp.cold_v) return false;
+  const size_t kv_off = static_cast<size_t>(idx_phys_blk) * s->block_bytes_per_tensor;
+  if (dst_k) std::memcpy(dst_k, cp.cold_k + kv_off, s->block_bytes_per_tensor);
+  if (dst_v) std::memcpy(dst_v, cp.cold_v + kv_off, s->block_bytes_per_tensor);
+  if (s->scale_bytes_per_block > 0) {
+    const size_t sc_off = static_cast<size_t>(idx_phys_blk) * s->scale_bytes_per_block;
+    if (dst_ks && cp.cold_ks) std::memcpy(dst_ks, cp.cold_ks + sc_off, s->scale_bytes_per_block);
+    if (dst_vs && cp.cold_vs) std::memcpy(dst_vs, cp.cold_vs + sc_off, s->scale_bytes_per_block);
+  }
+  return true;
 }
 
 }  // namespace ait::host
