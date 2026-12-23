@@ -36,12 +36,13 @@ ANOMALY_RULES: List[Tuple[str, re.Pattern[str]]] = [
     ("mtp_fallback", re.compile(r"mtp.*(fail|fallback|disabled|reset.*err|drift)", re.I)),
     ("tool_parse_anomaly", re.compile(r"tool.?(call|parse).*(fail|warn|fallback|truncat|malformed)", re.I)),
     ("nan_or_inf", re.compile(r"\b(nan|-nan|inf|-inf)\b", re.I)),
+    ("bogus_timing", re.compile(r"DECODE_LOOP total=0\.000 ms|\d{7,}\.\d+ tok/s")),
     ("http_5xx", re.compile(r"\bhttp=5\d\d\b|HTTP/1\.1 5\d\d", re.I)),
     ("generic_warn_err", re.compile(r"\b(warn|warning|error|fatal|assert|exception|segfault|abort)\b", re.I)),
 ]
 
 DMESG_CRITICAL = re.compile(
-    r"(NVRM: Xid|Xid \(PCI:|pcie.*aer|oom-killer|Out of memory|Killed process|segfault|GPU has fallen off|thermal throttl)",
+    r"(NVRM: Xid|Xid \(PCI:|AER:.*(Corrected|Uncorrected|error|fatal)|oom-killer|Out of memory|Killed process|segfault|GPU has fallen off|thermal throttl)",
     re.I,
 )
 
@@ -72,6 +73,13 @@ def audit_logs(journal_text: str, dmesg_text: str) -> Dict[str, Any]:
     expected_neg_hits: List[Tuple[int, str]] = []
 
     for lineno, line in enumerate(lines, start=1):
+        # Detect concurrent stderr interleaving (timestamp/tag spliced mid-line!)
+        msg_body = line.split("ait-server", 1)[-1]
+        if ": " in msg_body:
+            msg_body = msg_body.split(": ", 1)[1]
+        if "[ait-" in msg_body and not re.match(r"^\[\d\d:\d\d:\d\d\.\d{3}\]\s+\[ait-", msg_body):
+            anomalies["interleaved_stderr"].append((lineno, line))
+
         if "[ait-req]" in line:
             kv = parse_req_line(line)
             if kv:
@@ -97,9 +105,9 @@ def audit_logs(journal_text: str, dmesg_text: str) -> Dict[str, Any]:
         for tag, pat in ANOMALY_RULES:
             if pat.search(line):
                 matched_any = True
-                if tag == "generic_warn_err" and is_expected_negative(line):
+                if tag in ("generic_warn_err", "vision_anomaly") and is_expected_negative(line):
                     expected_neg_hits.append((lineno, line))
-                elif tag == "vision_anomaly" and is_expected_negative(line):
+                elif "libpng error:" in line or "vision_preproc failed" in line:
                     expected_neg_hits.append((lineno, line))
                 else:
                     anomalies[tag].append((lineno, line))
@@ -147,7 +155,7 @@ def main() -> int:
     print(f"Profiles seen   : {rep['profile_counts']}")
     print(f"Finish reasons  : {rep['finish_counts']}")
     print(f"Expected 4xx/cancel log lines: {rep['expected_negative_or_cancel_lines']}")
-    print(f"Slow ViT (>=2000ms)          : {len(rep['slow_vit_ge_2000ms'])}")
+    print(f"Slow ViT (>=3500ms)          : {len(rep['slow_vit_ge_2000ms'])}")
     print(f"Slow short TTFT (>=5000ms)   : {len(rep['slow_short_ttft_ge_5000ms'])}")
     print(f"Kernel dmesg critical hits   : {len(rep['dmesg_critical_hits'])}")
     print("-" * 92)

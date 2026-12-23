@@ -1019,6 +1019,9 @@ class FullE2ERunner:
             assert_no_repetition_loop(cont1, "A12 content")
             assert len(cont1.strip()) > 0, f"A12 never exited <think> within 2048 tokens (possible thinking loop!): tail={reas1[-240:]!r}"
             cached1 = int((u1.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            assert cached1 >= 5000, (
+                f"A12 Turn 2 missed multi-turn Radix prefix cache before trailing <|im_start|>assistant! usage={u1}"
+            )
             return (
                 f"Radix-restored (cached={cached1}) high-effort <think> clean: "
                 f"reas={len(reas1)}ch, ans={len(cont1)}ch, comp_tok={u1.get('completion_tokens')}, 0 loops"
@@ -1351,7 +1354,7 @@ class FullE2ERunner:
             uri = media_gen.to_data_uri(self.png_tall, "image/png")
             txt, m = self._ask_image(
                 uri,
-                "This is a tall vertical image with two colors: one on the top half and one on the bottom half. Name both colors.",
+                "What two solid colors appear in this image (top half and bottom half)?",
             )
             low = txt.lower()
             assert "green" in low and "yellow" in low, f"128x768 extreme aspect failed! Model said: {txt!r}"
