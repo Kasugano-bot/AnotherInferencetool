@@ -48,7 +48,7 @@ export class PlaygroundView {
   private renderQueue = new WeakMap<HTMLElement, number>();
 
   private settings: GenerationSettings = {
-    temperature: 0.6,
+    temperature: 1.0,
     topP: 0.95,
     topK: 20,
     maxTokens: 2048,
@@ -173,9 +173,9 @@ export class PlaygroundView {
         <div class="slider-field">
           <div class="slider-label-row">
             <label for="ctrl-temp">温度 (Temperature)</label>
-            <output for="ctrl-temp" class="mono" id="ctrl-temp-val">0.60</output>
+            <output for="ctrl-temp" class="mono" id="ctrl-temp-val">1.00</output>
           </div>
-          <input type="range" id="ctrl-temp" min="0" max="2" step="0.05" value="0.6" aria-valuetext="0.60">
+          <input type="range" id="ctrl-temp" min="0" max="2" step="0.05" value="1.0" aria-valuetext="1.00">
         </div>
 
         <div class="slider-field">

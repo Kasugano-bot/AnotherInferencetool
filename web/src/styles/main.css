@@ -1541,15 +1541,16 @@ progress.meter::-moz-progress-bar {
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 0.25rem;
-  max-inline-size: 170px;
+  max-inline-size: 240px;
 }
 
 .msg-media-item img,
 .msg-media-item video {
   display: block;
   inline-size: 100%;
-  aspect-ratio: 16 / 9;
-  object-fit: cover;
+  max-block-size: 160px;
+  object-fit: contain;
+  background: #06090e;
   border-radius: 4px;
 }
 
@@ -1841,9 +1842,10 @@ progress.meter::-moz-progress-bar {
 
 .att-thumb {
   display: block;
-  inline-size: 42px;
-  block-size: 28px;
-  object-fit: cover;
+  inline-size: 48px;
+  block-size: 30px;
+  object-fit: contain;
+  background: #06090e;
   border-radius: 3px;
 }
 
