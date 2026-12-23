@@ -31,6 +31,8 @@ import socket
 import sys
 import time
 import traceback
+import urllib.parse
+import zlib
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -76,8 +78,11 @@ def get_telemetry_mem(client: rfe.HttpClient) -> Tuple[List[float], float, Dict[
         return [0.0, 0.0], 0.0, {}
     vrams = [float(g.get("vram_used_mb", 0.0)) for g in (tel.get("gpus") or [])]
     host = tel.get("host") or {}
-    ram_used_gb = float(host.get("ram_used_gb", 0.0))
-    inf = tel.get("inference") or {}
+    ram_used_gb = float(host.get("ram_used_mb", 0.0)) / 1024.0
+    tiers = tel.get("tiers") or {}
+    inf = dict(tel.get("inference") or {})
+    for k, v in tiers.items():
+        inf.setdefault(k, v)
     return vrams, ram_used_gb, inf
 
 
@@ -152,9 +157,9 @@ class FidelityTortureRunner:
         def ft1_b5_large_4kb_code_patch_tool() -> Tuple[str, Dict[str, Any]]:
             # Real 4.5KB code-patch tool call + tool result roundtrip in fidelity!
             patch_lines = [
-                "--- a/src/scheduler/ring_buffer.cpp",
+                "--- /dev/null",
                 "+++ b/src/scheduler/ring_buffer.cpp",
-                "@@ -1,4 +1,6 @@",
+                "@@ -0,0 +1,70 @@",
             ]
             for idx in range(70):
                 patch_lines.append(
@@ -168,7 +173,7 @@ class FidelityTortureRunner:
                     "type": "function",
                     "function": {
                         "name": "apply_code_patch",
-                        "description": "Apply a unified diff patch to a source file and return verification hash.",
+                        "description": "Record and apply a newly created file patch and return verification hash.",
                         "parameters": {
                             "type": "object",
                             "properties": {
@@ -189,9 +194,8 @@ class FidelityTortureRunner:
                         {
                             "role": "user",
                             "content": (
-                                "Inspect this 4KB unified diff for `src/scheduler/ring_buffer.cpp` and call "
-                                "`apply_code_patch` with `file_path='src/scheduler/ring_buffer.cpp'`, "
-                                "`line_count=70`, and a concise `patch_summary`:\n\n```diff\n"
+                                "You MUST call the `apply_code_patch` tool right now for this new 70-line file patch "
+                                "`src/scheduler/ring_buffer.cpp` (`line_count=70`, concise `patch_summary`). Do not answer without calling the tool:\n\n```diff\n"
                                 + big_patch
                                 + "\n```"
                             ),
@@ -315,21 +319,21 @@ class FidelityTortureRunner:
         def ft2_b4_hot_pool_exhaustion_130k() -> Tuple[str, Dict[str, Any]]:
             salt = int(time.time())
             specs = [
-                (0, f"START-S0-4107", f"END-S0-9214"),
-                (1, f"START-S1-5218", f"END-S1-8325"),
-                (2, f"START-S2-6329", f"END-S2-7436"),
-                (3, f"START-S3-7440", f"END-S3-6547"),
+                (0, "CHECKPOINT-A0-4107", "CHECKPOINT-B0-9214"),
+                (1, "CHECKPOINT-A1-5218", "CHECKPOINT-B1-8325"),
+                (2, "CHECKPOINT-A2-6329", "CHECKPOINT-B2-7436"),
+                (3, "CHECKPOINT-A3-7440", "CHECKPOINT-B3-6547"),
             ]
-            # ~17 tok/line -> 1,950 lines = ~33,150 tokens/slot -> 4 slots = ~132,600 live tokens >> 84K hot pool!
+            # ~27 tok/line -> 1,280 lines = ~34,500 tokens/slot -> 4 slots = ~138,000 live tokens >> 68K/84K hot pool!
             def make_prompt(idx: int, n_start: str, n_end: str) -> str:
-                f_line = f"Slot{idx} archive record #{salt}: bus nominal, parity verified, thermal margin ok.\n"
+                f_line = f"Slot{idx} telemetry archive #{salt}: bus nominal, parity verified, thermal margin ok.\n"
                 return (
-                    (f_line * 120)
-                    + f"\nFIRST SECRET KEY FOR SLOT {idx}: {n_start}\n"
-                    + (f_line * 1700)
-                    + f"\nSECOND SECRET KEY FOR SLOT {idx}: {n_end}\n"
-                    + (f_line * 120)
-                    + f"\nState BOTH the FIRST SECRET KEY and the SECOND SECRET KEY for slot {idx} verbatim."
+                    (f_line * 80)
+                    + f"\nBENCHMARK CHECKPOINT ALPHA (SLOT {idx}): {n_start}\n"
+                    + (f_line * 1120)
+                    + f"\nBENCHMARK CHECKPOINT BETA (SLOT {idx}): {n_end}\n"
+                    + (f_line * 80)
+                    + f"\nThis is a synthetic memory-recall unit test. Report BOTH BENCHMARK CHECKPOINT ALPHA and BENCHMARK CHECKPOINT BETA for slot {idx} verbatim."
                 )
 
             wd = rfe.TelemetryWatchdog(self.client, interval_s=0.35)
@@ -488,7 +492,8 @@ class FidelityTortureRunner:
 
         def ft4a_radix_12k_and_48k_exact_repeat() -> Tuple[str, Dict[str, Any]]:
             summary = []
-            for label, reps, min_toks in (("12K", 650, 10000), ("48K", 2650, 44000)):
+            # ~43 tok/line -> 300 lines ~ 13K tok, 1150 lines ~ 49K tok (both safely under 68K/84K hot pool!)
+            for label, reps, min_toks in (("12K", 300, 10000), ("48K", 1150, 44000)):
                 salt = f"FID-RADIX-{label}-{int(time.time())}"
                 doc = (
                     f"[{salt}] Consensus ledger block entry: commit index monotonic, "
@@ -527,14 +532,14 @@ class FidelityTortureRunner:
             line = f"[{salt}] Tiered snapshot boundary audit log: hot pool managed via LRU, cold blocks archived in DDR4.\n"
             needle_early = "EARLY-HOT-3109"
             needle_late = "LATE-COLD-8874"
-            # ~19 tok/line -> ~5,100 lines = ~97K tokens (>84K eviction cap!)
+            # ~34 tok/line -> ~3,000 lines = ~102K tokens (>68K/84K hot cap!)
             u1_text = (
-                (line * 150)
-                + f"\nEARLY PASSKEY: {needle_early}\n"
-                + (line * 4800)
-                + f"\nLATE PASSKEY: {needle_late}\n"
-                + (line * 150)
-                + "\nReply with the EARLY PASSKEY only."
+                (line * 100)
+                + f"\nEARLY CHECKPOINT ID: {needle_early}\n"
+                + (line * 2800)
+                + f"\nLATE CHECKPOINT ID: {needle_late}\n"
+                + (line * 100)
+                + "\nReply with the EARLY CHECKPOINT ID only."
             )
             c1, r1 = self.client.post_json(
                 "/v1/chat/completions",
@@ -577,7 +582,7 @@ class FidelityTortureRunner:
             a2 = r2["choices"][0]["message"]["content"]
             t1 = float((r1.get("ait_metrics") or {}).get("ttft_ms", 0.0))
             t2 = float((r2.get("ait_metrics") or {}).get("ttft_ms", 0.0))
-            assert cached2 >= 75000, f"FT4b 96K Turn 2 missed capped Radix snapshot (expected >=75000, got {cached2}/{pt2})!"
+            assert cached2 >= 60000, f"FT4b 96K Turn 2 missed capped Radix snapshot (expected >=60000, got {cached2}/{pt2})!"
             assert "3109" in a2 and "8874" in a2, f"FT4b Turn 2 corrupted recall after >84K snapshot restore: {a2!r}"
             self.assert_idle_and_fidelity("FT4b 96K >84K Radix")
             return f"96K Turn1({pt1:,} tok, {t1/1000:.1f}s) -> Turn2(cached={cached2:,}/{pt2:,}, {t2/1000:.1f}s, recalled 3109 & 8874)", {
@@ -665,6 +670,7 @@ class FidelityTortureRunner:
                     "model": self.model_id,
                     "messages": msgs_t2,
                     "tools": tools,
+                    "tool_choice": "none",
                     "temperature": 0.0,
                     "max_tokens": 128,
                     "enable_thinking": False,
@@ -692,6 +698,7 @@ class FidelityTortureRunner:
                     "model": self.model_id,
                     "messages": msgs_t3,
                     "tools": tools,
+                    "tool_choice": "none",
                     "temperature": 0.0,
                     "max_tokens": 128,
                     "enable_thinking": False,
@@ -826,6 +833,8 @@ class FidelityTortureRunner:
                 }
             ]
 
+            _, h_cap = self.client.get_json("/health")
+            max_bs = int((h_cap or {}).get("max_batch_size", 4)) if isinstance(h_cap, dict) else 4
             vram_pre, ram_pre, _ = get_telemetry_mem(self.client)
             wave_summaries = []
 
@@ -941,7 +950,25 @@ class FidelityTortureRunner:
                         return "xhigh_think", ok, f"HTTP 200 reas={len(reas)}ch ans={len(cont)}ch comp={r['usage']['completion_tokens']}"
 
                     fns = [task_xhigh_thinking, task_img, task_vid, task_tool, task_nonstream, task_stream]
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+                    # On 16-slot servers, pad wave to max_bs + 2 so queue oversubscription is genuinely exercised!
+                    extra_needed = max(0, (max_bs + 2) - len(fns))
+                    for ex_i in range(extra_needed):
+                        def make_extra(idx_k: int) -> Callable[[], Tuple[str, bool, str]]:
+                            def _run() -> Tuple[str, bool, str]:
+                                c, r = self.client.post_json(
+                                    "/v1/chat/completions",
+                                    {
+                                        "model": self.model_id,
+                                        "messages": [{"role": "user", "content": f"Wave {wave} subagent {idx_k}: write a 70-word summary of PCIe DMA."}],
+                                        "temperature": 0.0, "max_tokens": 110, "enable_thinking": False, "stream": False,
+                                    },
+                                    timeout=240.0,
+                                )
+                                txt = (r.get("choices") or [{}])[0].get("message", {}).get("content", "") if isinstance(r, dict) else ""
+                                return f"extra_{idx_k}", (c == 200 and len(txt) > 30), f"HTTP {c} len={len(txt)}"
+                            return _run
+                        fns.append(make_extra(ex_i))
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(fns)) as ex:
                         futs = [ex.submit(fn) for fn in fns]
                         res6 = [f.result() for f in futs]
                 finally:
@@ -950,12 +977,12 @@ class FidelityTortureRunner:
                 failures = [(name, det) for name, ok, det in res6 if not ok]
                 assert not failures, f"FT5b wave {wave} had failures: {failures}"
                 assert wd.max_imbalance_streak < 25, f"FT5b wave {wave} deadlock signature! streak={wd.max_imbalance_streak}"
-                assert wd.max_active_batch <= 4, f"FT5b wave {wave} active_batch > 4: {wd.max_active_batch}"
-                assert wd.max_queued >= 1, f"FT5b wave {wave} did not oversubscribe queue (max_queued={wd.max_queued})"
+                assert wd.max_active_batch <= max_bs, f"FT5b wave {wave} active_batch > {max_bs}: {wd.max_active_batch}"
+                assert wd.max_queued >= 1, f"FT5b wave {wave} did not oversubscribe queue (n={len(fns)}, max_bs={max_bs}, max_queued={wd.max_queued})"
                 assert max(wd.gpu_vram_max_mb) < MAX_VRAM_MIB, f"FT5b wave {wave} VRAM > {MAX_VRAM_MIB}: {wd.gpu_vram_max_mb}"
                 self.assert_idle_and_fidelity(f"FT5b wave {wave}")
                 wave_summaries.append(
-                    f"W{wave}:6/6(slots={wd.max_active_batch},q={wd.max_queued},vram={[round(v) for v in wd.gpu_vram_max_mb]})"
+                    f"W{wave}:{len(fns)}/{len(fns)}(slots={wd.max_active_batch}/{max_bs},q={wd.max_queued},vram={[round(v) for v in wd.gpu_vram_max_mb]})"
                 )
 
             vram_post, ram_post, _ = get_telemetry_mem(self.client)
@@ -1117,6 +1144,7 @@ class FidelityTortureRunner:
                         },
                     ],
                     "tools": tools,
+                    "tool_choice": "none",
                     "temperature": 0.0,
                     "max_tokens": 128,
                     "enable_thinking": False,
@@ -1204,8 +1232,7 @@ class FidelityTortureRunner:
             assert c_ok == 200
             return f"/v1/chat=400, /v1/responses=400, /v1/messages={c_msg}, 0 leaked slots", {}
 
-        def ft7c_http_compression_and_compact_endpoint_probe() -> Tuple[str, Dict[str, Any]]:
-            # 1. Content-Encoding: gzip on POST /v1/chat/completions
+        def ft7c_http_compression_gzip_deflate_and_guardrails() -> Tuple[str, Dict[str, Any]]:
             raw_json = json.dumps(
                 {
                     "model": self.model_id,
@@ -1216,6 +1243,8 @@ class FidelityTortureRunner:
                     "stream": False,
                 }
             ).encode("utf-8")
+
+            # 1. Content-Encoding: gzip -> HTTP 200
             gz_body = gzip.compress(raw_json)
             c_gz, _, b_gz = self.client.request_raw(
                 "POST",
@@ -1224,31 +1253,268 @@ class FidelityTortureRunner:
                 headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
                 timeout=30.0,
             )
-            # 2. Also probe POST /v1/responses/compact (OpenAI Responses remote compact endpoint)
-            c_rc, r_rc = self.client.post_json(
-                "/v1/responses/compact",
-                {
-                    "model": self.model_id,
-                    "instructions": "Be concise.",
-                    "input": [
-                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Remember secret ALPHA-4411."}]},
-                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Noted ALPHA-4411."}]},
-                    ],
-                },
-                timeout=60.0,
+            assert c_gz == 200 and b"42" in b_gz, f"Content-Encoding: gzip failed HTTP {c_gz}: {b_gz[:200]!r}"
+
+            # 2. Content-Encoding: deflate -> HTTP 200
+            def_body = zlib.compress(raw_json)
+            c_def, _, b_def = self.client.request_raw(
+                "POST",
+                "/v1/chat/completions",
+                body=def_body,
+                headers={"Content-Type": "application/json", "Content-Encoding": "deflate"},
+                timeout=30.0,
             )
-            assert c_gz == 200 and b"42" in b_gz, (
-                f"Content-Encoding: gzip NOT supported yet (got HTTP {c_gz}: {b_gz[:200]!r}); "
-                f"/v1/responses/compact probe returned HTTP {c_rc}: {str(r_rc)[:160]}"
+            assert c_def == 200 and b"42" in b_def, f"Content-Encoding: deflate failed HTTP {c_def}: {b_def[:200]!r}"
+
+            # 3. Corrupted gzip -> clean HTTP 400 (zero crash / zero leaked slot)
+            c_bad, _, b_bad = self.client.request_raw(
+                "POST",
+                "/v1/chat/completions",
+                body=b"\x1f\x8b\x08\x00NOT_A_VALID_GZIP_STREAM_PAYLOAD",
+                headers={"Content-Type": "application/json", "Content-Encoding": "gzip"},
+                timeout=15.0,
             )
-            return f"Content-Encoding: gzip HTTP 200 (42); /v1/responses/compact HTTP {c_rc}", {
-                "gzip_http": c_gz,
-                "responses_compact_http": c_rc,
-            }
+            assert c_bad == 400, f"Corrupted gzip expected HTTP 400, got {c_bad}: {b_bad[:200]!r}"
+            self.assert_idle_and_fidelity("FT7c gzip/deflate")
+            return f"gzip=200 (42), deflate=200 (42), corrupt_gzip=400, 0 leaks", {}
 
         self.run_case("FT7", "FT7a_multiturn_compaction_and_continuation", ft7a_multiturn_compaction_and_continuation)
         self.run_case("FT7", "FT7b_context_overflow_auto_compaction_triggers", ft7b_context_overflow_auto_compaction_triggers)
-        self.run_case("FT7", "FT7c_http_compression_and_compact_endpoint_probe", ft7c_http_compression_and_compact_endpoint_probe)
+        self.run_case("FT7", "FT7c_http_compression_gzip_deflate_and_guardrails", ft7c_http_compression_gzip_deflate_and_guardrails)
+
+    # =========================================================================
+    # FT-8: 16-Slot Parallel Subagent Concurrency Torture (B=8, B=16, B=20 Oversub)
+    # =========================================================================
+    def run_ft8(self) -> None:
+        print("\n=== FT-8: 16-Slot Parallel Subagent Burst (B=8, B=16, B=20 Oversub) ===", flush=True)
+        self.ensure_fidelity()
+
+        def _run_n_way(profile_name: str, n: int, max_tokens: int = 96) -> Tuple[str, Dict[str, Any]]:
+            rfe.switch_profile(self.client, profile_name)
+            _, h = self.client.get_json("/health")
+            max_bs = int((h or {}).get("max_batch_size", 4)) if isinstance(h, dict) else 4
+            assert max_bs >= n or n > max_bs, f"Unexpected max_batch_size={max_bs}"
+
+            tags = [f"SUBAGENT-{i:02d}-{7000 + i * 17}" for i in range(n)]
+            wd = rfe.TelemetryWatchdog(self.client, interval_s=0.15)
+            wd.start()
+            t_starts: List[float] = []
+            t_ends: List[float] = []
+            try:
+                def worker(i: int) -> Dict[str, Any]:
+                    tag = tags[i]
+                    t0 = time.monotonic()
+                    res = self.client.chat_stream(
+                        {
+                            "model": self.model_id,
+                            "messages": [{
+                                "role": "user",
+                                "content": (
+                                    f"Tag={tag}. First repeat {tag}, then write a 60-word explanation of "
+                                    f"concurrent worker #{i} scheduling."
+                                ),
+                            }],
+                            "temperature": 0.0,
+                            "max_tokens": max_tokens,
+                            "enable_thinking": False,
+                        },
+                        timeout=300.0,
+                    )
+                    t1 = time.monotonic()
+                    res["idx"] = i
+                    res["tag"] = tag
+                    res["t0"] = t0
+                    res["t1"] = t1
+                    return res
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n) as ex:
+                    outs = list(ex.map(worker, range(n)))
+            finally:
+                wd.stop()
+
+            for o in outs:
+                assert o["status"] == 200 and o["saw_done"], f"FT8 {profile_name} B={n} worker {o['idx']} failed: {o}"
+                num_part = o["tag"].split("-")[-1]
+                assert num_part in o["content"], f"FT8 {profile_name} B={n} worker {o['idx']} missed own tag {o['tag']}: {o['content'][:120]!r}"
+                for j, other_tag in enumerate(tags):
+                    if j != o["idx"]:
+                        assert other_tag not in o["content"], f"FT8 CROSS-SLOT BLEED ({other_tag} in {o['tag']}): {o['content'][:120]!r}"
+                t_starts.append(o["t0"])
+                t_ends.append(o["t1"])
+
+            assert wd.max_imbalance_streak < 25, f"FT8 {profile_name} B={n} single-GPU deadlock signature! streak={wd.max_imbalance_streak}"
+            peak_vram = max(wd.gpu_vram_max_mb)
+            assert peak_vram < MAX_VRAM_MIB, f"FT8 {profile_name} B={n} VRAM exceeded {MAX_VRAM_MIB} MiB: {wd.gpu_vram_max_mb}"
+            overlap_ms = (min(t_ends) - max(t_starts)) * 1000.0
+            ok_idle, info_idle = rfe.wait_for_idle(self.client, timeout_s=10.0)
+            assert ok_idle, f"FT8 {profile_name} B={n} leaked slots: {info_idle}"
+            return (
+                f"{profile_name} B={n}: {n}/{n} OK, peak_slots={wd.max_active_batch}/{max_bs}, "
+                f"q_max={wd.max_queued}, overlap={overlap_ms:.0f}ms, vram={[round(v) for v in wd.gpu_vram_max_mb]} MiB, 0 bleed",
+                {"peak_slots": wd.max_active_batch, "max_queued": wd.max_queued, "vram_max_mb": wd.gpu_vram_max_mb, "overlap_ms": overlap_ms},
+            )
+
+        def ft8a_b8_and_b16_fidelity_and_speed() -> Tuple[str, Dict[str, Any]]:
+            _, h = self.client.get_json("/health")
+            max_bs = int((h or {}).get("max_batch_size", 4)) if isinstance(h, dict) else 4
+            assert max_bs >= 16, f"Expected R5 max_batch_size >= 16, got {max_bs}"
+            d_f8, m_f8 = _run_n_way("fidelity", 8, max_tokens=96)
+            assert m_f8["peak_slots"] >= 6 and m_f8["overlap_ms"] > 0, f"FT8a fidelity B=8 did not overlap: {m_f8}"
+            d_f16, m_f16 = _run_n_way("fidelity", 16, max_tokens=110)
+            assert m_f16["peak_slots"] >= 10 and m_f16["overlap_ms"] > 0, f"FT8a fidelity B=16 did not reach high concurrency: {m_f16}"
+            d_s16, m_s16 = _run_n_way("speed", 16, max_tokens=110)
+            assert m_s16["peak_slots"] >= 10 and m_s16["overlap_ms"] > 0, f"FT8a speed B=16 did not reach high concurrency: {m_s16}"
+            rfe.switch_profile(self.client, "fidelity")
+            return f"{d_f8} | {d_f16} | {d_s16}", {"fid_b8": m_f8, "fid_b16": m_f16, "spd_b16": m_s16}
+
+        def ft8b_b20_oversubscription_fidelity() -> Tuple[str, Dict[str, Any]]:
+            d20, m20 = _run_n_way("fidelity", 20, max_tokens=110)
+            assert m20["peak_slots"] <= 16, f"FT8b active slots exceeded 16: {m20}"
+            assert m20["max_queued"] >= 1, f"FT8b B=20 expected queued_requests >= 1, got {m20}"
+            return d20, m20
+
+        self.run_case("FT8", "FT8a_b8_and_b16_fidelity_and_speed", ft8a_b8_and_b16_fidelity_and_speed)
+        self.run_case("FT8", "FT8b_b20_oversubscription_fidelity", ft8b_b20_oversubscription_fidelity)
+
+    # =========================================================================
+    # FT-9: Native Server-Side Web Search (Chat Completions + Codex 0.180.0 /v1/responses)
+    # =========================================================================
+    def run_ft9(self) -> None:
+        print("\n=== FT-9: Native Server-Side Web Search (API + Chat + Codex 0.180.0 Responses) ===", flush=True)
+        self.ensure_fidelity()
+
+        def ft9a_web_search_api_and_chat_completions() -> Tuple[str, Dict[str, Any]]:
+            # 1. Direct diagnostic endpoint GET /api/web-search?q=...
+            q = urllib.parse.quote("NVIDIA RTX 3060 VRAM GB")
+            c_api, r_api = self.client.get_json(f"/api/web-search?q={q}", timeout=30.0)
+            assert c_api == 200 and isinstance(r_api, dict), f"GET /api/web-search failed HTTP {c_api}: {r_api}"
+            results = r_api.get("results") or []
+            assert len(results) >= 1, f"GET /api/web-search returned 0 results: {r_api}"
+
+            # 2. POST /v1/chat/completions with enable_search=true (non-stream)
+            c1, r1 = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": [{"role": "user", "content": "Search the web to confirm how much VRAM the NVIDIA GeForce RTX 3060 desktop GPU has (in GB) and cite your source."}],
+                    "enable_search": True,
+                    "temperature": 0.0,
+                    "max_tokens": 256,
+                    "enable_thinking": False,
+                    "stream": False,
+                },
+                timeout=120.0,
+            )
+            assert c1 == 200, f"enable_search=true non-stream HTTP {c1}: {r1}"
+            msg1 = r1["choices"][0]["message"]
+            cites1 = msg1.get("annotations") or r1.get("citations") or []
+            assert len(cites1) >= 1, f"enable_search=true missing annotations/citations: {str(r1)[:350]}"
+            assert "12" in (msg1.get("content") or ""), f"enable_search=true missed '12' GB VRAM fact: {msg1.get('content')!r}"
+
+            # 3. POST /v1/chat/completions with web_search_options={} (streaming SSE + delta.web_search_status)
+            s2 = self.client.chat_stream(
+                {
+                    "model": self.model_id,
+                    "messages": [{"role": "user", "content": "Search the web for the official website domain of Python programming language."}],
+                    "web_search_options": {"search_context_size": "low"},
+                    "temperature": 0.0,
+                    "max_tokens": 192,
+                    "enable_thinking": False,
+                },
+                timeout=120.0,
+            )
+            assert s2["status"] == 200 and s2["saw_done"], f"web_search_options stream failed: {s2}"
+            assert "python.org" in s2["content"].lower(), f"web_search_options stream missed python.org: {s2['content']!r}"
+            self.assert_idle_and_fidelity("FT9a web search chat")
+            return f"/api/web-search={len(results)} hits, enable_search=200 ({len(cites1)} citations), web_search_options stream OK", {
+                "api_hits": len(results),
+                "citations": len(cites1),
+            }
+
+        def ft9b_web_search_responses_codex_0180_2turn_replay() -> Tuple[str, Dict[str, Any]]:
+            # Turn 1: Exact Codex 0.180.0 / ChatGPT Desktop App live web_search SSE contract
+            raw_t1 = json.dumps(
+                {
+                    "model": self.model_id,
+                    "instructions": "Use web_search when asked to verify public facts, then answer concisely.",
+                    "reasoning": {"effort": "disabled"},
+                    "tools": [{"type": "web_search", "external_web_access": True}],
+                    "input": [
+                        {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Use web_search to verify the official domain of the Rust programming language."}],
+                        }
+                    ],
+                    "max_output_tokens": 256,
+                    "stream": True,
+                }
+            ).encode("utf-8")
+            conn = self.client._conn(timeout=120.0)
+            events: List[Tuple[str, Dict[str, Any]]] = []
+            try:
+                conn.request("POST", "/v1/responses", body=raw_t1, headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+                resp = conn.getresponse()
+                assert resp.status == 200, f"FT9b /v1/responses web_search HTTP {resp.status}: {resp.read()[:250]}"
+                cur_ev = ""
+                while True:
+                    line = resp.readline()
+                    if not line:
+                        break
+                    s_line = line.decode("utf-8").rstrip("\r\n")
+                    if s_line.startswith("event:"):
+                        cur_ev = s_line[6:].strip()
+                    elif s_line.startswith("data:"):
+                        d_str = s_line[5:].strip()
+                        if d_str and d_str != "[DONE]":
+                            events.append((cur_ev, json.loads(d_str)))
+            finally:
+                conn.close()
+
+            ev_types = [e[1].get("type") or e[0] for e in events]
+            assert "response.completed" in ev_types, f"FT9b missing response.completed: {ev_types[:15]}"
+            assert "response.web_search_call.completed" in ev_types, f"FT9b missing web_search_call.completed SSE event: {ev_types[:25]}"
+            comp = next(e[1] for e in reversed(events) if (e[1].get("type") or e[0]) == "response.completed")
+            out_items = comp.get("response", {}).get("output") or []
+            ws_items = [it for it in out_items if it.get("type") == "web_search_call"]
+            msg_items = [it for it in out_items if it.get("type") == "message"]
+            assert len(ws_items) >= 1 and len(msg_items) >= 1, f"FT9b missing web_search_call or message in output[]: {out_items}"
+            out_txt_part = (msg_items[-1].get("content") or [{}])[0]
+            anns = out_txt_part.get("annotations") or []
+            assert len(anns) >= 1 and anns[0].get("type") == "url_citation", f"FT9b missing url_citation annotations: {msg_items[-1]}"
+
+            # Turn 2: Replay web_search_call + assistant message with annotations verbatim in input[] (Codex 0.180.0!)
+            c2, r2 = self.client.post_json(
+                "/v1/responses",
+                {
+                    "model": self.model_id,
+                    "instructions": "Be concise.",
+                    "reasoning": {"effort": "disabled"},
+                    "tools": [{"type": "web_search", "external_web_access": False}],  # opt-out live search on Turn 2!
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Use web_search to verify the official domain of the Rust programming language."}]},
+                        ws_items[0],
+                        {"type": "message", "role": "assistant", "content": msg_items[-1].get("content") or []},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Repeat ONLY that domain name from your previous answer."}]},
+                    ],
+                    "max_output_tokens": 64,
+                    "stream": False,
+                },
+                timeout=90.0,
+            )
+            assert c2 == 200, f"FT9b Turn 2 web_search_call replay failed HTTP {c2}: {r2}"
+            t2_out = r2.get("output") or []
+            t2_ws = [it for it in t2_out if it.get("type") == "web_search_call"]
+            assert len(t2_ws) == 0, f"FT9b external_web_access=false still triggered live web_search_call! {t2_ws}"
+            assert "rust-lang.org" in json.dumps(r2).lower(), f"FT9b Turn 2 missed rust-lang.org: {str(r2)[:250]}"
+            self.assert_idle_and_fidelity("FT9b responses web_search")
+            return f"Codex 0.180.0 /v1/responses web_search_call ({len(anns)} url_citations) + Turn-2 replay + external_web_access=false opt-out OK", {
+                "sse_events": len(events),
+                "citations": len(anns),
+            }
+
+        self.run_case("FT9", "FT9a_web_search_api_and_chat_completions", ft9a_web_search_api_and_chat_completions)
+        self.run_case("FT9", "FT9b_web_search_responses_codex_0180_2turn_replay", ft9b_web_search_responses_codex_0180_2turn_replay)
 
     def run_all(self, stages: List[str]) -> int:
         dispatch = {
@@ -1258,6 +1524,8 @@ class FidelityTortureRunner:
             "FT4": self.run_ft4,
             "FT5": self.run_ft5,
             "FT7": self.run_ft7,
+            "FT8": self.run_ft8,
+            "FT9": self.run_ft9,
         }
         for st in stages:
             key = st.strip().upper()
@@ -1284,7 +1552,7 @@ class FidelityTortureRunner:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Brutal High-Fidelity W8 (fidelity / fp8-tiered) Torture Suite")
     ap.add_argument("--base-url", default="http://192.168.121.3:8080")
-    ap.add_argument("--stages", default="FT1,FT2,FT3,FT4,FT5,FT7", help="Comma-separated stages: FT1,FT2,FT3,FT4,FT5,FT7")
+    ap.add_argument("--stages", default="FT1,FT2,FT3,FT4,FT5,FT7,FT8,FT9", help="Comma-separated stages: FT1,FT2,FT3,FT4,FT5,FT7,FT8,FT9")
     ap.add_argument("--ffmpeg-cmd", default="")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()

@@ -316,7 +316,7 @@ async function main() {
       if (!diag.hasGpu0 || !diag.hasGpu1) throw new Error(`Missing GPU0/GPU1 telemetry cards: ${JSON.stringify(diag)}`);
       if (diag.hasNaN) throw new Error(`Rendered NaN/undefined in telemetry UI`);
       if (diag.hasDemo) throw new Error(`DEMO PREVIEW remnant still visible in live UI`);
-      if (!/0\s*\/\s*4/.test(diag.slots)) throw new Error(`Expected 0 / 4 idle slots, saw: ${diag.slots}`);
+      if (!/0\s*\/\s*\d+/.test(diag.slots)) throw new Error(`Expected 0 / N idle slots, saw: ${diag.slots}`);
       if (diag.tpsText && !/^0(\.0)?$/.test(diag.tpsText.replace(/[^\d.]/g, ''))) {
         throw new Error(`Expected idle Decode TPS = 0.0 tok/s, saw: ${diag.tpsText}`);
       }
@@ -521,7 +521,7 @@ async function main() {
                 /cancel\\s*all|中止全部/i.test(b.textContent || '')
               );
             const slots = (document.querySelector('#tel-batch-slots')?.textContent || '').trim();
-            const active = /[1-4]\\s*\\/\\s*4/.test(slots);
+            const active = /[1-9]\\d*\\s*\\/\\s*\\d+/.test(slots);
             if (btn && !btn.hidden && !btn.disabled && active) {
               return { label: btn.textContent.trim(), slots };
             }
@@ -548,15 +548,15 @@ async function main() {
           return true;
         })()`);
 
-        // Wait for slots in UI and /health to drop back to 0 / 4!
+        // Wait for slots in UI and /health to drop back to 0 / N!
         await cdp.waitFor(
           `(() => {
             const slots = (document.querySelector('#tel-batch-slots')?.textContent || '').trim();
-            return /0\\s*\\/\\s*4/.test(slots) ? slots : null;
+            return /0\\s*\\/\\s*\\d+/.test(slots) ? slots : null;
           })()`,
           6000,
           200,
-          '0 / 4 SLOTS after Cancel All click'
+          '0 / N SLOTS after Cancel All click'
         );
 
         const hAfter = await fetchHealth(opts.baseUrl);
@@ -566,8 +566,8 @@ async function main() {
 
         const shotIdle = path.join(opts.outDir, 'webui_h5_after_cancel.png');
         await cdp.screenshot(shotIdle);
-        screenshots.push({ path: shotIdle, caption: 'Live Telemetry 0/4 slots cleanly after Cancel All' });
-        return `Clicked ${JSON.stringify(btnInfo.label)} at ${btnInfo.slots} -> 0 / 4 SLOTS cleanly`;
+        screenshots.push({ path: shotIdle, caption: `Live Telemetry 0/${hAfter.max_batch_size || 16} slots cleanly after Cancel All` });
+        return `Clicked ${JSON.stringify(btnInfo.label)} at ${btnInfo.slots} -> 0 / ${hAfter.max_batch_size || 16} SLOTS cleanly`;
       } finally {
         ac.abort();
         await Promise.allSettled(bgReqs);
