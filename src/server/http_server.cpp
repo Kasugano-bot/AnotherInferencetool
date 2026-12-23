@@ -616,7 +616,6 @@ uint64_t make_random_seed(uint64_t seq) {
 struct ServerContext {
   RuntimeConfig cfg;
   bool verbose_log = false;
-  mutable std::mutex log_mu;
   runtime::ModelRunner* runner = nullptr;
   host::TelemetryCollector* telemetry = nullptr;
   host::Qwen4Tokenizer tokenizer;
@@ -626,18 +625,7 @@ struct ServerContext {
 
   void log_diag(const char* tag, const std::string& msg, bool force = false) const {
     if (!force && !verbose_log) return;
-    const auto now = std::chrono::system_clock::now();
-    const auto ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-    std::tm tm_buf{};
-    localtime_r(&tt, &tm_buf);
-    char ts[32];
-    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
-                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
-    std::lock_guard<std::mutex> lock(log_mu);
-    std::cerr << "[" << ts << "] [" << tag << "] " << msg << "\n";
-    std::cerr.flush();
+    ait::log_diag_line(tag, msg);
   }
 
   std::mutex preproc_mu;

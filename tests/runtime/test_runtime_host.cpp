@@ -1496,6 +1496,63 @@ void test_telemetry_and_http_server() {
     CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,!!!NOT_BASE64!!!"}}]}]})").find("400 Bad Request") != std::string::npos);
     CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/etc/passwd"}}]}]})").find("400 Bad Request") != std::string::npos);
 
+    // No-op POST /api/config/profile (same active speed/fp4-vram/mtp) returns 200 with reload_ms==0
+    {
+      const std::string r_noop = post_json("/api/config/profile", R"({"profile":"speed"})");
+      CHECK(r_noop.find("200 OK") != std::string::npos);
+      CHECK(r_noop.find("\"reload_ms\":0") != std::string::npos);
+    }
+
+    // Multi-turn same-effort thinking prefix invariance vs effort-change header divergence:
+    // Turn 1 (`high`) and Turn 2 (`high`, stripped reasoning) share 100% of tokens through
+    // `<|im_end|>\n` (and `<|im_start|>assistant\n`), whereas `off` vs `high` diverges in
+    // the leading `Reasoning effort is set to <effort>.` system message.
+    {
+      ait::host::Qwen4Tokenizer mtok;
+      mtok.init_minimal_fallback();
+      ait::JsonValue t1 = ait::JsonValue::array();
+      {
+        ait::JsonValue u1 = ait::JsonValue::object();
+        u1["role"] = "user";
+        u1["content"] = "Analyze this long document carefully.";
+        t1.push_back(std::move(u1));
+      }
+      ait::JsonValue t2 = t1;
+      {
+        ait::JsonValue a1 = ait::JsonValue::object();
+        a1["role"] = "assistant";
+        a1["reasoning_content"] = "internal reasoning that gets stripped";
+        a1["content"] = "Done.";
+        t2.push_back(std::move(a1));
+        ait::JsonValue u2 = ait::JsonValue::object();
+        u2["role"] = "user";
+        u2["content"] = "Follow-up question.";
+        t2.push_back(std::move(u2));
+      }
+      ait::host::ChatEncodingOptions opt_hi;
+      opt_hi.add_generation_prompt = true;
+      opt_hi.reasoning_effort = "high";
+      opt_hi.preserve_thinking = false;
+      std::vector<int32_t> ids1_hi, ids2_hi, ids1_off;
+      bool p1 = false, p2 = false, p3 = false;
+      CHECK(mtok.encode_chat(t1, nullptr, opt_hi, nullptr, ids1_hi, p1).is_ok());
+      CHECK(mtok.encode_chat(t2, nullptr, opt_hi, nullptr, ids2_hi, p2).is_ok());
+      CHECK(p1 && p2);
+      // Turn 1 ends with `<|im_start|>assistant\n<think>`; everything before `<think>` matches Turn 2!
+      CHECK(ids1_hi.size() > 8 && ids2_hi.size() > ids1_hi.size());
+      for (size_t i = 0; i + 1 < ids1_hi.size(); ++i) {
+        CHECK(ids1_hi[i] == ids2_hi[i]);
+      }
+      ait::host::ChatEncodingOptions opt_off = opt_hi;
+      opt_off.reasoning_effort = "off";
+      CHECK(mtok.encode_chat(t1, nullptr, opt_off, nullptr, ids1_off, p3).is_ok());
+      CHECK(!p3);
+      // Different effort (`off` vs `high`) diverges in the leading system instruction!
+      size_t lcp = 0;
+      while (lcp < ids1_off.size() && lcp < ids2_hi.size() && ids1_off[lcp] == ids2_hi[lcp]) ++lcp;
+      CHECK(lcp < 40);
+    }
+
     // POST /v1/responses (Codex 0.178.0 wire format: instructions + input + namespace/web_search + persistent effort)
     const std::string codex_body =
         R"({"model":"Qwen/Qwen4-35B-A3B","instructions":"Be concise","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"web_search"},{"type":"namespace","name":"shell","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}],"reasoning":{"effort":"persistent"},"stream":true})";

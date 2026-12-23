@@ -507,22 +507,11 @@ struct ModelRunner::Impl {
   bool has_pack = false;
   bool verbose_log = false;
   bool profile_timing = false;
-  mutable std::mutex log_mu;
   RequestTimingReport req_timing;
 
   void log_diag(const char* tag, const std::string& msg, bool force = false) const {
     if (!force && !verbose_log) return;
-    const auto now = std::chrono::system_clock::now();
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
-    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
-    std::tm tm_buf{};
-    localtime_r(&tt, &tm_buf);
-    char ts[32];
-    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
-                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
-    std::lock_guard<std::mutex> lock(log_mu);
-    std::cerr << "[" << ts << "] [" << tag << "] " << msg << "\n";
-    std::cerr.flush();
+    ait::log_diag_line(tag, msg);
   }
 
   int32_t max_slots = kMaxSlots;
@@ -947,7 +936,9 @@ struct ModelRunner::Impl {
     Status s0 = gpus[0].worker.wait();
     Status s1 = gpus[1].worker.wait();
     if (comm.is_aborted_or_timed_out()) {
-      std::cerr << "[ait-server] DualGpuComm abort/timeout triggered; synchronizing streams and resetting comm state\n";
+      log_diag("ait-err",
+               "DualGpuComm abort/timeout triggered; synchronizing streams and resetting comm state",
+               true);
       gpus[0].compute_stream.synchronize();
       gpus[1].compute_stream.synchronize();
       gpus[0].copy_stream.synchronize();
@@ -4416,60 +4407,61 @@ struct ModelRunner::Impl {
   void print_timing_report() const {
     if (!profile_timing) return;
     const auto& r = req_timing;
-    auto dump_bucket = [](const char* label, const StageTimingAccum& a) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    auto dump_bucket = [&](const char* label, const StageTimingAccum& a) {
       if (a.calls == 0) return;
       const double n = static_cast<double>(a.calls);
       const double sum_gpu = a.h2d_ms + a.ple_gpu_ms + a.hc4_ms + a.deltanet_ms +
                              a.qsa_indexer_ms + a.moe_ms + a.allreduce_ms + a.lm_head_ms;
       const double host_oh = std::max(0.0, a.wall_ms - a.gpu_total_ms);
-      std::cerr << std::fixed << std::setprecision(3)
-                << "[AIT-TIMING] " << label << " (calls=" << a.calls << ", tokens=" << a.tokens
-                << "):\n"
-                << "  wall/call=" << (a.wall_ms / n) << " ms | gpu_total/call="
-                << (a.gpu_total_ms / n) << " ms | host_dispatch/call="
-                << (a.host_dispatch_ms / n) << " ms | host_overhead/call=" << (host_oh / n)
-                << " ms\n"
-                << "  GPU breakdown/call (ms): "
-                << "H2D=" << (a.h2d_ms / n)
-                << " | PLE=" << (a.ple_gpu_ms / n)
-                << " (engram_wait=" << (a.engram_host_wait_ms / n) << ")"
-                << " | HC4=" << (a.hc4_ms / n)
-                << " | DeltaNet=" << (a.deltanet_ms / n)
-                << " | QSA+Idx=" << (a.qsa_indexer_ms / n)
-                << " | MoE=" << (a.moe_ms / n)
-                << " | AllReduce=" << (a.allreduce_ms / n)
-                << " | lm_head=" << (a.lm_head_ms / n)
-                << " | sum=" << (sum_gpu / n) << "\n";
+      oss << "[AIT-TIMING] " << label << " (calls=" << a.calls << ", tokens=" << a.tokens
+          << "):\n"
+          << "  wall/call=" << (a.wall_ms / n) << " ms | gpu_total/call="
+          << (a.gpu_total_ms / n) << " ms | host_dispatch/call="
+          << (a.host_dispatch_ms / n) << " ms | host_overhead/call=" << (host_oh / n)
+          << " ms\n"
+          << "  GPU breakdown/call (ms): "
+          << "H2D=" << (a.h2d_ms / n)
+          << " | PLE=" << (a.ple_gpu_ms / n)
+          << " (engram_wait=" << (a.engram_host_wait_ms / n) << ")"
+          << " | HC4=" << (a.hc4_ms / n)
+          << " | DeltaNet=" << (a.deltanet_ms / n)
+          << " | QSA+Idx=" << (a.qsa_indexer_ms / n)
+          << " | MoE=" << (a.moe_ms / n)
+          << " | AllReduce=" << (a.allreduce_ms / n)
+          << " | lm_head=" << (a.lm_head_ms / n)
+          << " | sum=" << (sum_gpu / n) << "\n";
     };
     const bool cg_active = any_cuda_graph_captured();
-    std::cerr << "[AIT-TIMING] ===== Profile=" << profile_name(rt_cfg.profile)
-              << " KV=" << kv_mode_name(rt_cfg.kv_mode)
-              << " MTP_K=" << mtp.active_steps()
-              << " MAX_BATCH=" << max_slots
-              << " CUDA_GRAPH=" << (cg_active ? "ON" : "OFF")
-              << " gen_toks=" << r.generated_tokens << " =====\n";
+    oss << "[AIT-TIMING] ===== Profile=" << profile_name(rt_cfg.profile)
+        << " KV=" << kv_mode_name(rt_cfg.kv_mode)
+        << " MTP_K=" << mtp.active_steps()
+        << " MAX_BATCH=" << max_slots
+        << " CUDA_GRAPH=" << (cg_active ? "ON" : "OFF")
+        << " gen_toks=" << r.generated_tokens << " =====\n";
     dump_bucket("PREFILL", r.prefill);
     dump_bucket("DECODE_FWD", r.decode);
-    if (r.generated_tokens > 1) {
+    if (r.generated_tokens > 1 && r.decode_total_wall_ms > 1e-3) {
       const double gen = static_cast<double>(r.generated_tokens - 1);
       const double mtp_tot = r.mtp_save_ms + r.mtp_draft_ms + r.mtp_verify_sample_ms +
                              r.mtp_rollback_replay_ms + r.mtp_cache_sync_ms;
       const double outer_oh =
           std::max(0.0, r.decode_total_wall_ms - r.decode.wall_ms - mtp_tot - r.sampling_ms);
-      std::cerr << std::fixed << std::setprecision(3)
-                << "[AIT-TIMING] DECODE_LOOP total=" << r.decode_total_wall_ms
-                << " ms (" << (r.decode_total_wall_ms / gen) << " ms/tok, "
-                << (gen * 1000.0 / std::max(1e-6, r.decode_total_wall_ms)) << " tok/s)\n"
-                << "  MTP/gen_tok (ms): save=" << (r.mtp_save_ms / gen)
-                << " | draft=" << (r.mtp_draft_ms / gen)
-                << " | verify_samp=" << (r.mtp_verify_sample_ms / gen)
-                << " | rollback_replay=" << (r.mtp_rollback_replay_ms / gen)
-                << " (count=" << r.mtp_rollbacks << ")"
-                << " | mtp_sync=" << (r.mtp_cache_sync_ms / gen)
-                << " | k0_sample=" << (r.sampling_ms / gen)
-                << " | outer_host=" << (outer_oh / gen) << "\n";
+      const double decode_tps = (gen * 1000.0) / r.decode_total_wall_ms;
+      oss << "[AIT-TIMING] DECODE_LOOP total=" << r.decode_total_wall_ms
+          << " ms (" << (r.decode_total_wall_ms / gen) << " ms/tok, "
+          << decode_tps << " tok/s)\n"
+          << "  MTP/gen_tok (ms): save=" << (r.mtp_save_ms / gen)
+          << " | draft=" << (r.mtp_draft_ms / gen)
+          << " | verify_samp=" << (r.mtp_verify_sample_ms / gen)
+          << " | rollback_replay=" << (r.mtp_rollback_replay_ms / gen)
+          << " (count=" << r.mtp_rollbacks << ")"
+          << " | mtp_sync=" << (r.mtp_cache_sync_ms / gen)
+          << " | k0_sample=" << (r.sampling_ms / gen)
+          << " | outer_host=" << (outer_oh / gen) << "\n";
     }
-    std::cerr << std::flush;
+    ait::log_stderr_atomic(oss.str());
   }
 
   // =========================================================================
@@ -5125,10 +5117,13 @@ struct ModelRunner::Impl {
       }
 
       // Detect end of consecutive leading `<|im_start|>system\n...<|im_end|>\n` blocks
-      // (Qwen4 tokenizer IDs: <|im_start|>=248045, "system"=8678, "\n"=198, <|im_end|>=248046).
+      // AND the last `<|im_end|>\n` immediately before the trailing `<|im_start|>assistant\n`
+      // generation suffix (Qwen4 IDs: <|im_start|>=248045, "system"=8678, "assistant"=74455,
+      // "\n"=198, <|im_end|>=248046).
       constexpr int32_t kImStart = 248045;
       constexpr int32_t kImEnd = 248046;
       constexpr int32_t kRoleSystem = 8678;
+      constexpr int32_t kRoleAssistant = 74455;
       constexpr int32_t kNewline = 198;
       int32_t sys_prefix_len = 0;
       int32_t scan = 0;
@@ -5147,11 +5142,46 @@ struct ModelRunner::Impl {
         sys_prefix_len = scan;
       }
 
+      // Find the trailing `<|im_end|>\n` boundary right before `<|im_start|>assistant\n...`:
+      //   - For normal chat generation suffixes (4-5 tokens: `<|im_start|>assistant\n<think>[</think>]`),
+      //     snapshotting directly at `turn_boundary_len` costs 0 extra RAM while maximizing reuse across
+      //     multi-turn chats, consecutive user/tool appends, AND assistant-prefill turns!
+      //   - For long assistant prefills (>8 tokens after `<|im_end|>\n`), keep BOTH `turn_boundary_len`
+      //     (if distinct from `sys_prefix_len`) AND `final_snap_len`.
+      int32_t turn_boundary_len = -1;
+      for (int32_t pos = sl.prompt_len - 1; pos >= 1; --pos) {
+        if (sl.context[static_cast<size_t>(pos)] == kImEnd) {
+          int32_t after = pos + 1;
+          if (after < sl.prompt_len && sl.context[static_cast<size_t>(after)] == kNewline) {
+            ++after;
+          }
+          if (after + 2 < sl.prompt_len &&
+              sl.context[static_cast<size_t>(after)] == kImStart &&
+              sl.context[static_cast<size_t>(after + 1)] == kRoleAssistant &&
+              sl.context[static_cast<size_t>(after + 2)] == kNewline) {
+            turn_boundary_len = after;
+          }
+          break;
+        }
+      }
+
+      if (turn_boundary_len >= 64 && turn_boundary_len < final_snap_len &&
+          (sl.prompt_len - turn_boundary_len) <= 8) {
+        final_snap_len = turn_boundary_len;
+      }
+
       if (sys_prefix_len >= 256 && sl.prefix_hit_tokens < sys_prefix_len &&
           sys_prefix_len < final_snap_len) {
         const int32_t sys_blks = (sys_prefix_len + blk_sz - 1) / blk_sz;
         if (!is_tiered_kv || sys_blks <= gpus[0].qsa_gpu_slots - 1) {
           sl.snapshot_targets.push_back(sys_prefix_len);
+        }
+      }
+      if (turn_boundary_len >= 64 && turn_boundary_len > sys_prefix_len + 64 &&
+          sl.prefix_hit_tokens < turn_boundary_len && turn_boundary_len < final_snap_len) {
+        const int32_t tb_blks = (turn_boundary_len + blk_sz - 1) / blk_sz;
+        if (!is_tiered_kv || tb_blks <= gpus[0].qsa_gpu_slots - 1) {
+          sl.snapshot_targets.push_back(turn_boundary_len);
         }
       }
       if (final_snap_len >= 64 && sl.prefix_hit_tokens < final_snap_len) {
@@ -5324,10 +5354,13 @@ struct ModelRunner::Impl {
         }
         ++sl.next_snapshot_idx;
 
-        // If this was the final prompt_len-1 snapshot, immediately run the final 1 prompt token (<3 ms!)
+        // If this was the final snapshot and only the short generation suffix (1..8 tokens)
+        // remains, immediately run those remaining tokens in the same turn to keep TTFT minimal!
         if (sl.next_snapshot_idx == sl.snapshot_targets.size() &&
-            cur_snap_target == sl.prompt_len - 1) {
-          st = exec_one_slice(cur_snap_target, 1, cur_snap_target,
+            cur_snap_target < sl.prompt_len &&
+            (sl.prompt_len - cur_snap_target) <= 8) {
+          const int32_t tail_len = sl.prompt_len - cur_snap_target;
+          st = exec_one_slice(cur_snap_target, tail_len, sl.prompt_len - 1,
                               /*need_final_logits=*/true, /*need_final_h39=*/true);
           if (!st) return st;
         }
@@ -5377,7 +5410,7 @@ struct ModelRunner::Impl {
     sl.generated_tok_counts[first_tok] += 1;
     sl.last_tok = first_tok;
     sl.generated_count = 1;
-    req_timing.generated_tokens = sl.generated_count;
+    if (profile_timing) req_timing.generated_tokens += 1;
 
     const bool first_stop = is_stop_token(sl, first_tok) ||
                             sl.generated_count >= sl.req->req.max_new_tokens ||
@@ -5401,6 +5434,7 @@ struct ModelRunner::Impl {
     const auto& greq = sl.req->req;
     const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
     const bool do_time = profile_timing;
+    const auto step_wall_t0 = std::chrono::steady_clock::now();
 
     // Seamlessly re-enable MTP K=3 if this slot previously stepped in batched B>=2 mode!
     if (use_mtp && !sl.mtp_ready_for_draft) {
@@ -5584,16 +5618,19 @@ struct ModelRunner::Impl {
       }
     }
 
-    const double dec_sec = std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() - sl.first_tok_time)
-                               .count();
+    const auto step_now = std::chrono::steady_clock::now();
+    if (do_time) {
+      req_timing.decode_total_wall_ms +=
+          std::chrono::duration<double, std::milli>(step_now - step_wall_t0).count();
+    }
+    const double dec_sec = std::chrono::duration<double>(step_now - sl.first_tok_time).count();
     for (size_t i = 0; i < accepted.size(); ++i) {
       const int32_t tok = accepted[i];
       sl.context.push_back(tok);
       sl.generated_tok_counts[tok] += 1;
       sl.last_tok = tok;
       sl.generated_count += 1;
-      req_timing.generated_tokens = sl.generated_count;
+      if (do_time) req_timing.generated_tokens += 1;
       const double cur_tps =
           (sl.generated_count > 1 && dec_sec > 1e-6)
               ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
@@ -5695,6 +5732,14 @@ struct ModelRunner::Impl {
 
     const double step_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count();
+    if (profile_timing) {
+      const double step_ms = step_sec * 1000.0;
+      req_timing.decode_total_wall_ms += step_ms;
+      req_timing.decode.calls += 1;
+      req_timing.decode.tokens += static_cast<uint64_t>(B);
+      req_timing.decode.wall_ms += step_ms;
+      req_timing.generated_tokens += static_cast<uint64_t>(B);
+    }
     const double inst_agg_tps =
         (step_sec > 1e-6) ? (static_cast<double>(B) / step_sec) : 0.0;
     const double inst_slot_tps = inst_agg_tps / static_cast<double>(B);
@@ -6294,15 +6339,27 @@ Status ModelRunner::switch_profile(Profile new_profile,
   std::lock_guard<std::mutex> lock(impl_->maint_mu);
   const auto t0 = std::chrono::steady_clock::now();
 
+  const uint32_t clamped_mtp = std::min<uint32_t>(new_mtp_steps, 4U);
   const bool profile_changed = (new_profile != impl_->rt_cfg.profile);
   const bool kv_changed = (new_kv_mode != impl_->rt_cfg.kv_mode);
   const bool engram_changed = (new_engram_mode != impl_->rt_cfg.engram_mode);
+  const bool mtp_changed = (clamped_mtp != impl_->rt_cfg.mtp_steps);
+
+  if (!profile_changed && !kv_changed && !engram_changed && !mtp_changed) {
+    reload_ms = 0.0;
+    std::ostringstream oss;
+    oss << "noop already active " << profile_name(impl_->rt_cfg.profile) << "/"
+        << kv_mode_name(impl_->rt_cfg.kv_mode) << "/engram="
+        << engram_mode_name(impl_->rt_cfg.engram_mode) << "/mtp=" << impl_->rt_cfg.mtp_steps;
+    impl_->log_diag("ait-profile", oss.str());
+    return Status::ok();
+  }
 
   RuntimeConfig trial_cfg = impl_->rt_cfg;
   trial_cfg.profile = new_profile;
   trial_cfg.kv_mode = new_kv_mode;
   trial_cfg.engram_mode = new_engram_mode;
-  trial_cfg.mtp_steps = std::min<uint32_t>(new_mtp_steps, 4U);
+  trial_cfg.mtp_steps = clamped_mtp;
 
   const auto est = estimate_vram_budget(impl_->model_cfg, trial_cfg);
   if (est.exceeds_usable_vram || est.total_per_gpu_gib > VramBudgetEstimate::kUsableVramCapGiB) {
@@ -6347,7 +6404,9 @@ Status ModelRunner::switch_profile(Profile new_profile,
   const RuntimeConfig old_cfg = impl_->rt_cfg;
   impl_->rt_cfg = trial_cfg;
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
-  impl_->invalidate_cuda_graphs();
+  if (profile_changed || kv_changed || engram_changed) {
+    impl_->invalidate_cuda_graphs();
+  }
   impl_->block_allocator.reset_all();
 
   if (impl_->has_pack) {
