@@ -2,14 +2,15 @@ import type { BenchmarkResult, TpsHistoryPoint } from './types';
 
 export function renderTpsSparkline(
   svg: SVGSVGElement,
-  points: TpsHistoryPoint[]
+  points: TpsHistoryPoint[],
+  compact = false
 ): { min: number; avg: number; peak: number } {
   const width = 440;
-  const height = 96;
+  const height = compact ? 68 : 92;
   const padL = 34;
   const padR = 8;
-  const padT = 10;
-  const padB = 18;
+  const padT = 8;
+  const padB = 16;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 

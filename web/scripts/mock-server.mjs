@@ -22,6 +22,7 @@ let state = {
   kv_mode: process.env.MOCK_PROFILE === 'fidelity' ? 'fp8-tiered' : 'fp4-vram',
   engram_mode: 'ram-fp8',
   mtp_steps: 3,
+  max_batch_size: Number(process.env.MOCK_MAX_BATCH_SIZE ?? 16),
   active_requests: Number(process.env.MOCK_ACTIVE_REQUESTS ?? 2),
   queued_requests: Number(process.env.MOCK_QUEUED_REQUESTS ?? 1),
   tick: 0,
@@ -37,7 +38,7 @@ function buildTelemetry() {
   const t = state.tick * 0.25;
   const isSpeed = state.profile === 'speed';
   const mtpActive = state.mtp_steps > 0;
-  const activeSlots = Math.min(4, Math.max(0, state.active_requests));
+  const activeSlots = Math.min(state.max_batch_size, Math.max(0, state.active_requests));
   const wave = Math.sin(t * 0.55) * 9.5 + Math.cos(t * 1.2) * 3.8;
   const rawTps = (isSpeed ? 204.8 : 158.6) + wave * 0.42;
   const accept = mtpActive ? (isSpeed ? 0.754 : 0.782) + Math.sin(t * 0.3) * 0.025 : 0;
@@ -66,7 +67,7 @@ function buildTelemetry() {
       engram_mode: state.engram_mode,
       mtp_steps: state.mtp_steps,
       max_context: 262144,
-      max_batch_size: 4,
+      max_batch_size: state.max_batch_size,
       active_batch_size: activeSlots,
       p2p_enabled: false,
       transport: 'pinned_wc',

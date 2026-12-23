@@ -226,7 +226,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     optPos(host.nvme_free_gb) ??
     (nvmeTotalGb !== null && nvmeUsedGb !== null ? Math.max(0, nvmeTotalGb - nvmeUsedGb) : null);
 
-  const maxBatchSize = Math.max(1, Math.min(4, Math.round(num(eng.max_batch_size, 4))));
+  const maxBatchSize = Math.max(1, Math.min(32, Math.round(num(eng.max_batch_size, 4))));
   const activeBatchSize = Math.max(
     0,
     Math.min(maxBatchSize, Math.round(num(eng.active_batch_size, num(eng.active_requests, 0))))

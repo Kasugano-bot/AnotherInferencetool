@@ -82,6 +82,7 @@ export class TelemetryView {
   private heroSubLine1El!: HTMLElement;
   private heroSubLine2El!: HTMLElement;
   private allreduceEl!: HTMLElement;
+  private slotsStripEl!: HTMLElement;
   private batchSummaryEl!: HTMLElement;
   private queuedSummaryEl!: HTMLElement;
   private batchPipsEl!: HTMLElement;
@@ -189,7 +190,7 @@ export class TelemetryView {
               </div>
             </div>
 
-            <div class="slots-strip" aria-label="并发批处理槽位状态">
+            <div class="slots-strip" id="tel-slots-strip" aria-label="并发批处理槽位状态">
               <div class="slots-text">
                 <span id="tel-batch-slots">并发槽位 0 / 4</span>
                 <span class="slots-sep" aria-hidden="true">·</span>
@@ -436,6 +437,7 @@ export class TelemetryView {
     this.heroSubLine1El = this.q('#tel-hero-sub1');
     this.heroSubLine2El = this.q('#tel-hero-sub2');
     this.allreduceEl = this.q('#tel-allreduce');
+    this.slotsStripEl = this.q('#tel-slots-strip');
     this.batchSummaryEl = this.q('#tel-batch-slots');
     this.queuedSummaryEl = this.q('#tel-queued-summary');
     this.batchPipsEl = this.q('#tel-batch-pips');
@@ -708,6 +710,10 @@ export class TelemetryView {
     this.queuedSummaryEl.className =
       engine.queuedRequests > 0 ? 'slots-queue slots-queue-warn' : 'slots-queue';
 
+    const denseSlots = engine.maxBatchSize > 4;
+    this.slotsStripEl.dataset.dense = denseSlots ? 'true' : 'false';
+    this.batchPipsEl.dataset.dense = denseSlots ? 'true' : 'false';
+
     if (this.batchPipsEl.childElementCount !== engine.maxBatchSize) {
       this.batchPipsEl.innerHTML = '';
       for (let i = 0; i < engine.maxBatchSize; i += 1) {
@@ -722,7 +728,7 @@ export class TelemetryView {
       pip.dataset.active = i < engine.activeBatchSize ? 'true' : 'false';
     }
 
-    const stats = renderTpsSparkline(this.sparkSvg, history);
+    const stats = renderTpsSparkline(this.sparkSvg, history, denseSlots);
     this.sparkStatsEl.textContent = `最小 ${stats.min.toFixed(0)} · 均值 ${stats.avg.toFixed(0)} · 峰值 ${stats.peak.toFixed(0)}`;
 
     // Row 1 Card 2: Prefill / TTFT / MTP
