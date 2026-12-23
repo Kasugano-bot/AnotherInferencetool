@@ -933,6 +933,97 @@ class FullE2ERunner:
             assert len(unseeded_outputs) >= 2, f"Unseeded temp=1.0 outputs were permanently frozen (hardcoded seed bug!): {unseeded_outputs}"
             return f"seed=12345 deterministic + unseeded temp=1.0 varied ({len(unseeded_outputs)}/3 unique) + penalties=200", {}
 
+        def a12_long_thinking_no_repetition_loop() -> Tuple[str, Dict[str, Any]]:
+            # Regression test for P0 endless repetition loop inside <think> under omitted default sampling
+            # and >5K Radix-restored multi-turn context!
+            def assert_no_repetition_loop(text: str, label: str) -> None:
+                if len(text) < 200:
+                    return
+                tail = text[-3000:]
+                # 1. Consecutive exact repeat of any 12..160-char phrase >= 4 times in a row
+                for period in range(12, min(161, len(tail) // 4 + 1)):
+                    seg = tail[-period:]
+                    if len(seg.strip()) < 6:
+                        continue
+                    reps = 1
+                    pos = len(tail) - 2 * period
+                    while pos >= 0 and tail[pos : pos + period] == seg:
+                        reps += 1
+                        pos -= period
+                    assert reps < 4, f"{label} hit consecutive {reps}x repetition loop (period={period}): {seg!r}"
+                # 2. High-frequency sliding n-gram collapse over the tail
+                for n in (24, 48, 96):
+                    if len(tail) < n * 5:
+                        continue
+                    counts: Dict[str, int] = {}
+                    for i in range(0, len(tail) - n + 1, 6):
+                        sub = tail[i : i + n]
+                        if len(set(sub.strip())) < 4:
+                            continue
+                        counts[sub] = counts.get(sub, 0) + 1
+                    if counts:
+                        top_sub, top_cnt = max(counts.items(), key=lambda kv: kv[1])
+                        assert top_cnt < 6, f"{label} collapsed into {top_cnt}x repeated phrase (len={n}): {top_sub[:80]!r}"
+
+            # Multi-turn >5K prompt with omitted temperature (exercises official Qwen4 thinking defaults + Radix + QSA >4K)
+            salt = f"THINKLOOP-{int(time.time())}"
+            spec_ctx = (
+                f"[{salt}] Distributed Raft + MVCC storage specification clause: "
+                "all writes commit through quorum WAL, read-index guarantees linearizability, "
+                "and snapshots compact log prefixes safely.\n"
+            ) * 180  # ~5,200 tokens
+            m_turn1 = [{"role": "user", "content": spec_ctx + "\nAcknowledge the spec ID briefly."}]
+            c0, r0 = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": m_turn1,
+                    "max_tokens": 32,
+                    "enable_thinking": False,
+                    "stream": False,
+                },
+                timeout=120.0,
+            )
+            assert c0 == 200, f"A12 Turn 1 warm failed HTTP {c0}: {r0}"
+            a0 = r0["choices"][0]["message"]["content"]
+
+            # Turn 2: Radix-restored long thinking prompt with omitted temperature & reasoning_effort="high"
+            c1, r1 = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": [
+                        m_turn1[0],
+                        {"role": "assistant", "content": a0},
+                        {
+                            "role": "user",
+                            "content": (
+                                "Find all positive integers n such that n^3 + 2n + 1 is divisible by n^2 + 1. "
+                                "Verify your answer carefully step by step, then state the spec ID at the end."
+                            ),
+                        },
+                    ],
+                    "reasoning_effort": "high",
+                    "max_tokens": 2048,
+                    "stream": False,
+                },
+                timeout=180.0,
+            )
+            assert c1 == 200, f"A12 Turn 2 thinking failed HTTP {c1}: {r1}"
+            msg1 = r1["choices"][0]["message"]
+            reas1 = msg1.get("reasoning_content") or ""
+            cont1 = msg1.get("content") or ""
+            u1 = r1.get("usage") or {}
+            assert len(reas1) > 40, f"A12 expected non-trivial <think> reasoning, got len={len(reas1)}"
+            assert_no_repetition_loop(reas1, "A12 <think>")
+            assert_no_repetition_loop(cont1, "A12 content")
+            assert len(cont1.strip()) > 0, f"A12 never exited <think> within 2048 tokens (possible thinking loop!): tail={reas1[-240:]!r}"
+            cached1 = int((u1.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            return (
+                f"Radix-restored (cached={cached1}) high-effort <think> clean: "
+                f"reas={len(reas1)}ch, ans={len(cont1)}ch, comp_tok={u1.get('completion_tokens')}, 0 loops"
+            ), {"cached_tokens": cached1, "reas_chars": len(reas1), "comp_tokens": u1.get("completion_tokens")}
+
         self.run_case("A", "A1_health_models_cors", a1_health_models_cors)
         self.run_case("A", "A2_stream_false_and_true", a2_stream_false_and_true)
         self.run_case("A", "A3_developer_and_max_completion_tokens", a3_developer_and_max_completion_tokens)
@@ -944,6 +1035,7 @@ class FullE2ERunner:
         self.run_case("A", "A9_openai_responses_api_codex_wire", a9_openai_responses_api_codex_wire)
         self.run_case("A", "A10_anthropic_messages_api_claude_wire", a10_anthropic_messages_api_claude_wire)
         self.run_case("A", "A11_sampling_seed_and_penalties", a11_sampling_seed_and_penalties)
+        self.run_case("A", "A12_long_thinking_no_repetition_loop", a12_long_thinking_no_repetition_loop)
 
     # =========================================================================
     # SUITE B: Agent Tool-Calling Multi-Turn Loop
@@ -2154,7 +2246,9 @@ class FullE2ERunner:
                 f"Standard usage cached_tokens fields missing/mismatched! usage={u2}"
             )
             assert ttft2 < ttft1 * 0.85, f"Expected Radix TTFT speedup: run1={ttft1:.1f}ms vs run2={ttft2:.1f}ms"
-            assert r1["choices"][0]["message"]["content"] == r2["choices"][0]["message"]["content"], "Radix output mismatch!"
+            a1 = r1["choices"][0]["message"]["content"]
+            a2 = r2["choices"][0]["message"]["content"]
+            assert a1 == a2, f"Radix output mismatch! r1={a1!r} vs r2={a2!r}"
             return f"hit={cached_std}/{pt2} tok (usage+ds fields OK), TTFT {ttft1:.0f}ms -> {ttft2:.0f}ms ({ttft1 / max(1.0, ttft2):.1f}x faster)", {
                 "hit_tokens": cached_std,
                 "ttft1_ms": ttft1,
@@ -2347,10 +2441,10 @@ class FullE2ERunner:
             switch_profile(self.client, "speed")
             if self.skip_256k:
                 return "skipped via --skip-256k", {"skipped": True}
-            # Real ~250K-token prompt (fits safely under 262,144 with generation headroom!)
+            # Real ~245K-token prompt (fits safely under 262,144 with >16K generation headroom!)
             filler = "Archive telemetry line: node nominal, voltage stable, checksum verified, sensor nominal.\n"
             needle = "ORBIT-256K-E2E-7491"
-            p250 = (filler * 8200) + f"\nCRITICAL PASSKEY: {needle}\n" + (filler * 8200) + "\nWhat is the exact CRITICAL PASSKEY?"
+            p250 = (filler * 7200) + f"\nCRITICAL PASSKEY: {needle}\n" + (filler * 7200) + "\nWhat is the exact CRITICAL PASSKEY?"
             t0 = time.monotonic()
             c, r = self.client.post_json(
                 "/v1/chat/completions",

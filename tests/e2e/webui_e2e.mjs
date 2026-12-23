@@ -268,7 +268,12 @@ async function main() {
 
     console.log(`\n=== SUITE H: Real Interactive WebUI E2E (${opts.baseUrl}) ===`);
 
-    // Ensure starting on speed & idle
+    // Ensure starting on speed & cleanly idle (wait briefly if transient external traffic is finishing)
+    for (let i = 0; i < 60; i += 1) {
+      const h = await fetchHealth(opts.baseUrl);
+      if (Number(h.active_requests || 0) === 0 && Number(h.queued_requests || 0) === 0) break;
+      await sleep(500);
+    }
     const initHealth = await fetchHealth(opts.baseUrl);
     if (initHealth.profile !== 'speed') {
       await fetch(`${opts.baseUrl}/api/config/profile`, {
