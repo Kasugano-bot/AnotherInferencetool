@@ -149,6 +149,7 @@ target_link_libraries(ait_comm PUBLIC ait_core)
 if(AIT_ENABLE_CUDA)
   set(AIT_KERNELS_SRCS
     src/kernels/ops_common.cu
+    src/kernels/prefill_tc_gemm.cu
     src/kernels/marlin_w4a16_moe.cu
     src/kernels/gated_deltanet.cu
     src/kernels/qsa_sparse_attn.cu

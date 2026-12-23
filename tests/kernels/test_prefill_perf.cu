@@ -1,0 +1,1003 @@
+#include "ait/comm.h"
+#include "ait/kernels.h"
+#include "ait/pack_format.h"
+#include "ait/tensor.h"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <thread>
+#include <vector>
+
+using namespace ait;
+
+namespace {
+
+#define CHECK_CUDA(expr)                                                          \
+  do {                                                                            \
+    cudaError_t _e = (expr);                                                      \
+    if (_e != cudaSuccess) {                                                      \
+      std::fprintf(stderr, "[FAIL] CUDA error %s at %s:%d: %s\n", #expr,          \
+                   __FILE__, __LINE__, cudaGetErrorString(_e));                   \
+      std::exit(1);                                                               \
+    }                                                                             \
+  } while (0)
+
+#define CHECK_OK(st)                                                              \
+  do {                                                                            \
+    Status _s = (st);                                                             \
+    if (!_s.is_ok()) {                                                            \
+      std::fprintf(stderr, "[FAIL] Status error at %s:%d: %s\n", __FILE__,        \
+                   __LINE__, _s.message.c_str());                                 \
+      std::exit(1);                                                               \
+    }                                                                             \
+  } while (0)
+
+inline uint16_t f32_to_bf16_bits(float x) {
+  __nv_bfloat16 b = __float2bfloat16(x);
+  uint16_t u;
+  std::memcpy(&u, &b, 2);
+  return u;
+}
+
+inline float bf16_bits_to_f32(uint16_t u) {
+  __nv_bfloat16 b;
+  std::memcpy(&b, &u, 2);
+  return __bfloat162float(b);
+}
+
+inline uint16_t f32_to_f16_bits(float x) {
+  __half h = __float2half(x);
+  uint16_t u;
+  std::memcpy(&u, &h, 2);
+  return u;
+}
+
+inline float f16_bits_to_f32(uint16_t u) {
+  __half h;
+  std::memcpy(&h, &u, 2);
+  return __half2float(h);
+}
+
+double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (size_t i = 0; i < a.size(); ++i) {
+    double xa = a[i], xb = b[i];
+    if (!std::isfinite(xa) || !std::isfinite(xb)) return -1.0;
+    dot += xa * xb;
+    na += xa * xa;
+    nb += xb * xb;
+  }
+  if (na == 0.0 && nb == 0.0) return 1.0;
+  if (na == 0.0 || nb == 0.0) return 0.0;
+  return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+float max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+  float m = 0.0f;
+  for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+  return m;
+}
+
+std::vector<uint16_t> to_bf16_vec(const std::vector<float>& v) {
+  std::vector<uint16_t> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = f32_to_bf16_bits(v[i]);
+  return out;
+}
+
+std::vector<float> from_bf16_vec(const std::vector<uint16_t>& v) {
+  std::vector<float> out(v.size());
+  for (size_t i = 0; i < v.size(); ++i) out[i] = bf16_bits_to_f32(v[i]);
+  return out;
+}
+
+std::vector<float> rand_vec(size_t n, uint32_t seed, float scale = 0.3f) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<float> dist(0.0f, scale);
+  std::vector<float> v(n);
+  for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+  return v;
+}
+
+template <typename T>
+struct DevBuf {
+  T* ptr = nullptr;
+  size_t count = 0;
+  int dev = 0;
+  explicit DevBuf(size_t n, int device = 0) : count(n), dev(device) {
+    CHECK_CUDA(cudaSetDevice(dev));
+    CHECK_CUDA(cudaMalloc(&ptr, n * sizeof(T)));
+  }
+  ~DevBuf() {
+    if (ptr) {
+      cudaSetDevice(dev);
+      cudaFree(ptr);
+    }
+  }
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+  void copy_from(const std::vector<T>& h) {
+    CHECK_CUDA(cudaSetDevice(dev));
+    CHECK_CUDA(cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaStreamSynchronize(nullptr));
+  }
+  void copy_from_zero() {
+    CHECK_CUDA(cudaSetDevice(dev));
+    CHECK_CUDA(cudaMemset(ptr, 0, count * sizeof(T)));
+    CHECK_CUDA(cudaStreamSynchronize(nullptr));
+  }
+  std::vector<T> copy_to() const {
+    std::vector<T> h(count);
+    CHECK_CUDA(cudaSetDevice(dev));
+    CHECK_CUDA(cudaMemcpy(h.data(), ptr, count * sizeof(T), cudaMemcpyDeviceToHost));
+    return h;
+  }
+};
+
+void pack_marlin_w4_host(const std::vector<float>& w_nk,
+                         int32_t N, int32_t K, int32_t group_size,
+                         std::vector<uint32_t>& out_qweight,
+                         std::vector<uint16_t>& out_scales_f16,
+                         std::vector<float>& out_dequant_nk) {
+  const int32_t ng = K / group_size;
+  std::vector<uint8_t> q_kn(static_cast<size_t>(K) * N);
+  std::vector<uint16_t> s_kn(static_cast<size_t>(ng) * N);
+  out_dequant_nk.assign(static_cast<size_t>(N) * K, 0.0f);
+  for (int32_t g = 0; g < ng; ++g) {
+    for (int32_t n = 0; n < N; ++n) {
+      float amax = 1e-8f;
+      for (int32_t i = 0; i < group_size; ++i) {
+        amax = std::max(amax, std::fabs(w_nk[static_cast<size_t>(n) * K + g * group_size + i]));
+      }
+      uint16_t sf16 = f32_to_f16_bits(std::max(amax / 7.0f, 1e-6f));
+      s_kn[static_cast<size_t>(g) * N + n] = sf16;
+      float s = f16_bits_to_f32(sf16);
+      for (int32_t i = 0; i < group_size; ++i) {
+        int32_t k = g * group_size + i;
+        float val = w_nk[static_cast<size_t>(n) * K + k];
+        int32_t qs = std::clamp<int32_t>(static_cast<int32_t>(std::lrint(val / s)), -8, 7);
+        q_kn[static_cast<size_t>(k) * N + n] = static_cast<uint8_t>(qs + 8);
+        out_dequant_nk[static_cast<size_t>(n) * K + k] = static_cast<float>(qs) * s;
+      }
+    }
+  }
+  out_qweight.assign(static_cast<size_t>(K / 16) * (N * 2), 0u);
+  for (int32_t tk = 0; tk < K / 16; ++tk) {
+    for (int32_t tn = 0; tn < N / 64; ++tn) {
+      for (int32_t lane = 0; lane < 32; ++lane) {
+        int32_t col = lane / 4;
+        int32_t t = lane % 4;
+        for (int32_t j = 0; j < 4; ++j) {
+          int32_t c0 = tn * 64 + 16 * j + col;
+          int32_t c1 = c0 + 8;
+          int32_t ks[8] = {2 * t, 2 * t + 8, 2 * t, 2 * t + 8,
+                           2 * t + 1, 2 * t + 9, 2 * t + 1, 2 * t + 9};
+          int32_t ns[8] = {c0, c0, c1, c1, c0, c0, c1, c1};
+          uint32_t word = 0u;
+          for (int32_t nib = 0; nib < 8; ++nib) {
+            uint32_t q = q_kn[static_cast<size_t>(tk * 16 + ks[nib]) * N + ns[nib]] & 0xFu;
+            word |= (q << (4 * nib));
+          }
+          out_qweight[static_cast<size_t>(tk) * (N * 2) + tn * 128 + lane * 4 + j] = word;
+        }
+      }
+    }
+  }
+  out_scales_f16.assign(static_cast<size_t>(ng) * N, 0u);
+  for (int32_t g = 0; g < ng; ++g) {
+    for (int32_t tn = 0; tn < N / 64; ++tn) {
+      for (int32_t c = 0; c < 8; ++c) {
+        for (int32_t m = 0; m < 8; ++m) {
+          out_scales_f16[static_cast<size_t>(g) * N + tn * 64 + 8 * c + m] =
+              s_kn[static_cast<size_t>(g) * N + tn * 64 + c + 8 * m];
+        }
+      }
+    }
+  }
+}
+
+void assert_cos(const char* name, const std::vector<float>& got,
+                const std::vector<float>& ref, double min_cos) {
+  double c = cosine_sim(got, ref);
+  float mad = max_abs_diff(got, ref);
+  std::printf("  [PARITY] %-46s cos=%.6f  max_abs=%.5f  %s\n",
+              name, c, mad, (c >= min_cos) ? "PASS" : "FAIL");
+  if (c < min_cos) {
+    std::fprintf(stderr, "FATAL: %s cosine %.6f < %.6f\n", name, c, min_cos);
+    std::exit(1);
+  }
+}
+
+// 1. Prefill Tensor-Core Linear (W8A16-INT8 & MarlinW4, FP32-acc & FP16-acc)
+void test_prefill_tc_linear(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 1. Prefill Tensor-Core Linear (W8A16 & MarlinW4) ===\n");
+  void* cs = strm.native_handle();
+
+  // Accuracy parity at M=64, K=512, N=512 (W8A16-INT8-G128 & MarlinW4-G128)
+  {
+    const int32_t M = 64, K = 512, N = 512, g = 128;
+    auto x_f = rand_vec(static_cast<size_t>(M) * K, 101, 0.5f);
+    // Inject large outlier row to test dynamic power-of-2 FP16 row scaling!
+    for (int k = 0; k < K; ++k) x_f[3 * K + k] *= 500.0f;
+    auto x16 = to_bf16_vec(x_f);
+    auto w_f = rand_vec(static_cast<size_t>(N) * K, 102, 0.08f);
+
+    // W8A16-INT8-G128
+    std::vector<int8_t> w8(static_cast<size_t>(N) * K);
+    std::vector<uint16_t> s8(static_cast<size_t>(N) * (K / g));
+    std::vector<float> w8_deq(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+      for (int grp = 0; grp < K / g; ++grp) {
+        float amax = 1e-8f;
+        for (int i = 0; i < g; ++i) amax = std::max(amax, std::fabs(w_f[size_t(n) * K + grp * g + i]));
+        uint16_t sf16 = f32_to_f16_bits(std::max(amax / 127.0f, 1e-6f));
+        s8[size_t(n) * (K / g) + grp] = sf16;
+        float sc = f16_bits_to_f32(sf16);
+        for (int i = 0; i < g; ++i) {
+          int8_t q = static_cast<int8_t>(std::clamp<int>(
+              static_cast<int>(std::lrint(w_f[size_t(n) * K + grp * g + i] / sc)), -127, 127));
+          w8[size_t(n) * K + grp * g + i] = q;
+          w8_deq[size_t(n) * K + grp * g + i] = static_cast<float>(q) * sc;
+        }
+      }
+    }
+    std::vector<float> ref8(static_cast<size_t>(M) * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += double(bf16_bits_to_f32(x16[m * K + k])) * w8_deq[n * K + k];
+        ref8[m * N + n] = static_cast<float>(acc);
+      }
+    }
+
+    DevBuf<uint16_t> dx(x16.size()), dy(static_cast<size_t>(M) * N);
+    DevBuf<int8_t> dw8(w8.size()); DevBuf<uint16_t> ds8(s8.size());
+    dx.copy_from(x16); dw8.copy_from(w8); ds8.copy_from(s8);
+    auto vx = TensorView::make_contiguous(dx.ptr, {M, K}, DType::BF16);
+    auto vy = TensorView::make_contiguous(dy.ptr, {M, N}, DType::BF16);
+    QuantLinearDesc d8{QuantScheme::W8A16_G128, K, N, g,
+                       TensorView::make_contiguous(dw8.ptr, {N, K}, DType::INT8),
+                       TensorView::make_contiguous(ds8.ptr, {N, K / g}, DType::FP16), {}, {}, {}};
+
+    CHECK_OK(kernels::ops::quant_linear_bf16(vx, d8, vy, false, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    assert_cos("W8A16-INT8 Prefill TC (M=64, FP32-acc)", from_bf16_vec(dy.copy_to()), ref8, 0.9999);
+
+    CHECK_OK(kernels::ops::quant_linear_bf16(vx, d8, vy, true, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    assert_cos("W8A16-INT8 Prefill TC (M=64, FP16-acc+Outlier)", from_bf16_vec(dy.copy_to()), ref8, 0.9995);
+
+    // Marlin W4A16-G128
+    std::vector<uint32_t> qw; std::vector<uint16_t> sc4; std::vector<float> w4_deq;
+    pack_marlin_w4_host(w_f, N, K, g, qw, sc4, w4_deq);
+    std::vector<float> ref4(static_cast<size_t>(M) * N, 0.0f);
+    for (int m = 0; m < M; ++m) {
+      for (int n = 0; n < N; ++n) {
+        double acc = 0.0;
+        for (int k = 0; k < K; ++k) acc += double(bf16_bits_to_f32(x16[m * K + k])) * w4_deq[n * K + k];
+        ref4[m * N + n] = static_cast<float>(acc);
+      }
+    }
+    DevBuf<uint32_t> dqw(qw.size()); DevBuf<uint16_t> dsc4(sc4.size());
+    dqw.copy_from(qw); dsc4.copy_from(sc4);
+    QuantLinearDesc d4{QuantScheme::MarlinW4A16_G128, K, N, g,
+                       TensorView::make_contiguous(dqw.ptr, {K / 16, N * 2}, DType::UINT32),
+                       TensorView::make_contiguous(dsc4.ptr, {K / g, N}, DType::FP16), {}, {}, {}};
+    CHECK_OK(kernels::ops::quant_linear_bf16(vx, d4, vy, false, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    assert_cos("MarlinW4 Prefill TC (M=64, FP32-acc)", from_bf16_vec(dy.copy_to()), ref4, 0.9999);
+
+    CHECK_OK(kernels::ops::quant_linear_bf16(vx, d4, vy, true, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    assert_cos("MarlinW4 Prefill TC (M=64, FP16-acc+Outlier)", from_bf16_vec(dy.copy_to()), ref4, 0.9995);
+  }
+
+  // TFLOPS benchmark at M=2048, K=2048, N=4096
+  {
+    const int32_t M = 2048, K = 2048, N = 4096, g = 128;
+    DevBuf<uint16_t> dx(static_cast<size_t>(M) * K), dy(static_cast<size_t>(M) * N);
+    dx.copy_from_zero();
+    DevBuf<int8_t> dw8(static_cast<size_t>(N) * K); dw8.copy_from_zero();
+    DevBuf<uint16_t> ds8(static_cast<size_t>(N) * (K / g)); ds8.copy_from_zero();
+    auto vx = TensorView::make_contiguous(dx.ptr, {M, K}, DType::BF16);
+    auto vy = TensorView::make_contiguous(dy.ptr, {M, N}, DType::BF16);
+    QuantLinearDesc d8{QuantScheme::W8A16_G128, K, N, g,
+                       TensorView::make_contiguous(dw8.ptr, {N, K}, DType::INT8),
+                       TensorView::make_contiguous(ds8.ptr, {N, K / g}, DType::FP16), {}, {}, {}};
+    for (bool fp16 : {false, true}) {
+      for (int i = 0; i < 5; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(vx, d8, vy, fp16, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+      CHECK_OK(e0.record(strm));
+      for (int i = 0; i < 20; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(vx, d8, vy, fp16, ws.ptr, ws.count, cs));
+      CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+      double ms = CudaEvent::elapsed_ms(e0, e1) / 20.0;
+      double tflops = (2.0 * M * N * K / 1e12) / (ms / 1e3);
+      std::printf("  [BENCH]  W8A16 Prefill TC (2048x2048x4096, fp16=%d): %.3f ms (%.1f TFLOPS)\n",
+                  int(fp16), ms, tflops);
+    }
+  }
+}
+
+// 2. HC-4 Pre-Mix Prefill Fused TC Parity & Speed (T=2048, HC=4, H=2048)
+void test_hc4_prefill(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 2. HC-4 Pre-Mix Prefill Fused TC ===\n");
+  void* cs = strm.native_handle();
+  const int32_t T = 16, HC = 4, H = 2048, C = HC * H, R = 256, g = 128;
+  auto h_f = rand_vec(static_cast<size_t>(T) * C, 201, 0.4f);
+  auto h16 = to_bf16_vec(h_f);
+  auto nw_f = rand_vec(C, 202, 0.1f);
+  auto nw16 = to_bf16_vec(nw_f);
+  auto injw_f = rand_vec(static_cast<size_t>(HC) * C, 205, 0.05f);
+  auto injw16 = to_bf16_vec(injw_f);
+  auto wd_f = rand_vec(static_cast<size_t>(R) * C, 203, 0.05f);
+  auto wu_f = rand_vec(static_cast<size_t>(C) * R, 204, 0.05f);
+
+  auto make_w8 = [&](const std::vector<float>& wf, int32_t N, int32_t K,
+                     std::vector<int8_t>& q, std::vector<uint16_t>& sc, std::vector<float>& deq) {
+    int32_t gs = std::min(g, K);
+    int32_t ng = K / gs;
+    q.resize(static_cast<size_t>(N) * K); sc.resize(static_cast<size_t>(N) * ng);
+    deq.resize(static_cast<size_t>(N) * K);
+    for (int n = 0; n < N; ++n) {
+      for (int grp = 0; grp < ng; ++grp) {
+        float amax = 1e-8f;
+        for (int i = 0; i < gs; ++i) amax = std::max(amax, std::fabs(wf[size_t(n) * K + grp * gs + i]));
+        uint16_t sf16 = f32_to_f16_bits(std::max(amax / 127.0f, 1e-6f));
+        sc[size_t(n) * ng + grp] = sf16;
+        float s = f16_bits_to_f32(sf16);
+        for (int i = 0; i < gs; ++i) {
+          int8_t qv = static_cast<int8_t>(std::clamp<int>(
+              static_cast<int>(std::lrint(wf[size_t(n) * K + grp * gs + i] / s)), -127, 127));
+          q[size_t(n) * K + grp * gs + i] = qv;
+          deq[size_t(n) * K + grp * gs + i] = static_cast<float>(qv) * s;
+        }
+      }
+    }
+  };
+  std::vector<int8_t> qd, qu; std::vector<uint16_t> sd, su; std::vector<float> dd, du;
+  make_w8(wd_f, R, C, qd, sd, dd);
+  make_w8(wu_f, C, R, qu, su, du);
+
+  // CPU exact ref
+  std::vector<float> ref_blk(static_cast<size_t>(T) * H, 0.0f);
+  std::vector<float> ref_inj(static_cast<size_t>(T) * HC, 0.0f);
+  for (int t = 0; t < T; ++t) {
+    std::vector<float> hn(C);
+    for (int s = 0; s < HC; ++s) {
+      double ss = 0.0;
+      for (int d = 0; d < H; ++d) { float v = bf16_bits_to_f32(h16[t * C + s * H + d]); ss += v * v; }
+      float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + 1e-6f);
+      for (int d = 0; d < H; ++d) {
+        float v = bf16_bits_to_f32(h16[t * C + s * H + d]);
+        float w = 1.0f + bf16_bits_to_f32(nw16[s * H + d]);
+        hn[s * H + d] = bf16_bits_to_f32(f32_to_bf16_bits(v * inv * w));
+      }
+    }
+    for (int s = 0; s < HC; ++s) {
+      double dot = 0.0;
+      for (int k = 0; k < C; ++k) dot += hn[k] * bf16_bits_to_f32(injw16[size_t(s) * C + k]);
+      ref_inj[t * HC + s] = 2.0f / (1.0f + std::exp(-static_cast<float>(dot) / static_cast<float>(HC)));
+    }
+    std::vector<float> down(R);
+    for (int r = 0; r < R; ++r) {
+      double acc = 0.0;
+      for (int k = 0; k < C; ++k) acc += hn[k] * dd[size_t(r) * C + k];
+      float v = bf16_bits_to_f32(f32_to_bf16_bits(static_cast<float>(acc))) / static_cast<float>(HC);
+      down[r] = bf16_bits_to_f32(f32_to_bf16_bits(v / (1.0f + std::exp(-v))));
+    }
+    for (int d = 0; d < H; ++d) {
+      double sum = 0.0;
+      for (int s = 0; s < HC; ++s) {
+        double u = 0.0;
+        for (int r = 0; r < R; ++r) u += down[r] * du[size_t(s * H + d) * R + r];
+        float uv = bf16_bits_to_f32(f32_to_bf16_bits(static_cast<float>(u)));
+        float gate = 1.0f / (1.0f + std::exp(-uv));
+        sum += gate * hn[s * H + d];
+      }
+      ref_blk[t * H + d] = static_cast<float>(sum / HC);
+    }
+  }
+
+  DevBuf<uint16_t> dh(h16.size()), dnw(nw16.size()), dinjw(injw16.size()), dblk(static_cast<size_t>(T) * H);
+  DevBuf<float> dinj(static_cast<size_t>(T) * HC);
+  DevBuf<int8_t> dqd(qd.size()), dqu(qu.size());
+  DevBuf<uint16_t> dsd(sd.size()), dsu(su.size());
+  dh.copy_from(h16); dnw.copy_from(nw16); dinjw.copy_from(injw16);
+  dqd.copy_from(qd); dqu.copy_from(qu); dsd.copy_from(sd); dsu.copy_from(su);
+
+  HyperConnectionDesc hc;
+  hc.hc_count = HC; hc.hidden_size = H; hc.hc_lowrank = R;
+  hc.hc_norm = TensorView::make_contiguous(dnw.ptr, {C}, DType::BF16);
+  hc.block_inject_weight = TensorView::make_contiguous(dinjw.ptr, {HC, C}, DType::BF16);
+  hc.input_mix_down = QuantLinearDesc{QuantScheme::W8A16_G128, C, R, g,
+                                      TensorView::make_contiguous(dqd.ptr, {R, C}, DType::INT8),
+                                      TensorView::make_contiguous(dsd.ptr, {R, C / g}, DType::FP16), {}, {}, {}};
+  hc.input_mix_up = QuantLinearDesc{QuantScheme::W8A16_G128, R, C, std::min(g, R),
+                                    TensorView::make_contiguous(dqu.ptr, {C, R}, DType::INT8),
+                                    TensorView::make_contiguous(dsu.ptr, {C, R / std::min(g, R)}, DType::FP16), {}, {}, {}};
+
+  auto vh = TensorView::make_contiguous(dh.ptr, {T, C}, DType::BF16);
+  auto vblk = TensorView::make_contiguous(dblk.ptr, {T, H}, DType::BF16);
+  auto vinj = TensorView::make_contiguous(dinj.ptr, {T, HC}, DType::FP32);
+  CHECK_OK(kernels::ops::hc_pre_mix_bf16(vh, hc, vblk, vinj, 1e-6f, ws.ptr, ws.count, cs));
+  CHECK_OK(strm.synchronize());
+  assert_cos("HC-4 Pre-Mix Prefill Fused block_in (T=16, H=2048)", from_bf16_vec(dblk.copy_to()), ref_blk, 0.9998);
+  assert_cos("HC-4 Pre-Mix Prefill Fused inject_w (T=16, H=2048)", dinj.copy_to(), ref_inj, 0.9999);
+
+  // Full Qwen4 shape timing: T=2048, HC=4, H=2048, R=256 (x80 calls per 2048 chunk!)
+  {
+    const int32_t TB = 2048, HB = 2048, CB = 8192, RB = 256;
+    DevBuf<uint16_t> bh(static_cast<size_t>(TB) * CB), bnw(CB), binjw(static_cast<size_t>(4) * CB);
+    DevBuf<uint16_t> bblk(static_cast<size_t>(TB) * HB);
+    DevBuf<float> binj(static_cast<size_t>(TB) * 4);
+    DevBuf<int8_t> bqd(static_cast<size_t>(RB) * CB), bqu(static_cast<size_t>(CB) * RB);
+    DevBuf<uint16_t> bsd(static_cast<size_t>(RB) * (CB / 128)), bsu(static_cast<size_t>(CB) * (RB / 128));
+    bh.copy_from_zero(); bnw.copy_from_zero(); binjw.copy_from_zero();
+    bqd.copy_from_zero(); bqu.copy_from_zero(); bsd.copy_from_zero(); bsu.copy_from_zero();
+    HyperConnectionDesc hcb;
+    hcb.hc_count = 4; hcb.hidden_size = HB; hcb.hc_lowrank = RB;
+    hcb.hc_norm = TensorView::make_contiguous(bnw.ptr, {CB}, DType::BF16);
+    hcb.block_inject_weight = TensorView::make_contiguous(binjw.ptr, {4, CB}, DType::BF16);
+    hcb.input_mix_down = QuantLinearDesc{QuantScheme::W8A16_G128, CB, RB, 128,
+                                         TensorView::make_contiguous(bqd.ptr, {RB, CB}, DType::INT8),
+                                         TensorView::make_contiguous(bsd.ptr, {RB, CB / 128}, DType::FP16), {}, {}, {}};
+    hcb.input_mix_up = QuantLinearDesc{QuantScheme::W8A16_G128, RB, CB, 128,
+                                       TensorView::make_contiguous(bqu.ptr, {CB, RB}, DType::INT8),
+                                       TensorView::make_contiguous(bsu.ptr, {CB, RB / 128}, DType::FP16), {}, {}, {}};
+    auto vbh = TensorView::make_contiguous(bh.ptr, {TB, CB}, DType::BF16);
+    auto vbblk = TensorView::make_contiguous(bblk.ptr, {TB, HB}, DType::BF16);
+    auto vbinj = TensorView::make_contiguous(binj.ptr, {TB, 4}, DType::FP32);
+    for (int i = 0; i < 3; ++i) CHECK_OK(kernels::ops::hc_pre_mix_bf16(vbh, hcb, vbblk, vbinj, 1e-6f, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+    CHECK_OK(e0.record(strm));
+    for (int i = 0; i < 16; ++i) CHECK_OK(kernels::ops::hc_pre_mix_bf16(vbh, hcb, vbblk, vbinj, 1e-6f, ws.ptr, ws.count, cs));
+    CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+    double ms = CudaEvent::elapsed_ms(e0, e1) / 16.0;
+    std::printf("  [BENCH]  HC-4 Pre-Mix W8 (T=2048, C=8192): %.3f ms/call (x80 = %.1f ms/chunk)\n", ms, ms * 80.0);
+  }
+}
+
+// 3. Marlin MoE Prefill Grouped BM=64 Parity + Bit-Exact Determinism + Speed
+void test_moe_prefill_bm64(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 3. Marlin MoE Prefill Grouped BM=64 ===\n");
+  void* cs = strm.native_handle();
+  const int32_t H = 256, I = 128, g = 128, E_local = 8, E_start = 128, top_k = 4, M = 96;
+  const size_t gu_q_s = size_t(H / 16) * (2 * I * 2);
+  const size_t gu_s_s = size_t(H / g) * (2 * I);
+  const size_t dn_q_s = size_t(I / 16) * (H * 2);
+  const size_t dn_s_s = size_t(I / g) * H;
+  std::vector<uint32_t> gu_qw(E_local * gu_q_s), dn_qw(E_local * dn_q_s);
+  std::vector<uint16_t> gu_sc(E_local * gu_s_s), dn_sc(E_local * dn_s_s);
+  std::vector<std::vector<float>> gu_deq(E_local), dn_deq(E_local);
+  for (int e = 0; e < E_local; ++e) {
+    std::vector<uint32_t> qw; std::vector<uint16_t> sc;
+    pack_marlin_w4_host(rand_vec(size_t(2 * I) * H, 300 + e, 0.06f), 2 * I, H, g, qw, sc, gu_deq[e]);
+    std::memcpy(gu_qw.data() + e * gu_q_s, qw.data(), gu_q_s * 4);
+    std::memcpy(gu_sc.data() + e * gu_s_s, sc.data(), gu_s_s * 2);
+    pack_marlin_w4_host(rand_vec(size_t(H) * I, 400 + e, 0.06f), H, I, g, qw, sc, dn_deq[e]);
+    std::memcpy(dn_qw.data() + e * dn_q_s, qw.data(), dn_q_s * 4);
+    std::memcpy(dn_sc.data() + e * dn_s_s, sc.data(), dn_s_s * 2);
+  }
+  auto x16 = to_bf16_vec(rand_vec(size_t(M) * H, 500, 0.3f));
+  std::vector<int32_t> ids(M * top_k);
+  std::vector<float> wts(M * top_k);
+  for (int m = 0; m < M; ++m) {
+    ids[m * top_k + 0] = E_start + (m % E_local);
+    ids[m * top_k + 1] = E_start + ((m * 3 + 1) % E_local);
+    ids[m * top_k + 2] = 7;  // remote
+    ids[m * top_k + 3] = E_start + (m % 2);  // forces >64 rows on experts 0 & 1!
+    wts[m * top_k + 0] = 0.4f; wts[m * top_k + 1] = 0.25f;
+    wts[m * top_k + 2] = 0.15f; wts[m * top_k + 3] = 0.2f;
+  }
+  std::vector<float> ref(static_cast<size_t>(M) * H, 0.0f);
+  for (int m = 0; m < M; ++m) {
+    for (int s = 0; s < top_k; ++s) {
+      int le = ids[m * top_k + s] - E_start;
+      if (le < 0 || le >= E_local) continue;
+      float rw = wts[m * top_k + s];
+      std::vector<float> act(I);
+      for (int i = 0; i < I; ++i) {
+        double ga = 0.0, ua = 0.0;
+        for (int k = 0; k < H; ++k) {
+          float xv = bf16_bits_to_f32(x16[m * H + k]);
+          ga += xv * gu_deq[le][size_t(i) * H + k];
+          ua += xv * gu_deq[le][size_t(I + i) * H + k];
+        }
+        float gf = static_cast<float>(ga), uf = static_cast<float>(ua);
+        act[i] = (gf / (1.0f + std::exp(-gf))) * uf;
+      }
+      for (int d = 0; d < H; ++d) {
+        double da = 0.0;
+        for (int i = 0; i < I; ++i) da += act[i] * dn_deq[le][size_t(d) * I + i];
+        ref[m * H + d] += static_cast<float>(da) * rw;
+      }
+    }
+  }
+
+  DevBuf<uint32_t> dguq(gu_qw.size()), ddnq(dn_qw.size());
+  DevBuf<uint16_t> dgus(gu_sc.size()), ddns(dn_sc.size());
+  dguq.copy_from(gu_qw); ddnq.copy_from(dn_qw); dgus.copy_from(gu_sc); ddns.copy_from(dn_sc);
+  MarlinMoeLayerWeights mw;
+  mw.expert_start = E_start; mw.num_local_experts = E_local; mw.num_total_experts = 256;
+  mw.hidden_size = H; mw.moe_intermediate_size = I;
+  mw.gate_up_qweight = TensorView::make_contiguous(dguq.ptr, {E_local, H / 16, 2 * I * 2}, DType::UINT32);
+  mw.gate_up_scales = TensorView::make_contiguous(dgus.ptr, {E_local, H / g, 2 * I}, DType::FP16);
+  mw.down_qweight = TensorView::make_contiguous(ddnq.ptr, {E_local, I / 16, H * 2}, DType::UINT32);
+  mw.down_scales = TensorView::make_contiguous(ddns.ptr, {E_local, I / g, H}, DType::FP16);
+
+  DevBuf<uint16_t> dx(x16.size()), dout1(static_cast<size_t>(M) * H), dout2(static_cast<size_t>(M) * H);
+  DevBuf<int32_t> dids(ids.size()); DevBuf<float> dwts(wts.size());
+  dx.copy_from(x16); dids.copy_from(ids); dwts.copy_from(wts);
+  auto vx = TensorView::make_contiguous(dx.ptr, {M, H}, DType::BF16);
+  auto vids = TensorView::make_contiguous(dids.ptr, {M, top_k}, DType::INT32);
+  auto vwts = TensorView::make_contiguous(dwts.ptr, {M, top_k}, DType::FP32);
+  auto vo1 = TensorView::make_contiguous(dout1.ptr, {M, H}, DType::BF16);
+  auto vo2 = TensorView::make_contiguous(dout2.ptr, {M, H}, DType::BF16);
+
+  for (bool fp16 : {false, true}) {
+    CHECK_OK(kernels::moe::marlin_moe_prefill_grouped(vx, mw, vids, vwts, vo1, fp16, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::moe::marlin_moe_prefill_grouped(vx, mw, vids, vwts, vo2, fp16, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    auto r1 = dout1.copy_to();
+    auto r2 = dout2.copy_to();
+    assert_cos(fp16 ? "MoE Prefill BM64 (M=96, >64 rows, FP16-acc)"
+                    : "MoE Prefill BM64 (M=96, >64 rows, FP32-acc)",
+               from_bf16_vec(r1), ref, 0.9995);
+    if (r1 != r2) {
+      std::fprintf(stderr, "FATAL: MoE Prefill BM64 non-deterministic (fp16=%d)!\n", int(fp16));
+      std::exit(1);
+    }
+    std::printf("  [DET]    MoE Prefill BM64 (fp16=%d) bit-exact repeat PASS\n", int(fp16));
+  }
+}
+
+// 4. DeltaNet Chunkwise Prefill Fused TF32 Scan Parity & Speed
+void test_deltanet_prefill_scan(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 4. DeltaNet Chunkwise Prefill Fused TF32 Scan ===\n");
+  void* cs = strm.native_handle();
+  kernels::deltanet::DeltaNetParams dp;
+  dp.num_k_heads_local = 8; dp.num_v_heads_local = 16;
+  dp.key_head_dim = 128; dp.val_head_dim = 128; dp.conv_kernel_size = 4; dp.eps = 1e-6f;
+  const int32_t L = 195;  // crosses 3 chunks + partial tail + >128 tiled conv1d!
+  const int32_t conv_dim = (2 * dp.num_k_heads_local + dp.num_v_heads_local) * 128;
+  auto qkv16 = to_bf16_vec(rand_vec(size_t(L) * conv_dim, 601, 0.25f));
+  auto z16 = to_bf16_vec(rand_vec(size_t(L) * dp.num_v_heads_local * 128, 602, 0.25f));
+  auto cw16 = to_bf16_vec(rand_vec(size_t(conv_dim) * 4, 603, 0.2f));
+  auto a16 = to_bf16_vec(rand_vec(size_t(L) * dp.num_v_heads_local, 604, 0.2f));
+  auto b16 = to_bf16_vec(rand_vec(size_t(L) * dp.num_v_heads_local, 605, 0.2f));
+  auto alog = rand_vec(dp.num_v_heads_local, 606, 0.1f);
+  auto dtb = rand_vec(dp.num_v_heads_local, 607, 0.1f);
+  auto nw = rand_vec(128, 608, 0.1f);
+  for (auto& v : nw) v += 1.0f;
+
+  DevBuf<uint16_t> dqkv(qkv16.size()), dz(z16.size()), dcw(cw16.size()), da(a16.size()), db(b16.size());
+  DevBuf<float> dalog(alog.size()), ddtb(dtb.size()), dnw(nw.size());
+  dqkv.copy_from(qkv16); dz.copy_from(z16); dcw.copy_from(cw16); da.copy_from(a16); db.copy_from(b16);
+  dalog.copy_from(alog); ddtb.copy_from(dtb); dnw.copy_from(nw);
+
+  DevBuf<float> s_ref(size_t(dp.num_v_heads_local) * 128 * 128); s_ref.copy_from_zero();
+  DevBuf<uint16_t> c_ref(size_t(conv_dim) * 3); c_ref.copy_from_zero();
+  DevBuf<uint16_t> o_ref(size_t(L) * dp.num_v_heads_local * 128);
+
+  DevBuf<float> s_chk(size_t(dp.num_v_heads_local) * 128 * 128); s_chk.copy_from_zero();
+  DevBuf<uint16_t> c_chk(size_t(conv_dim) * 3); c_chk.copy_from_zero();
+  DevBuf<uint16_t> o_chk(size_t(L) * dp.num_v_heads_local * 128);
+
+  auto vqkv = TensorView::make_contiguous(dqkv.ptr, {1, L, conv_dim}, DType::BF16);
+  auto vz = TensorView::make_contiguous(dz.ptr, {1, L, dp.num_v_heads_local * 128}, DType::BF16);
+  auto vcw = TensorView::make_contiguous(dcw.ptr, {conv_dim, 4}, DType::BF16);
+  auto va = TensorView::make_contiguous(da.ptr, {1, L, dp.num_v_heads_local}, DType::BF16);
+  auto vb = TensorView::make_contiguous(db.ptr, {1, L, dp.num_v_heads_local}, DType::BF16);
+  auto valog = TensorView::make_contiguous(dalog.ptr, {dp.num_v_heads_local}, DType::FP32);
+  auto vdtb = TensorView::make_contiguous(ddtb.ptr, {dp.num_v_heads_local}, DType::FP32);
+  auto vnw = TensorView::make_contiguous(dnw.ptr, {128}, DType::FP32);
+
+  kernels::deltanet::DeltaNetLayerState st_ref{
+      TensorView::make_contiguous(s_ref.ptr, {1, dp.num_v_heads_local, 128, 128}, DType::FP32),
+      TensorView::make_contiguous(c_ref.ptr, {1, conv_dim, 3}, DType::BF16)};
+  auto vo_ref = TensorView::make_contiguous(o_ref.ptr, {1, L, dp.num_v_heads_local, 128}, DType::BF16);
+  CHECK_OK(kernels::deltanet::deltanet_decode_step(vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_ref, vo_ref, dp, cs));
+
+  kernels::deltanet::DeltaNetLayerState st_chk{
+      TensorView::make_contiguous(s_chk.ptr, {1, dp.num_v_heads_local, 128, 128}, DType::FP32),
+      TensorView::make_contiguous(c_chk.ptr, {1, conv_dim, 3}, DType::BF16)};
+  auto vo_chk = TensorView::make_contiguous(o_chk.ptr, {1, L, dp.num_v_heads_local, 128}, DType::BF16);
+  CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+      vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_chk, vo_chk, dp, ws.ptr, ws.count, cs));
+  CHECK_OK(strm.synchronize());
+
+  assert_cos("DeltaNet Chunkwise TF32 Scan out (L=195)", from_bf16_vec(o_chk.copy_to()),
+             from_bf16_vec(o_ref.copy_to()), 0.9998);
+  assert_cos("DeltaNet Chunkwise TF32 Scan state (L=195)", s_chk.copy_to(), s_ref.copy_to(), 0.9998);
+  if (c_chk.copy_to() != c_ref.copy_to()) {
+    std::fprintf(stderr, "FATAL: DeltaNet conv_state mismatch!\n");
+    std::exit(1);
+  }
+
+  // Timing at L=2048
+  const int32_t LB = 2048;
+  DevBuf<uint16_t> bqkv(size_t(LB) * conv_dim), bz(size_t(LB) * 16 * 128), ba(size_t(LB) * 16), bb(size_t(LB) * 16);
+  DevBuf<uint16_t> bout(size_t(LB) * 16 * 128);
+  bqkv.copy_from_zero(); bz.copy_from_zero(); ba.copy_from_zero(); bb.copy_from_zero();
+  auto vbqkv = TensorView::make_contiguous(bqkv.ptr, {1, LB, conv_dim}, DType::BF16);
+  auto vbz = TensorView::make_contiguous(bz.ptr, {1, LB, 16 * 128}, DType::BF16);
+  auto vba = TensorView::make_contiguous(ba.ptr, {1, LB, 16}, DType::BF16);
+  auto vbb = TensorView::make_contiguous(bb.ptr, {1, LB, 16}, DType::BF16);
+  auto vbout = TensorView::make_contiguous(bout.ptr, {1, LB, 16, 128}, DType::BF16);
+  for (int i = 0; i < 3; ++i) {
+    CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+        vbqkv, vbz, vcw, vba, vbb, valog, vdtb, vnw, st_chk, vbout, dp, ws.ptr, ws.count, cs));
+  }
+  CHECK_OK(strm.synchronize());
+  CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+  CHECK_OK(e0.record(strm));
+  for (int i = 0; i < 10; ++i) {
+    CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+        vbqkv, vbz, vcw, vba, vbb, valog, vdtb, vnw, st_chk, vbout, dp, ws.ptr, ws.count, cs));
+  }
+  CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+  double ms = CudaEvent::elapsed_ms(e0, e1) / 10.0;
+  std::printf("  [BENCH]  DeltaNet Chunkwise Scan (L=2048): %.3f ms/layer (x30 = %.1f ms/chunk)\n", ms, ms * 30.0);
+}
+
+// 5. Dual-GPU Symmetric FP8-E4M3 Prefill AllReduce + HC-4 Inject Parity & Bit-Exact GPU0==GPU1
+void test_fp8_prefill_allreduce() {
+  std::printf("\n=== 5. Dual-GPU Symmetric FP8 Prefill AllReduce + HC-4 Inject ===\n");
+  int dev_count = 0;
+  CHECK_CUDA(cudaGetDeviceCount(&dev_count));
+  if (dev_count < 2) {
+    std::printf("  [SKIP] Only %d GPU available\n", dev_count);
+    return;
+  }
+  comm::DualGpuComm comm;
+  CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
+  CudaStream s0, s1;
+  CHECK_OK(s0.create(0));
+  CHECK_OK(s1.create(1));
+
+  const int32_t T = 2048, H = 2048, HC = 4;
+  auto p0_f = rand_vec(size_t(T) * H, 701, 0.5f);
+  auto p1_f = rand_vec(size_t(T) * H, 702, 0.5f);
+  auto hc_f = rand_vec(size_t(T) * HC * H, 703, 0.5f);
+  auto inj_f = rand_vec(size_t(T) * HC, 704, 0.5f);
+  auto p0_b = to_bf16_vec(p0_f), p1_b = to_bf16_vec(p1_f), hc_b = to_bf16_vec(hc_f);
+
+  DevBuf<uint16_t> dp0(p0_b.size(), 0), dp1(p1_b.size(), 1);
+  DevBuf<uint16_t> dhc0(hc_b.size(), 0), dhc1(hc_b.size(), 1);
+  DevBuf<float> dinj0(inj_f.size(), 0), dinj1(inj_f.size(), 1);
+  dp0.copy_from(p0_b); dp1.copy_from(p1_b);
+  dhc0.copy_from(hc_b); dhc1.copy_from(hc_b);
+  dinj0.copy_from(inj_f); dinj1.copy_from(inj_f);
+
+  std::thread t0([&] {
+    CHECK_CUDA(cudaSetDevice(0));
+    CHECK_OK(comm.all_reduce_hc_inject_bf16(0, dp0.ptr, dinj0.ptr, dhc0.ptr, T, H, HC, s0.native_handle()));
+    CHECK_OK(s0.synchronize());
+  });
+  std::thread t1([&] {
+    CHECK_CUDA(cudaSetDevice(1));
+    CHECK_OK(comm.all_reduce_hc_inject_bf16(1, dp1.ptr, dinj1.ptr, dhc1.ptr, T, H, HC, s1.native_handle()));
+    CHECK_OK(s1.synchronize());
+  });
+  t0.join(); t1.join();
+
+  auto out0 = dhc0.copy_to();
+  auto out1 = dhc1.copy_to();
+  if (out0 != out1) {
+    std::fprintf(stderr, "FATAL: Dual-GPU FP8 AllReduce GPU0 != GPU1 bit-exact divergence!\n");
+    std::exit(1);
+  }
+  std::printf("  [DET]    Dual-GPU FP8 AllReduce GPU0 == GPU1 bit-exact PASS (T=2048, 16M elems)\n");
+
+  // Reference check on first 64 tokens
+  std::vector<float> ref(size_t(64) * HC * H), got(size_t(64) * HC * H);
+  for (int t = 0; t < 64; ++t) {
+    for (int s = 0; s < HC; ++s) {
+      float iw = inj_f[t * HC + s];
+      for (int d = 0; d < H; ++d) {
+        size_t idx = (size_t(t) * HC + s) * H + d;
+        float sum = bf16_bits_to_f32(p0_b[t * H + d]) + bf16_bits_to_f32(p1_b[t * H + d]);
+        ref[idx] = bf16_bits_to_f32(hc_b[idx]) + iw * bf16_bits_to_f32(f32_to_bf16_bits(sum));
+        got[idx] = bf16_bits_to_f32(out0[idx]);
+      }
+    }
+  }
+  assert_cos("FP8 Prefill AllReduce + HC-4 Inject (T=2048)", got, ref, 0.999);
+
+  // Latency benchmark (8 MB BF16 -> 4.06 MB FP8 over PCIe PHB)
+  CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+  for (int i = 0; i < 5; ++i) {
+    std::thread a([&] { CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(comm.all_reduce_hc_inject_bf16(0, dp0.ptr, dinj0.ptr, dhc0.ptr, T, H, HC, s0.native_handle())); });
+    std::thread b([&] { CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(comm.all_reduce_hc_inject_bf16(1, dp1.ptr, dinj1.ptr, dhc1.ptr, T, H, HC, s1.native_handle())); });
+    a.join(); b.join();
+  }
+  CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+  CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(e0.record(s0));
+  for (int i = 0; i < 40; ++i) {
+    std::thread a([&] { CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(comm.all_reduce_hc_inject_bf16(0, dp0.ptr, dinj0.ptr, dhc0.ptr, T, H, HC, s0.native_handle())); });
+    std::thread b([&] { CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(comm.all_reduce_hc_inject_bf16(1, dp1.ptr, dinj1.ptr, dhc1.ptr, T, H, HC, s1.native_handle())); });
+    a.join(); b.join();
+  }
+  CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(e1.record(s0));
+  CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+  double ms = CudaEvent::elapsed_ms(e0, e1) / 40.0;
+  std::printf("  [BENCH]  FP8 Prefill AllReduce+HC4 (T=2048, 8MB->4MB): %.3f ms/call (x80 = %.1f ms/chunk)\n",
+              ms, ms * 80.0);
+}
+
+// 6. QSA Dense & Sparse Tensor-Core Prefill Attention Parity (BF16/FP8/FP4) + Speed
+void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 6. QSA Dense & Sparse Tensor-Core Prefill Attention ===\n");
+  void* cs = strm.native_handle();
+  const int32_t Hq = 8, Hkv = 1, D = 256, blk_sz = 4;
+  const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+  // 6a. Dense Prefill with Prefix (start_pos = 19, chunk_len = 67 -> total S = 86, tests unaligned tail!)
+  {
+    const int32_t start_pos = 19, chunk_len = 67, S = start_pos + chunk_len;
+    const int32_t max_blk = 64;
+    auto q_chk = to_bf16_vec(rand_vec(size_t(chunk_len) * Hq * D, 801, 0.25f));
+    auto g_chk = to_bf16_vec(rand_vec(size_t(chunk_len) * Hq * D, 802, 0.5f));
+    auto k_all = to_bf16_vec(rand_vec(size_t(S) * Hkv * D, 803, 0.25f));
+    auto v_all = to_bf16_vec(rand_vec(size_t(S) * Hkv * D, 804, 0.25f));
+
+    std::vector<float> ref(size_t(chunk_len) * Hq * D, 0.0f);
+    for (int qi = 0; qi < chunk_len; ++qi) {
+      int q_pos = start_pos + qi;
+      for (int h = 0; h < Hq; ++h) {
+        std::vector<float> logits(q_pos + 1);
+        float mx = -1e30f;
+        for (int t = 0; t <= q_pos; ++t) {
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(bf16_bits_to_f32(q_chk[(qi * Hq + h) * D + d])) *
+                   bf16_bits_to_f32(k_all[t * D + d]);
+          }
+          logits[t] = static_cast<float>(dot) * scale;
+          mx = std::max(mx, logits[t]);
+        }
+        double sum = 0.0;
+        for (int t = 0; t <= q_pos; ++t) { logits[t] = std::exp(logits[t] - mx); sum += logits[t]; }
+        for (int d = 0; d < D; ++d) {
+          double acc = 0.0;
+          for (int t = 0; t <= q_pos; ++t) acc += (logits[t] / sum) * bf16_bits_to_f32(v_all[t * D + d]);
+          float gate = 1.0f / (1.0f + std::exp(-bf16_bits_to_f32(g_chk[(qi * Hq + h) * D + d])));
+          ref[(qi * Hq + h) * D + d] = static_cast<float>(acc) * gate;
+        }
+      }
+    }
+
+    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram}) {
+      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+      const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
+      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * d_packed), vp(max_blk * Hkv * blk_sz * d_packed);
+      DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz * sc_per_tok), vs(max_blk * Hkv * blk_sz * sc_per_tok);
+      std::vector<int32_t> bt(max_blk);
+      for (int i = 0; i < max_blk; ++i) bt[i] = i;
+      DevBuf<int32_t> dbt(max_blk); dbt.copy_from(bt);
+
+      kernels::qsa::QsaLayerCacheView cache;
+      cache.kv_mode = mode; cache.seq_len = S; cache.max_blocks = max_blk;
+      cache.block_size = blk_sz; cache.top_k_blocks = 512;
+      cache.num_kv_heads_local = Hkv; cache.head_dim = D;
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
+      cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
+      cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
+
+      DevBuf<uint16_t> dk_all(k_all.size()), dv_all(v_all.size());
+      dk_all.copy_from(k_all); dv_all.copy_from(v_all);
+      TensorView empty;
+      auto vk_all = TensorView::make_contiguous(dk_all.ptr, {S, Hkv, D}, DType::BF16);
+      auto vv_all = TensorView::make_contiguous(dv_all.ptr, {S, Hkv, D}, DType::BF16);
+      CHECK_OK(kernels::qsa::qsa_kv_append(vk_all, vv_all, empty, cache, 0, cs));
+
+      DevBuf<uint16_t> dq(q_chk.size()), dg(g_chk.size()), dout(q_chk.size());
+      dq.copy_from(q_chk); dg.copy_from(g_chk);
+      auto vq = TensorView::make_contiguous(dq.ptr, {chunk_len, Hq, D}, DType::BF16);
+      auto vg = TensorView::make_contiguous(dg.ptr, {chunk_len, Hq, D}, DType::BF16);
+      auto vk_c = TensorView::make_contiguous(dk_all.ptr + size_t(start_pos) * Hkv * D, {chunk_len, Hkv, D}, DType::BF16);
+      auto vv_c = TensorView::make_contiguous(dv_all.ptr + size_t(start_pos) * Hkv * D, {chunk_len, Hkv, D}, DType::BF16);
+      auto vo = TensorView::make_contiguous(dout.ptr, {chunk_len, Hq, D}, DType::BF16);
+
+      CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk_c, vv_c, cache, empty, start_pos, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      char label[64];
+      std::snprintf(label, sizeof(label), "QSA Dense TC Prefill (%s, prefix=19+67)", kv_mode_name(mode));
+      assert_cos(label, from_bf16_vec(dout.copy_to()), ref, (mode == KvMode::Fp4Vram) ? 0.992 : 0.9995);
+    }
+  }
+
+  // 6b. Sparse Tensor-Core Prefill (>2K ctx: start_pos=2101, chunk_len=32, K_sel=512 -> tests MMA sparse kernel + tail!)
+  {
+    const int32_t start_pos = 2101, chunk_len = 32, S = start_pos + chunk_len;
+    const int32_t max_blk = 600, K_sel = 512;
+    auto q_chk = to_bf16_vec(rand_vec(size_t(chunk_len) * Hq * D, 811, 0.25f));
+    auto g_chk = to_bf16_vec(rand_vec(size_t(chunk_len) * Hq * D, 812, 0.5f));
+    auto k_all = to_bf16_vec(rand_vec(size_t(S) * Hkv * D, 813, 0.25f));
+    auto v_all = to_bf16_vec(rand_vec(size_t(S) * Hkv * D, 814, 0.25f));
+
+    // Select 64 blocks (256 tokens) + remaining -1 for fast exact CPU verification while forcing sparse path (>K_sel blocks!)
+    std::vector<int32_t> sel(size_t(chunk_len) * K_sel, -1);
+    for (int qi = 0; qi < chunk_len; ++qi) {
+      for (int s = 0; s < 64; ++s) sel[size_t(qi) * K_sel + s] = s * 7 + (qi & 3);
+    }
+
+    // Exact CPU reference for qi = chunk_len - 1 (q_pos = 2132 -> complete_blks = 533, tail = 1!)
+    std::vector<float> ref_last(Hq * D, 0.0f);
+    {
+      const int qi = chunk_len - 1;
+      const int q_pos = start_pos + qi;
+      const int complete_blks = (q_pos + 1) / blk_sz;
+      const int tail_start = complete_blks * blk_sz;
+      std::vector<int> attended;
+      for (int s = 0; s < 64; ++s) {
+        int b = sel[size_t(qi) * K_sel + s];
+        for (int o = 0; o < blk_sz; ++o) attended.push_back(b * blk_sz + o);
+      }
+      for (int t = tail_start; t <= q_pos; ++t) attended.push_back(t);
+      for (int h = 0; h < Hq; ++h) {
+        std::vector<float> logits(attended.size());
+        float mx = -1e30f;
+        for (size_t i = 0; i < attended.size(); ++i) {
+          int t = attended[i];
+          double dot = 0.0;
+          for (int d = 0; d < D; ++d) {
+            dot += double(bf16_bits_to_f32(q_chk[(qi * Hq + h) * D + d])) *
+                   bf16_bits_to_f32(k_all[t * D + d]);
+          }
+          logits[i] = static_cast<float>(dot) * scale;
+          mx = std::max(mx, logits[i]);
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < attended.size(); ++i) { logits[i] = std::exp(logits[i] - mx); sum += logits[i]; }
+        for (int d = 0; d < D; ++d) {
+          double acc = 0.0;
+          for (size_t i = 0; i < attended.size(); ++i) acc += (logits[i] / sum) * bf16_bits_to_f32(v_all[attended[i] * D + d]);
+          float gate = 1.0f / (1.0f + std::exp(-bf16_bits_to_f32(g_chk[(qi * Hq + h) * D + d])));
+          ref_last[h * D + d] = static_cast<float>(acc) * gate;
+        }
+      }
+    }
+
+    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram}) {
+      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+      const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
+      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * d_packed), vp(max_blk * Hkv * blk_sz * d_packed);
+      DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz * sc_per_tok), vs(max_blk * Hkv * blk_sz * sc_per_tok);
+      std::vector<int32_t> bt(max_blk);
+      for (int i = 0; i < max_blk; ++i) bt[i] = i;
+      DevBuf<int32_t> dbt(max_blk); dbt.copy_from(bt);
+
+      kernels::qsa::QsaLayerCacheView cache;
+      cache.kv_mode = mode; cache.seq_len = S; cache.max_blocks = max_blk;
+      cache.block_size = blk_sz; cache.top_k_blocks = K_sel;
+      cache.num_kv_heads_local = Hkv; cache.head_dim = D;
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
+      cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
+      cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
+
+      DevBuf<uint16_t> dk_all(k_all.size()), dv_all(v_all.size());
+      dk_all.copy_from(k_all); dv_all.copy_from(v_all);
+      TensorView empty;
+      CHECK_OK(kernels::qsa::qsa_kv_append(
+          TensorView::make_contiguous(dk_all.ptr, {S, Hkv, D}, DType::BF16),
+          TensorView::make_contiguous(dv_all.ptr, {S, Hkv, D}, DType::BF16), empty, cache, 0, cs));
+
+      DevBuf<uint16_t> dq(q_chk.size()), dg(g_chk.size()), dout(q_chk.size());
+      DevBuf<int32_t> dsel(sel.size());
+      dq.copy_from(q_chk); dg.copy_from(g_chk); dsel.copy_from(sel);
+      auto vq = TensorView::make_contiguous(dq.ptr, {chunk_len, Hq, D}, DType::BF16);
+      auto vg = TensorView::make_contiguous(dg.ptr, {chunk_len, Hq, D}, DType::BF16);
+      auto vk_c = TensorView::make_contiguous(dk_all.ptr + size_t(start_pos) * Hkv * D, {chunk_len, Hkv, D}, DType::BF16);
+      auto vv_c = TensorView::make_contiguous(dv_all.ptr + size_t(start_pos) * Hkv * D, {chunk_len, Hkv, D}, DType::BF16);
+      auto vsel = TensorView::make_contiguous(dsel.ptr, {chunk_len, K_sel}, DType::INT32);
+      auto vo = TensorView::make_contiguous(dout.ptr, {chunk_len, Hq, D}, DType::BF16);
+
+      CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk_c, vv_c, cache, vsel, start_pos, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      auto got_all = from_bf16_vec(dout.copy_to());
+      std::vector<float> got_last(got_all.begin() + size_t(chunk_len - 1) * Hq * D, got_all.end());
+      char label[64];
+      std::snprintf(label, sizeof(label), "QSA Sparse MMA TC Prefill (%s, >2K)", kv_mode_name(mode));
+      assert_cos(label, got_last, ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+    }
+  }
+
+  // 6c. QSA Prefill Speed Benchmarks (2K Dense + 32K Sparse FP8/FP4, chunk_len = 2048, x10 layers!)
+  {
+    const int32_t CL = 2048, K_sel = 512, max_blk = 2048;
+    DevBuf<uint16_t> dq(size_t(CL) * Hq * D), dg(size_t(CL) * Hq * D), dout(size_t(CL) * Hq * D);
+    DevBuf<uint16_t> dk(size_t(CL) * Hkv * D), dv(size_t(CL) * Hkv * D);
+    dq.copy_from_zero(); dg.copy_from_zero(); dk.copy_from_zero(); dv.copy_from_zero();
+    auto vq = TensorView::make_contiguous(dq.ptr, {CL, Hq, D}, DType::BF16);
+    auto vg = TensorView::make_contiguous(dg.ptr, {CL, Hq, D}, DType::BF16);
+    auto vk = TensorView::make_contiguous(dk.ptr, {CL, Hkv, D}, DType::BF16);
+    auto vv = TensorView::make_contiguous(dv.ptr, {CL, Hkv, D}, DType::BF16);
+    auto vo = TensorView::make_contiguous(dout.ptr, {CL, Hq, D}, DType::BF16);
+
+    // Dense 2K benchmark
+    {
+      kernels::qsa::QsaLayerCacheView cache;
+      cache.kv_mode = KvMode::Fp8Vram; cache.seq_len = CL; cache.max_blocks = max_blk;
+      cache.block_size = 4; cache.top_k_blocks = K_sel; cache.num_kv_heads_local = Hkv; cache.head_dim = D;
+      TensorView empty;
+      for (int i = 0; i < 3; ++i)
+        CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk, vv, cache, empty, 0, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+      CHECK_OK(e0.record(strm));
+      for (int i = 0; i < 10; ++i)
+        CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk, vv, cache, empty, 0, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+      double ms = CudaEvent::elapsed_ms(e0, e1) / 10.0;
+      std::printf("  [BENCH]  QSA Dense TC Prefill (2K chunk): %.3f ms/layer (x10 = %.1f ms/chunk)\n", ms, ms * 10.0);
+    }
+
+    // Sparse >2K benchmark (FP8 & FP4, 512 selected blocks = 2048 KV toks per query)
+    std::vector<int32_t> bt(max_blk), sel(size_t(CL) * K_sel);
+    for (int i = 0; i < max_blk; ++i) bt[i] = i % 1024;
+    for (int q = 0; q < CL; ++q) for (int s = 0; s < K_sel; ++s) sel[size_t(q) * K_sel + s] = s;
+    DevBuf<int32_t> dbt(max_blk), dsel(sel.size());
+    dbt.copy_from(bt); dsel.copy_from(sel);
+    auto vsel = TensorView::make_contiguous(dsel.ptr, {CL, K_sel}, DType::INT32);
+
+    for (KvMode mode : {KvMode::Fp8Vram, KvMode::Fp4Vram}) {
+      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : D;
+      const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
+      DevBuf<uint8_t> kp(1024 * Hkv * 4 * d_packed), vp(1024 * Hkv * 4 * d_packed);
+      DevBuf<uint16_t> ks(1024 * Hkv * 4 * sc_per_tok), vs(1024 * Hkv * 4 * sc_per_tok);
+      kp.copy_from_zero(); vp.copy_from_zero(); ks.copy_from_zero(); vs.copy_from_zero();
+      kernels::qsa::QsaLayerCacheView cache;
+      cache.kv_mode = mode; cache.seq_len = 8192; cache.max_blocks = max_blk;
+      cache.block_size = 4; cache.top_k_blocks = K_sel; cache.num_kv_heads_local = Hkv; cache.head_dim = D;
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {1024, Hkv, 4, d_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {1024, Hkv, 4, d_packed}, DType::UINT8);
+      cache.k_scales = TensorView::make_contiguous(ks.ptr, {1024, Hkv, 4, sc_per_tok}, DType::FP16);
+      cache.v_scales = TensorView::make_contiguous(vs.ptr, {1024, Hkv, 4, sc_per_tok}, DType::FP16);
+      cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
+      for (int i = 0; i < 2; ++i)
+        CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk, vv, cache, vsel, 6144, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      CudaEvent e0, e1; CHECK_OK(e0.create(0)); CHECK_OK(e1.create(0));
+      CHECK_OK(e0.record(strm));
+      for (int i = 0; i < 5; ++i)
+        CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk, vv, cache, vsel, 6144, vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+      double ms = CudaEvent::elapsed_ms(e0, e1) / 5.0;
+      std::printf("  [BENCH]  QSA Sparse MMA TC Prefill (%s, 2K Q x Top512): %.3f ms/layer (x10 = %.1f ms/chunk)\n",
+                  kv_mode_name(mode), ms, ms * 10.0);
+    }
+  }
+}
+
+}  // namespace
+
+int main() {
+  std::printf("=== AIT Prefill-Turbo Kernel Parity & Perf Suite ===\n");
+  CudaStream strm;
+  CHECK_OK(strm.create(0));
+  DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+
+  test_prefill_tc_linear(ws, strm);
+  test_hc4_prefill(ws, strm);
+  test_moe_prefill_bm64(ws, strm);
+  test_deltanet_prefill_scan(ws, strm);
+  test_fp8_prefill_allreduce();
+  test_qsa_prefill_tc(ws, strm);
+
+  std::printf("\nALL PREFILL PERF & PARITY CHECKS PASSED!\n");
+  return 0;
+}
