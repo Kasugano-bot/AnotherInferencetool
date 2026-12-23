@@ -69,6 +69,10 @@ export class PlaygroundView {
   private dropOverlayEl!: HTMLElement;
   private imageInputEl!: HTMLInputElement;
   private videoInputEl!: HTMLInputElement;
+  private mtpToggleEl!: HTMLInputElement;
+  private mtpStatusEl!: HTMLElement;
+  private mtpLabelEl!: HTMLElement;
+  private serverMtpSteps = 4;
 
   constructor(
     chatContainer: HTMLElement,
@@ -160,7 +164,7 @@ export class PlaygroundView {
         <h2 class="card-kicker">生成参数</h2>
         <div class="ctrl-head-pills">
           <span class="pill pill-emerald" id="ctrl-search-status" hidden>联网搜索 开启</span>
-          <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=3 开启</span>
+          <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=4 开启</span>
         </div>
       </div>
 
@@ -210,7 +214,7 @@ export class PlaygroundView {
       <div class="toggles-row">
         <label class="toggle-check" for="ctrl-mtp-toggle">
           <input type="checkbox" id="ctrl-mtp-toggle" checked>
-          <span>启用 MTP 投机解码加速 (K=3)</span>
+          <span id="ctrl-mtp-label">启用 MTP 投机解码加速 (K=4)</span>
         </label>
         <label class="toggle-check" for="ctrl-search-toggle">
           <input type="checkbox" id="ctrl-search-toggle">
@@ -357,12 +361,12 @@ export class PlaygroundView {
       this.settings.maxTokens = Math.round(v);
     });
 
-    const mtpToggle = this.controlsContainer.querySelector('#ctrl-mtp-toggle') as HTMLInputElement;
-    const mtpStatus = this.controlsContainer.querySelector('#ctrl-mtp-status') as HTMLElement;
-    mtpToggle.addEventListener('change', () => {
-      this.settings.mtpEnabled = mtpToggle.checked;
-      mtpStatus.textContent = mtpToggle.checked ? 'MTP K=3 开启' : 'MTP 已关闭';
-      mtpStatus.className = mtpToggle.checked ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
+    this.mtpToggleEl = this.controlsContainer.querySelector('#ctrl-mtp-toggle') as HTMLInputElement;
+    this.mtpStatusEl = this.controlsContainer.querySelector('#ctrl-mtp-status') as HTMLElement;
+    this.mtpLabelEl = this.controlsContainer.querySelector('#ctrl-mtp-label') as HTMLElement;
+    this.mtpToggleEl.addEventListener('change', () => {
+      this.settings.mtpEnabled = this.mtpToggleEl.checked;
+      this.renderMtpControls();
     });
 
     const searchToggle = this.controlsContainer.querySelector('#ctrl-search-toggle') as HTMLInputElement;
@@ -376,6 +380,27 @@ export class PlaygroundView {
     sysInput.addEventListener('input', () => {
       this.settings.systemPrompt = sysInput.value;
     });
+  }
+
+  public setMtpSteps(steps: number): void {
+    const next = Number.isFinite(steps) && steps >= 0 ? Math.round(steps) : 4;
+    if (next === this.serverMtpSteps) return;
+    this.serverMtpSteps = next;
+    this.renderMtpControls();
+  }
+
+  private renderMtpControls(): void {
+    const k = this.serverMtpSteps;
+    if (k <= 0) {
+      this.mtpLabelEl.textContent = '启用 MTP 投机解码加速 (服务端未开启)';
+      this.mtpStatusEl.textContent = 'MTP 已关闭';
+      this.mtpStatusEl.className = 'pill pill-subtle mono';
+      return;
+    }
+    this.mtpLabelEl.textContent = `启用 MTP 投机解码加速 (K=${k})`;
+    const on = this.settings.mtpEnabled && this.mtpToggleEl.checked;
+    this.mtpStatusEl.textContent = on ? `MTP K=${k} 开启` : 'MTP 已关闭';
+    this.mtpStatusEl.className = on ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
   }
 
   private async ingestFiles(fileList: FileList): Promise<void> {

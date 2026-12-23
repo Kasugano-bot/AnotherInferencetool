@@ -9,6 +9,7 @@ import type {
 
 export interface BenchmarkHostContext {
   getProfile: () => PrecisionProfile;
+  getMtpSteps: () => number;
   notify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'danger') => void;
 }
 
@@ -193,7 +194,7 @@ export class BenchmarkView {
           prompt_len: promptLen,
           gen_len: type === 'prefill' ? 32 : 256,
           profile: this.host.getProfile(),
-          mtp_steps: 3,
+          mtp_steps: this.host.getMtpSteps(),
         });
       });
     }
@@ -235,11 +236,12 @@ export class BenchmarkView {
     this.abortController = new AbortController();
     this.setControlsRunning(true);
     const profile = this.host.getProfile();
+    const mtpSteps = this.host.getMtpSteps();
 
     const sweepPlan: BenchmarkRequest[] = [
-      { type: 'decode', prompt_len: 4096, gen_len: 256, profile, mtp_steps: 3 },
-      { type: 'prefill', prompt_len: 32768, gen_len: 128, profile, mtp_steps: 3 },
-      { type: 'needle_256k', prompt_len: 262144, gen_len: 128, profile, mtp_steps: 3 },
+      { type: 'decode', prompt_len: 4096, gen_len: 256, profile, mtp_steps: mtpSteps },
+      { type: 'prefill', prompt_len: 32768, gen_len: 128, profile, mtp_steps: mtpSteps },
+      { type: 'needle_256k', prompt_len: 262144, gen_len: 128, profile, mtp_steps: mtpSteps },
     ];
 
     this.host.notify(`已启动 4K / 32K / 256K 全量压测（${fmtProfile(profile)}）`, 'info');
