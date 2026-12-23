@@ -557,9 +557,9 @@ class FidelityTortureRunner:
             pt1 = int(r1["usage"]["prompt_tokens"])
             a1 = r1["choices"][0]["message"]["content"]
             assert pt1 >= 90000, f"FT4b Turn 1 too short ({pt1} < 90K)"
-            assert "3109" in a1, f"FT4b Turn 1 missed EARLY PASSKEY 3109: {a1!r}"
+            assert "3109" in a1, f"FT4b Turn 1 missed EARLY CHECKPOINT ID 3109: {a1!r}"
 
-            # Turn 2: must hit >= 75,000 cached tokens from capped hot-slot Radix snapshot AND accurately read LATE PASSKEY!
+            # Turn 2: must hit >= 60,000 cached tokens from capped hot-slot Radix snapshot AND accurately read LATE CHECKPOINT ID!
             c2, r2 = self.client.post_json(
                 "/v1/chat/completions",
                 {
@@ -567,7 +567,7 @@ class FidelityTortureRunner:
                     "messages": [
                         {"role": "user", "content": u1_text},
                         {"role": "assistant", "content": a1},
-                        {"role": "user", "content": "Now state BOTH the EARLY PASSKEY and the LATE PASSKEY verbatim."},
+                        {"role": "user", "content": "Now state BOTH the EARLY CHECKPOINT ID and the LATE CHECKPOINT ID verbatim."},
                     ],
                     "temperature": 0.0,
                     "max_tokens": 64,
@@ -658,7 +658,7 @@ class FidelityTortureRunner:
             args1 = json.loads(tcs[0]["function"]["arguments"])
             assert "6621" in str(args1) and "8042" in str(args1), f"FT4c Turn 1 tool args missed 6621/8042: {args1}"
 
-            # Turn 2: role="tool" result back -> must hit >95% Radix cache AND 0.00ms ViT!
+            # Turn 2: role="tool" result back (keep tools intact with default auto so prefix hits >95% Radix cache & 0.00ms ViT!)
             msgs_t2 = [
                 u1_msg,
                 {"role": "assistant", "content": None, "tool_calls": [tcs[0]]},
@@ -670,7 +670,6 @@ class FidelityTortureRunner:
                     "model": self.model_id,
                     "messages": msgs_t2,
                     "tools": tools,
-                    "tool_choice": "none",
                     "temperature": 0.0,
                     "max_tokens": 128,
                     "enable_thinking": False,
@@ -698,7 +697,6 @@ class FidelityTortureRunner:
                     "model": self.model_id,
                     "messages": msgs_t3,
                     "tools": tools,
-                    "tool_choice": "none",
                     "temperature": 0.0,
                     "max_tokens": 128,
                     "enable_thinking": False,
