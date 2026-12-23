@@ -1,6 +1,7 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -676,7 +677,22 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
   }
 
   // Normalize thinking controls matching Qwen4ChatEncoder.THINKING_MAPPING
+  // plus OpenAI / Codex CLI 0.178.0 / DeepSeek Harness aliases:
+  //   off|none|disabled -> off
+  //   minimal|low -> low
+  //   medium|high -> high
+  //   xhigh|max|ultra|persistent -> xhigh
   std::string effort = opts.reasoning_effort;
+  for (char& c : effort) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (effort == "medium") {
+    effort = "high";
+  } else if (effort == "minimal") {
+    effort = "low";
+  } else if (effort == "none" || effort == "disabled") {
+    effort = "off";
+  } else if (effort == "max" || effort == "ultra" || effort == "persistent") {
+    effort = "xhigh";
+  }
   if (opts.has_enable_thinking) {
     if (!opts.enable_thinking) {
       if (!effort.empty() && effort != "off") {
@@ -709,7 +725,8 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
     if (!s.empty()) segs.push_back({s, false});
   };
 
-  // Copy & normalize messages (developer -> system, preserve_thinking filtering).
+  // Copy & normalize messages (developer -> system, preserve_thinking filtering,
+  // and _reorder_tool_results() matching official encoding_qwen4.py:486-535!).
   std::vector<JsonValue> msgs = messages.as_array();
   int last_user_idx = -1;
   for (size_t i = 0; i < msgs.size(); ++i) {
@@ -720,6 +737,55 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
       if (rit->second.as_string() == "developer") rit->second = std::string("system");
       if (rit->second.as_string() == "user") last_user_idx = static_cast<int>(i);
     }
+  }
+  // Reorder consecutive role=="tool" results by tool_call_id to match preceding assistant.tool_calls
+  for (size_t i = 0; i < msgs.size(); ++i) {
+    if (!msgs[i].is_object()) continue;
+    if (msgs[i].find("role") == nullptr || msgs[i].find("role")->as_string_or("") != "assistant") {
+      continue;
+    }
+    const JsonValue* tcs = msgs[i].find("tool_calls");
+    if (!tcs || !tcs->is_array() || tcs->as_array().size() < 2) continue;
+    size_t run_start = i + 1;
+    size_t run_end = run_start;
+    while (run_end < msgs.size() && msgs[run_end].is_object() &&
+           msgs[run_end].find("role") != nullptr &&
+           msgs[run_end].find("role")->as_string_or("") == "tool") {
+      ++run_end;
+    }
+    if (run_end - run_start < 2) continue;
+    std::vector<std::string> expected_ids;
+    for (const auto& tc : tcs->as_array()) {
+      if (tc.is_object() && tc.find("id") && tc.find("id")->is_string()) {
+        expected_ids.push_back(tc.find("id")->as_string());
+      }
+    }
+    if (expected_ids.empty()) continue;
+    std::vector<bool> used(run_end - run_start, false);
+    std::vector<JsonValue> reordered;
+    reordered.reserve(run_end - run_start);
+    for (const auto& eid : expected_ids) {
+      for (size_t k = 0; k < run_end - run_start; ++k) {
+        if (used[k]) continue;
+        const auto& tm = msgs[run_start + k];
+        const std::string tcid =
+            (tm.find("tool_call_id") && tm.find("tool_call_id")->is_string())
+                ? tm.find("tool_call_id")->as_string()
+                : "";
+        if (tcid == eid) {
+          reordered.push_back(std::move(msgs[run_start + k]));
+          used[k] = true;
+          break;
+        }
+      }
+    }
+    for (size_t k = 0; k < run_end - run_start; ++k) {
+      if (!used[k]) reordered.push_back(std::move(msgs[run_start + k]));
+    }
+    for (size_t k = 0; k < reordered.size(); ++k) {
+      msgs[run_start + k] = std::move(reordered[k]);
+    }
+    i = run_end - 1;
   }
   if (!opts.preserve_thinking && last_user_idx >= 0) {
     for (int i = 0; i < last_user_idx; ++i) {
@@ -771,12 +837,12 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
         }
         if (!part.is_object()) continue;
         const std::string ptype = part.find("type") ? part.find("type")->as_string_or("") : "";
-        if (ptype == "text") {
+        if (ptype == "text" || ptype == "input_text" || ptype == "output_text") {
           const std::string txt = part.find("text") ? part.find("text")->as_string_or("") : "";
           if (!txt.empty()) dst.push_back({txt, false});
-        } else if (ptype == "image" || ptype == "image_url") {
+        } else if (ptype == "image" || ptype == "image_url" || ptype == "input_image") {
           dst.push_back({"<|vision_start|><|image_pad|><|vision_end|>", true});
-        } else if (ptype == "video" || ptype == "video_url") {
+        } else if (ptype == "video" || ptype == "video_url" || ptype == "input_video") {
           dst.push_back({"<|vision_start|><|video_pad|><|vision_end|>", true});
         } else if (ptype == "audio" || ptype == "audio_url") {
           dst.push_back({"<|audio_start|><|audio_pad|><|audio_end|>", true});
@@ -851,18 +917,116 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
         if (!it->text.empty()) break;
       }
 
-      std::string reasoning;
-      if (const auto* rc = m.find("reasoning_content"); rc && rc->is_string()) {
-        reasoning = trim_whitespace(rc->as_string());
-      } else if (const auto* r = m.find("reasoning"); r && r->is_string()) {
-        reasoning = trim_whitespace(r->as_string());
-      }
+      auto extract_reasoning_str = [](const JsonValue* rv) -> std::string {
+        if (!rv || rv->is_null()) return "";
+        if (rv->is_string()) return trim_whitespace(rv->as_string());
+        if (rv->is_array()) {
+          std::string acc;
+          for (const auto& el : rv->as_array()) {
+            std::string part;
+            if (el.is_string()) part = el.as_string();
+            else if (el.is_object() && el.find("text") && el.find("text")->is_string()) {
+              part = el.find("text")->as_string();
+            }
+            if (!part.empty()) {
+              if (!acc.empty()) acc += "\n";
+              acc += part;
+            }
+          }
+          return trim_whitespace(acc);
+        }
+        return "";
+      };
+
+      std::string reasoning = extract_reasoning_str(m.find("reasoning_content"));
+      if (reasoning.empty()) reasoning = extract_reasoning_str(m.find("reasoning"));
       sp("<think>");
       dt(reasoning);
       sp("</think>");
       for (const auto& s : cblock) {
         if (!s.text.empty()) segs.push_back(s);
       }
+
+      // Preserve top-level JSON object key order when re-encoding tool_calls[].function.arguments
+      // so multi-turn Radix prefix cache hits are NOT broken by std::map alphabetical key sorting!
+      auto parse_json_obj_ordered = [](const std::string& raw,
+                                       std::vector<std::pair<std::string, JsonValue>>& out_kv) -> bool {
+        out_kv.clear();
+        size_t p = 0;
+        const size_t n = raw.size();
+        auto skip_ws = [&]() {
+          while (p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
+        };
+        auto scan_string = [&](size_t& end_out) -> bool {
+          if (p >= n || raw[p] != '"') return false;
+          size_t q = p + 1;
+          while (q < n) {
+            if (raw[q] == '\\') { q += 2; continue; }
+            if (raw[q] == '"') { end_out = q + 1; return true; }
+            ++q;
+          }
+          return false;
+        };
+        skip_ws();
+        if (p >= n || raw[p] != '{') return false;
+        ++p;
+        skip_ws();
+        if (p < n && raw[p] == '}') return true;
+        while (p < n) {
+          skip_ws();
+          size_t kend = 0;
+          if (!scan_string(kend)) return false;
+          JsonValue kjson;
+          std::string perr;
+          if (!parse_json(raw.substr(p, kend - p), kjson, perr) || !kjson.is_string()) return false;
+          std::string key = kjson.as_string();
+          p = kend;
+          skip_ws();
+          if (p >= n || raw[p] != ':') return false;
+          ++p;
+          skip_ws();
+          if (p >= n) return false;
+          const size_t vstart = p;
+          if (raw[p] == '"') {
+            size_t vend = 0;
+            if (!scan_string(vend)) return false;
+            p = vend;
+          } else if (raw[p] == '{' || raw[p] == '[') {
+            int depth = 0;
+            bool in_str = false;
+            while (p < n) {
+              char c = raw[p];
+              if (in_str) {
+                if (c == '\\') { p += 2; continue; }
+                if (c == '"') in_str = false;
+              } else {
+                if (c == '"') in_str = true;
+                else if (c == '{' || c == '[') ++depth;
+                else if (c == '}' || c == ']') {
+                  --depth;
+                  if (depth == 0) { ++p; break; }
+                }
+              }
+              ++p;
+            }
+            if (depth != 0) return false;
+          } else {
+            while (p < n && raw[p] != ',' && raw[p] != '}' && raw[p] != ' ' &&
+                   raw[p] != '\t' && raw[p] != '\r' && raw[p] != '\n') {
+              ++p;
+            }
+          }
+          JsonValue vjson;
+          if (!parse_json(raw.substr(vstart, p - vstart), vjson, perr)) return false;
+          out_kv.emplace_back(std::move(key), std::move(vjson));
+          skip_ws();
+          if (p < n && raw[p] == ',') { ++p; continue; }
+          if (p < n && raw[p] == '}') return true;
+          return false;
+        }
+        return false;
+      };
+
       if (const auto* tcs = m.find("tool_calls"); tcs && tcs->is_array()) {
         for (const auto& tc : tcs->as_array()) {
           if (!tc.is_object()) continue;
@@ -873,15 +1037,28 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
                   : (tc.find("name") ? tc.find("name")->as_string_or("") : "");
           const JsonValue* args =
               (fn && fn->is_object()) ? fn->find("arguments") : tc.find("arguments");
-          JsonValue parsed_args;
+          std::vector<std::pair<std::string, JsonValue>> ordered_kv;
+          bool got_ordered = false;
           if (args && args->is_string()) {
-            std::string perr;
-            parse_json(args->as_string(), parsed_args, perr);
-          } else if (args && args->is_object()) {
-            parsed_args = *args;
+            got_ordered = parse_json_obj_ordered(args->as_string(), ordered_kv);
+          }
+          JsonValue parsed_args;
+          if (!got_ordered) {
+            if (args && args->is_string()) {
+              std::string perr;
+              parse_json(args->as_string(), parsed_args, perr);
+            } else if (args && args->is_object()) {
+              parsed_args = *args;
+            }
           }
           std::string body = "<function=" + name + ">\n";
-          if (parsed_args.is_object()) {
+          if (got_ordered) {
+            for (const auto& [k, v] : ordered_kv) {
+              body += "<parameter=" + k + ">\n";
+              body += v.is_string() ? v.as_string() : v.dump();
+              body += "\n</parameter>\n";
+            }
+          } else if (parsed_args.is_object()) {
             for (const auto& [k, v] : parsed_args.as_object()) {
               body += "<parameter=" + k + ">\n";
               body += v.is_string() ? v.as_string() : v.dump();
@@ -983,11 +1160,6 @@ Qwen4StreamParser::Qwen4StreamParser(const Qwen4Tokenizer& tok,
 
 std::string Qwen4StreamParser::flush_utf8_complete(std::string& pending, bool force_all) {
   if (pending.empty()) return "";
-  if (force_all) {
-    std::string r = std::move(pending);
-    pending.clear();
-    return r;
-  }
   // Check trailing incomplete UTF-8 multi-byte sequence (up to 3 bytes).
   size_t valid_end = pending.size();
   for (size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
@@ -1003,6 +1175,13 @@ std::string Qwen4StreamParser::flush_utf8_complete(std::string& pending, bool fo
       }
       break;
     }
+  }
+  if (force_all) {
+    // Drop any incomplete trailing multi-byte sequence on forced finish (e.g. max_tokens mid-CJK)
+    // so emitted JSON is always valid UTF-8.
+    std::string out = pending.substr(0, valid_end);
+    pending.clear();
+    return out;
   }
   if (valid_end == 0) return "";
   std::string out = pending.substr(0, valid_end);
@@ -1031,6 +1210,47 @@ const JsonValue* Qwen4StreamParser::find_param_schema(const std::string& fn_name
 }
 
 bool Qwen4StreamParser::parse_tool_call_body(const std::string& body, ParsedToolCall& out) {
+  static std::atomic<uint64_t> g_tool_call_uid{1};
+  auto assign_id_index = [&]() {
+    if (active_tool_announced_) {
+      out.index = active_tool_index_;
+      out.id = active_tool_id_;
+    } else {
+      out.index = next_tool_index_++;
+      out.id = "call_q4_" + std::to_string(g_tool_call_uid.fetch_add(1, std::memory_order_relaxed));
+    }
+  };
+
+  // Fallback 1: JSON-formatted tool call: {"name": "...", "arguments": {...}}
+  const std::string trimmed = trim_whitespace(body);
+  if (!trimmed.empty() && trimmed.front() == '{') {
+    JsonValue jtc;
+    std::string perr;
+    if (parse_json(trimmed, jtc, perr) && jtc.is_object()) {
+      const JsonValue* fn = jtc.find("function");
+      const JsonValue* src = (fn && fn->is_object()) ? fn : &jtc;
+      if (const auto* nv = src->find("name"); nv && nv->is_string() && !nv->as_string().empty()) {
+        assign_id_index();
+        out.name = nv->as_string();
+        if (const auto* av = src->find("arguments")) {
+          if (av->is_string()) {
+            JsonValue chk;
+            std::string aerr;
+            out.arguments_json = parse_json(av->as_string(), chk, aerr) ? av->as_string()
+                                                                        : JsonValue::object().dump();
+          } else if (av->is_object()) {
+            out.arguments_json = av->dump();
+          } else {
+            out.arguments_json = "{}";
+          }
+        } else {
+          out.arguments_json = "{}";
+        }
+        return true;
+      }
+    }
+  }
+
   const std::string fn_open = "<function=";
   const size_t fn_pos = body.find(fn_open);
   if (fn_pos == std::string::npos) return false;
@@ -1039,10 +1259,34 @@ bool Qwen4StreamParser::parse_tool_call_body(const std::string& body, ParsedTool
   if (name_end == std::string::npos) return false;
 
   const std::string fn_name = trim_whitespace(body.substr(name_start, name_end - name_start));
+  if (fn_name.empty()) return false;
   const size_t fn_close = body.find("</function>", name_end);
   const std::string inner =
       (fn_close == std::string::npos) ? body.substr(name_end + 1)
                                       : body.substr(name_end + 1, fn_close - (name_end + 1));
+
+  // Helper matching qwen4_detector.py: inspect type / type[] / anyOf / oneOf schemas cleanly.
+  auto collect_schema_types = [](const JsonValue* ps, std::vector<std::string>& types) {
+    auto add_from = [&](const JsonValue* s) {
+      if (!s || !s->is_object()) return;
+      if (const auto* tv = s->find("type")) {
+        if (tv->is_string()) types.push_back(tv->as_string());
+        else if (tv->is_array()) {
+          for (const auto& el : tv->as_array()) {
+            if (el.is_string()) types.push_back(el.as_string());
+          }
+        }
+      }
+    };
+    add_from(ps);
+    if (ps && ps->is_object()) {
+      for (const char* comb : {"anyOf", "oneOf"}) {
+        if (const auto* arr = ps->find(comb); arr && arr->is_array()) {
+          for (const auto& sub : arr->as_array()) add_from(&sub);
+        }
+      }
+    }
+  };
 
   JsonValue args_obj = JsonValue::object();
   size_t pos = 0;
@@ -1054,40 +1298,60 @@ bool Qwen4StreamParser::parse_tool_call_body(const std::string& body, ParsedTool
     const size_t ks = po + p_open.size();
     const size_t ke = inner.find('>', ks);
     if (ke == std::string::npos) break;
-    const std::string key = inner.substr(ks, ke - ks);
+    const std::string key = trim_whitespace(inner.substr(ks, ke - ks));
     size_t vs = ke + 1;
     if (vs < inner.size() && inner[vs] == '\r') ++vs;
     if (vs < inner.size() && inner[vs] == '\n') ++vs;
 
     const size_t pc = inner.find(p_close, vs);
-    if (pc == std::string::npos) break;
-    size_t ve = pc;
+    const bool truncated_param = (pc == std::string::npos);
+    size_t ve = truncated_param ? inner.size() : pc;
     if (ve > vs && inner[ve - 1] == '\n') --ve;
     if (ve > vs && inner[ve - 1] == '\r') --ve;
 
     const std::string raw_val = inner.substr(vs, ve - vs);
     const JsonValue* pschema = find_param_schema(fn_name, key);
-    const std::string expected_type =
-        (pschema && pschema->is_object() && pschema->find("type"))
-            ? pschema->find("type")->as_string_or("")
-            : "";
+    std::vector<std::string> stypes;
+    collect_schema_types(pschema, stypes);
+    auto has_type = [&](const char* t) {
+      return std::find(stypes.begin(), stypes.end(), t) != stypes.end();
+    };
+    const bool allows_string = has_type("string");
+    const bool allows_non_string =
+        has_type("integer") || has_type("number") || has_type("boolean") ||
+        has_type("object") || has_type("array");
 
-    if (expected_type == "string") {
-      args_obj[key] = raw_val;
+    if (allows_string && !allows_non_string) {
+      // Pure string (or ["string","null"] / anyOf string|null): preserve "123"/"true" as string,
+      // unless explicitly "null" when null is allowed.
+      if (has_type("null") && trim_whitespace(raw_val) == "null") {
+        args_obj[key] = JsonValue(nullptr);
+      } else {
+        args_obj[key] = raw_val;
+      }
     } else {
       JsonValue parsed;
       std::string perr;
       if (parse_json(raw_val, parsed, perr)) {
-        args_obj[key] = std::move(parsed);
+        bool valid_for_schema = stypes.empty();
+        if (!valid_for_schema) {
+          if (parsed.is_null() && has_type("null")) valid_for_schema = true;
+          else if (parsed.is_bool() && has_type("boolean")) valid_for_schema = true;
+          else if (parsed.is_number() && (has_type("number") || has_type("integer"))) valid_for_schema = true;
+          else if (parsed.is_object() && has_type("object")) valid_for_schema = true;
+          else if (parsed.is_array() && has_type("array")) valid_for_schema = true;
+          else if (parsed.is_string() && allows_string) valid_for_schema = true;
+        }
+        args_obj[key] = valid_for_schema ? std::move(parsed) : JsonValue(raw_val);
       } else {
         args_obj[key] = raw_val;
       }
     }
+    if (truncated_param) break;
     pos = pc + p_close.size();
   }
 
-  out.index = next_tool_index_++;
-  out.id = "call_q4_" + std::to_string(out.index);
+  assign_id_index();
   out.name = fn_name;
   out.arguments_json = args_obj.dump();
   return !out.name.empty();
@@ -1096,9 +1360,13 @@ bool Qwen4StreamParser::parse_tool_call_body(const std::string& body, ParsedTool
 StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
   StreamDelta delta;
 
-  // Stop / EOS control tokens
-  if (token_id == Qwen4Tokenizer::kImEnd || token_id == Qwen4Tokenizer::kEosEndoftext) {
+  // Stop ONLY on <|im_end|> (248046)! Ignore <|endoftext|> (248044) so long <think> reasoning
+  // never aborts mid-thought with empty content (Strata #9245).
+  if (token_id == Qwen4Tokenizer::kImEnd) {
     return finish();
+  }
+  if (token_id == Qwen4Tokenizer::kEosEndoftext) {
+    return delta;
   }
 
   // Control token state transitions (ID-level, immune to literal text in content!)
@@ -1123,6 +1391,10 @@ StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
       full_reasoning_ += delta.reasoning_delta;
     }
     tool_buf_.clear();
+    active_tool_announced_ = false;
+    active_tool_index_ = -1;
+    active_tool_id_.clear();
+    active_tool_name_.clear();
     state_ = State::InToolCall;
     return delta;
   }
@@ -1132,8 +1404,19 @@ StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
       if (parse_tool_call_body(tool_buf_, tc)) {
         all_tool_calls_.push_back(tc);
         delta.tool_calls.push_back(std::move(tc));
+      } else if (!tool_buf_.empty()) {
+        std::string raw_fb = tool_buf_;
+        std::string safe_fb = flush_utf8_complete(raw_fb, true);
+        if (!safe_fb.empty()) {
+          full_content_ += safe_fb;
+          delta.content_delta += safe_fb;
+        }
       }
       tool_buf_.clear();
+      active_tool_announced_ = false;
+      active_tool_index_ = -1;
+      active_tool_id_.clear();
+      active_tool_name_.clear();
       state_ = State::InContent;
     }
     return delta;
@@ -1147,6 +1430,33 @@ StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
 
   if (state_ == State::InToolCall) {
     tool_buf_ += piece;
+    // Emit early tool-call header delta as soon as <function=NAME> arrives so streaming clients
+    // see immediate progress even on multi-KB apply_patch / write_file payloads (Strata #7132)!
+    if (!active_tool_announced_) {
+      const std::string fn_open = "<function=";
+      const size_t fn_pos = tool_buf_.find(fn_open);
+      if (fn_pos != std::string::npos) {
+        const size_t ns = fn_pos + fn_open.size();
+        const size_t ne = tool_buf_.find('>', ns);
+        if (ne != std::string::npos) {
+          const std::string fn_name = trim_whitespace(tool_buf_.substr(ns, ne - ns));
+          if (!fn_name.empty()) {
+            static std::atomic<uint64_t> g_early_tool_uid{1000000};
+            active_tool_announced_ = true;
+            active_tool_index_ = next_tool_index_++;
+            active_tool_id_ =
+                "call_q4_" + std::to_string(g_early_tool_uid.fetch_add(1, std::memory_order_relaxed));
+            active_tool_name_ = fn_name;
+            ParsedToolCall start_tc;
+            start_tc.index = active_tool_index_;
+            start_tc.id = active_tool_id_;
+            start_tc.name = active_tool_name_;
+            start_tc.arguments_json.clear();
+            delta.tool_call_starts.push_back(std::move(start_tc));
+          }
+        }
+      }
+    }
     return delta;
   }
 
@@ -1175,6 +1485,27 @@ StreamDelta Qwen4StreamParser::finish() {
       full_content_ += tail;
       delta.content_delta = std::move(tail);
     }
+  }
+  // Never silently discard buffered tool calls if max_tokens / <|im_end|> fires mid-tool-call!
+  if (state_ == State::InToolCall && !tool_buf_.empty()) {
+    ParsedToolCall tc;
+    if (parse_tool_call_body(tool_buf_, tc)) {
+      all_tool_calls_.push_back(tc);
+      delta.tool_calls.push_back(std::move(tc));
+    } else {
+      std::string raw_fb = tool_buf_;
+      std::string safe_fb = flush_utf8_complete(raw_fb, true);
+      if (!safe_fb.empty()) {
+        full_content_ += safe_fb;
+        delta.content_delta += safe_fb;
+      }
+    }
+    tool_buf_.clear();
+    active_tool_announced_ = false;
+    active_tool_index_ = -1;
+    active_tool_id_.clear();
+    active_tool_name_.clear();
+    state_ = State::InContent;
   }
   return delta;
 }

@@ -657,15 +657,22 @@ __global__ void qsa_indexer_radix_topk_kernel(
     const uint32_t thresh_key = s_prefix;
     const uint32_t emask = s_exact_mask;
     const bool early = (s_done_early != 0);
+    __shared__ int32_t s_sel[512];
+    __shared__ uint32_t s_warp_cnt[32];
+    const bool use_smem_sort = (K_sel <= 512);
     if (threadIdx.x == 0) s_write_cnt = 0u;
     __syncthreads();
 
     // Collect strictly greater (or >= when early exact bucket boundary hit!) in 1 vectorized pass!
+    // Exact set is guaranteed <= K_sel and deterministic regardless of warp order.
     auto emit_gt = [&](uint32_t key, int32_t g) {
       bool take = early ? ((key & emask) >= thresh_key) : (key > thresh_key);
       if (take) {
         uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-        if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+        if (pos < static_cast<uint32_t>(K_sel)) {
+          if (use_smem_sort) s_sel[pos] = g;
+          else out_sel[pos] = g;
+        }
       }
     };
     for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
@@ -681,31 +688,77 @@ __global__ void qsa_indexer_radix_topk_kernel(
     }
     __syncthreads();
 
-    // Only scan for ties if we still need more elements up to K_sel
+    // Deterministic canonical lowest-block-ID tie-break for key == thresh_key (ZERO warp race!)
     if (s_write_cnt < static_cast<uint32_t>(K_sel)) {
-      auto emit_eq = [&](uint32_t key, int32_t g) {
-        if (key == thresh_key) {
-          uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-          if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+      const int32_t num_warps = blockDim.x >> 5;
+      const int32_t wid = threadIdx.x >> 5;
+      const int32_t lane = threadIdx.x & 31;
+      for (int32_t base = 0; base < num_complete && s_write_cnt < static_cast<uint32_t>(K_sel);
+           base += blockDim.x) {
+        const int32_t g = base + threadIdx.x;
+        const bool is_tie =
+            (g < num_complete) && (float_to_ordered_u32(row_scores[g]) == thresh_key);
+        const uint32_t mask = __ballot_sync(0xffffffffu, is_tie);
+        const uint32_t lane_off = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) s_warp_cnt[wid] = __popc(mask);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          uint32_t run = 0u;
+          for (int w = 0; w < num_warps; ++w) {
+            uint32_t c = s_warp_cnt[w];
+            s_warp_cnt[w] = run;
+            run += c;
+          }
+          s_chunk_sums[0] = run;
         }
-      };
-      for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
-        float4 f4 = row_v4[v];
-        int32_t g0 = v << 2;
-        emit_eq(float_to_ordered_u32(f4.x), g0);
-        emit_eq(float_to_ordered_u32(f4.y), g0 + 1);
-        emit_eq(float_to_ordered_u32(f4.z), g0 + 2);
-        emit_eq(float_to_ordered_u32(f4.w), g0 + 3);
+        __syncthreads();
+        const uint32_t cur_written = s_write_cnt;
+        if (is_tie) {
+          const uint32_t pos = cur_written + s_warp_cnt[wid] + lane_off;
+          if (pos < static_cast<uint32_t>(K_sel)) {
+            if (use_smem_sort) s_sel[pos] = g;
+            else out_sel[pos] = g;
+          }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          s_write_cnt = min(static_cast<uint32_t>(K_sel), cur_written + s_chunk_sums[0]);
+        }
+        __syncthreads();
       }
-      for (int32_t g = (num_vec4 << 2) + threadIdx.x; g < num_complete; g += blockDim.x) {
-        emit_eq(float_to_ordered_u32(row_scores[g]), g);
-      }
-      __syncthreads();
     }
 
-    // Safety pad if any slot unfilled
-    for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < K_sel; i += blockDim.x) {
-      out_sel[i] = -1;
+    // Canonical ascending bitonic sort of selected block IDs in SMEM (~1 us) -> 100% deterministic
+    // QSA FlashAttention reduction order AND contiguous L2/HBM block access!
+    if (use_smem_sort) {
+      for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < 512; i += blockDim.x) {
+        s_sel[i] = 0x7fffffff;
+      }
+      __syncthreads();
+      for (int32_t k = 2; k <= 512; k <<= 1) {
+        for (int32_t j = k >> 1; j > 0; j >>= 1) {
+          for (int32_t idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+            const int32_t p = ((idx & ~(j - 1)) << 1) | (idx & (j - 1));
+            const int32_t q = p | j;
+            const bool want_asc = ((p & k) == 0);
+            const int32_t vp = s_sel[p];
+            const int32_t vq = s_sel[q];
+            if (want_asc ? (vp > vq) : (vp < vq)) {
+              s_sel[p] = vq;
+              s_sel[q] = vp;
+            }
+          }
+          __syncthreads();
+        }
+      }
+      for (int32_t i = threadIdx.x; i < K_sel; i += blockDim.x) {
+        const int32_t v = s_sel[i];
+        out_sel[i] = (v == 0x7fffffff) ? -1 : v;
+      }
+    } else {
+      for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < K_sel; i += blockDim.x) {
+        out_sel[i] = -1;
+      }
     }
   }
   __syncthreads();
@@ -1605,6 +1658,9 @@ __global__ void qsa_indexer_radix_topk_batched_kernel(
     const uint32_t thresh_key = s_prefix;
     const uint32_t emask = s_exact_mask;
     const bool early = (s_done_early != 0);
+    __shared__ int32_t s_sel[512];
+    __shared__ uint32_t s_warp_cnt[32];
+    const bool use_smem_sort = (K_sel <= 512);
     if (threadIdx.x == 0) s_write_cnt = 0u;
     __syncthreads();
 
@@ -1612,7 +1668,10 @@ __global__ void qsa_indexer_radix_topk_batched_kernel(
       bool take = early ? ((key & emask) >= thresh_key) : (key > thresh_key);
       if (take) {
         uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-        if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+        if (pos < static_cast<uint32_t>(K_sel)) {
+          if (use_smem_sort) s_sel[pos] = g;
+          else out_sel[pos] = g;
+        }
       }
     };
     for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
@@ -1629,28 +1688,73 @@ __global__ void qsa_indexer_radix_topk_batched_kernel(
     __syncthreads();
 
     if (s_write_cnt < static_cast<uint32_t>(K_sel)) {
-      auto emit_eq = [&](uint32_t key, int32_t g) {
-        if (key == thresh_key) {
-          uint32_t pos = atomicAdd(&s_write_cnt, 1u);
-          if (pos < static_cast<uint32_t>(K_sel)) out_sel[pos] = g;
+      const int32_t num_warps = blockDim.x >> 5;
+      const int32_t wid = threadIdx.x >> 5;
+      const int32_t lane = threadIdx.x & 31;
+      for (int32_t base = 0; base < num_complete && s_write_cnt < static_cast<uint32_t>(K_sel);
+           base += blockDim.x) {
+        const int32_t g = base + threadIdx.x;
+        const bool is_tie =
+            (g < num_complete) && (float_to_ordered_u32(row_scores[g]) == thresh_key);
+        const uint32_t mask = __ballot_sync(0xffffffffu, is_tie);
+        const uint32_t lane_off = __popc(mask & ((1u << lane) - 1u));
+        if (lane == 0) s_warp_cnt[wid] = __popc(mask);
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          uint32_t run = 0u;
+          for (int w = 0; w < num_warps; ++w) {
+            uint32_t c = s_warp_cnt[w];
+            s_warp_cnt[w] = run;
+            run += c;
+          }
+          s_chunk_sums[0] = run;
         }
-      };
-      for (int32_t v = threadIdx.x; v < num_vec4; v += blockDim.x) {
-        float4 f4 = row_v4[v];
-        int32_t g0 = v << 2;
-        emit_eq(float_to_ordered_u32(f4.x), g0);
-        emit_eq(float_to_ordered_u32(f4.y), g0 + 1);
-        emit_eq(float_to_ordered_u32(f4.z), g0 + 2);
-        emit_eq(float_to_ordered_u32(f4.w), g0 + 3);
+        __syncthreads();
+        const uint32_t cur_written = s_write_cnt;
+        if (is_tie) {
+          const uint32_t pos = cur_written + s_warp_cnt[wid] + lane_off;
+          if (pos < static_cast<uint32_t>(K_sel)) {
+            if (use_smem_sort) s_sel[pos] = g;
+            else out_sel[pos] = g;
+          }
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+          s_write_cnt = min(static_cast<uint32_t>(K_sel), cur_written + s_chunk_sums[0]);
+        }
+        __syncthreads();
       }
-      for (int32_t g = (num_vec4 << 2) + threadIdx.x; g < num_complete; g += blockDim.x) {
-        emit_eq(float_to_ordered_u32(row_scores[g]), g);
-      }
-      __syncthreads();
     }
 
-    for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < K_sel; i += blockDim.x) {
-      out_sel[i] = -1;
+    if (use_smem_sort) {
+      for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < 512; i += blockDim.x) {
+        s_sel[i] = 0x7fffffff;
+      }
+      __syncthreads();
+      for (int32_t k = 2; k <= 512; k <<= 1) {
+        for (int32_t j = k >> 1; j > 0; j >>= 1) {
+          for (int32_t idx = threadIdx.x; idx < 256; idx += blockDim.x) {
+            const int32_t p = ((idx & ~(j - 1)) << 1) | (idx & (j - 1));
+            const int32_t q = p | j;
+            const bool want_asc = ((p & k) == 0);
+            const int32_t vp = s_sel[p];
+            const int32_t vq = s_sel[q];
+            if (want_asc ? (vp > vq) : (vp < vq)) {
+              s_sel[p] = vq;
+              s_sel[q] = vp;
+            }
+          }
+          __syncthreads();
+        }
+      }
+      for (int32_t i = threadIdx.x; i < K_sel; i += blockDim.x) {
+        const int32_t v = s_sel[i];
+        out_sel[i] = (v == 0x7fffffff) ? -1 : v;
+      }
+    } else {
+      for (int32_t i = static_cast<int32_t>(s_write_cnt) + threadIdx.x; i < K_sel; i += blockDim.x) {
+        out_sel[i] = -1;
+      }
     }
   }
   __syncthreads();
@@ -2105,8 +2209,8 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
       const size_t dot_bytes = align256(static_cast<size_t>(max_qb) * 4ULL * static_cast<size_t>(eff_tile) * sizeof(__half));
       float* scores_sub = reinterpret_cast<float*>(ws + k_tile_bytes + q_sub_bytes + dot_bytes);
 
-      const __half alpha_h = __float2half(1.0f);
-      const __half beta_h = __float2half(0.0f);
+      const float alpha_f = 1.0f;
+      const float beta_f = 0.0f;
       const int32_t base_q_abs = cache.seq_len - num_q;
 
       for (int32_t q0 = 0; q0 < num_q; q0 += max_qb) {
@@ -2142,15 +2246,16 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
               k_tile_f16, g0, gn);
 
           // Row-major [4*qb, 128] @ [gn, 128]^T = [4*qb, gn]  <=>  Col-major K^T[128, gn]^T @ Q[128, 4*qb] = [gn, 4*qb]
+          // Use CUBLAS_COMPUTE_32F to prevent FP16 accumulation overflow/NaN at 256K!
           AIT_CUBLAS_CHECK(cublasGemmEx(
               handle, CUBLAS_OP_T, CUBLAS_OP_N,
               gn, qb * 4, 128,
-              &alpha_h,
+              &alpha_f,
               k_tile_f16, CUDA_R_16F, 128,
               q_sub_f16, CUDA_R_16F, 128,
-              &beta_h,
+              &beta_f,
               dot_tile_f16, CUDA_R_16F, gn,
-              CUBLAS_COMPUTE_16F,
+              CUBLAS_COMPUTE_32F,
               CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
           const int64_t out_n = static_cast<int64_t>(qb) * gn;
@@ -2208,22 +2313,13 @@ Status qsa_sparse_decode_attn(const TensorView& q_bf16,
   const int32_t sel_rows = selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_rows(selected_blocks));
   const int32_t K_sel = selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(selected_blocks));
 
-  // Engage FlashDecoding Split-KV for Decode/MTP (fixed splits when CUDA Graph dynamic d_seq_len != nullptr!)
+  // Engage FlashDecoding Split-KV for Decode/MTP with identical fixed split count across eager & CUDA Graph
+  // so eager warmup step 1 matches steady-state CUDA Graph replay bit-for-bit!
   int32_t num_splits = 1;
-  if (cache.d_seq_len != nullptr && workspace != nullptr) {
-    int32_t target = (num_q == 1) ? 16 : 8;
+  if (num_q <= 4 && workspace != nullptr) {
+    const int32_t target = (num_q == 1) ? 16 : 8;
     const size_t need = static_cast<size_t>(target) * num_q * Hq * (D + 2) * sizeof(float) + 1024;
     num_splits = (workspace_bytes >= need) ? target : 1;
-  } else {
-    const int32_t max_blocks_scan = std::min<int32_t>(
-        (cache.seq_len / cache.block_size),
-        (K_sel > 0) ? K_sel : (cache.seq_len / cache.block_size));
-    if (num_q <= 4 && max_blocks_scan >= 8 && workspace != nullptr) {
-      int32_t target = (num_q == 1) ? 16 : 8;
-      num_splits = std::min<int32_t>(target, std::max<int32_t>(1, max_blocks_scan / 4));
-      const size_t need = static_cast<size_t>(num_splits) * num_q * Hq * (D + 2) * sizeof(float) + 1024;
-      if (workspace_bytes < need) num_splits = 1;
-    }
   }
 
   cudaStream_t stream = as_stream(cuda_stream);
@@ -2538,11 +2634,11 @@ Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
   const int32_t K_sel =
       selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(selected_blocks));
 
-  // Fixed Split-KV count per batch size tuned to 2-3 CTAs/SM across 28 SMs of RTX 3060
-  // (56 / 56 / 84 / 84 CTAs for B=1,2,3,4 -> full SM occupancy & latency hiding, 100% CUDA Graph capturable!)
+  // Fixed Split-KV count per batch size tuned to 2-4 CTAs/SM across 28 SMs of RTX 3060
+  // (100% CUDA Graph capturable across B=1..16 while keeping workspace < 1.5 MiB!)
   int32_t num_splits = 1;
   if (workspace != nullptr) {
-    const int32_t target = (B == 1) ? 56 : ((B == 2) ? 28 : ((B == 3) ? 28 : 21));
+    const int32_t target = (B == 1) ? 56 : ((B <= 3) ? 28 : ((B == 4) ? 21 : ((B <= 8) ? 12 : 6)));
     const size_t need =
         static_cast<size_t>(target) * B * Hq * (D + 2) * sizeof(float) + 1024ULL;
     num_splits = (workspace_bytes >= need) ? target : 1;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -19,10 +20,45 @@ struct GenerationRequest {
   std::string request_id;
   std::vector<int32_t> prompt_tokens;
   std::vector<host::MediaInput> media_inputs;
+  // Optional pre-decoded/patchified multimodal data computed on HTTP worker thread
+  // so VisionPreprocessor never runs twice or blocks the GPU scheduler thread.
+  std::vector<uint16_t> precomputed_patches_bf16;
+  int32_t precomputed_patch_dim = 0;
+  std::vector<int32_t> precomputed_grid_thw;
+  std::vector<int32_t> precomputed_cu_seqlens;
+  int32_t precomputed_max_seqlen = 0;
+  int32_t precomputed_total_vis_tokens = 0;
+  double precomputed_preproc_ms = 0.0;
+
   kernels::ops::SamplingParams sampling;
   uint32_t max_new_tokens = 2048;
   std::vector<int32_t> stop_token_ids;
   bool stream = true;
+
+  // Millisecond-level cancellation controls:
+  // `cancel_flag` can be set asynchronously by any thread; `cancel_check` (if set) is
+  // polled every ~50ms on the caller thread inside ModelRunner::generate() (e.g. TCP poll).
+  std::shared_ptr<std::atomic<bool>> cancel_flag;
+  std::function<bool()> cancel_check;
+};
+
+struct ActiveSlotInfo {
+  int32_t slot_id = 0;
+  std::string phase;  // "free" | "queued" | "prefilling" | "decoding"
+  std::string request_id;
+  uint32_t prompt_tokens = 0;
+  uint32_t prefill_pos = 0;
+  uint32_t generated_tokens = 0;
+  uint32_t max_new_tokens = 0;
+  double elapsed_ms = 0.0;
+  bool stream = false;
+};
+
+struct CancelAllResult {
+  uint32_t cancelled_active = 0;
+  uint32_t cancelled_queued = 0;
+  uint32_t active_requests_after = 0;
+  uint32_t queued_requests_after = 0;
 };
 
 struct StreamedToken {
@@ -109,6 +145,11 @@ class ModelRunner {
 
   Status generate(const GenerationRequest& req, const TokenCallback& on_token);
   Status run_benchmark(const BenchmarkRequest& req, BenchmarkResult& out);
+
+  // Immediately cancel all queued and active inference requests and wait briefly for slot drain.
+  CancelAllResult cancel_all_requests();
+  // Snapshot per-slot scheduler visibility for /api/requests & diagnostics.
+  std::vector<ActiveSlotInfo> active_slots_snapshot() const;
 
   const ModelConfig& model_config() const;
   const RuntimeConfig& runtime_config() const;

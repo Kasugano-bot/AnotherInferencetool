@@ -1,7 +1,12 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -184,15 +189,16 @@ struct RuntimeConfig {
   bool kv_mode_explicit = false;
   bool engram_mode_explicit = false;
 
-  static constexpr uint32_t kMaxSupportedBatchSize = 4;
+  static constexpr uint32_t kMaxSupportedBatchSize = 16;
 
   uint32_t mtp_steps = 3;
   uint32_t prefill_chunk_size = 2048;
-  uint32_t max_batch_size = 4;  // Concurrent continuous-batching slots (clamped 1..4)
+  uint32_t max_batch_size = 16;  // Concurrent continuous-batching slots (clamped 1..16)
 
   // Tier 0 (VRAM per GPU — verified usable cap on RTX 3060 is 11.65 GiB, target < 11.1 GiB!)
-  uint64_t gpu_arena_bytes_per_gpu = 512ULL * 1024 * 1024;
-  uint64_t hot_kv_bytes_per_gpu = 460ULL * 1024 * 1024;
+  uint64_t gpu_arena_bytes_per_gpu = 384ULL * 1024 * 1024;
+  uint64_t hot_kv_bytes_per_gpu = 384ULL * 1024 * 1024;
+  bool hot_kv_explicit = false;
   std::array<int32_t, 2> gpu_ids = {0, 1};
 
   // Tier 1 (64 GB Pinned DDR4 RAM) budgets
@@ -246,5 +252,39 @@ bool load_model_config_from_hf_json(const std::string& config_json_path,
                                     std::string& error_msg);
 
 VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeConfig& rt);
+
+inline std::mutex& stderr_log_mutex() {
+  static std::mutex mu;
+  return mu;
+}
+
+inline void log_stderr_atomic(const std::string& text) {
+  if (text.empty()) return;
+  std::lock_guard<std::mutex> lock(stderr_log_mutex());
+  (void)std::fwrite(text.data(), 1, text.size(), stderr);
+  std::fflush(stderr);
+}
+
+inline void log_diag_line(const char* tag, const std::string& msg) {
+  const auto now = std::chrono::system_clock::now();
+  const auto ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+  const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+  std::tm tm_buf{};
+  localtime_r(&tt, &tm_buf);
+  char ts[32];
+  std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
+                tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+  std::string line;
+  line.reserve(32 + std::strlen(tag) + msg.size());
+  line.push_back('[');
+  line.append(ts);
+  line.append("] [");
+  line.append(tag);
+  line.append("] ");
+  line.append(msg);
+  line.push_back('\n');
+  log_stderr_atomic(line);
+}
 
 }  // namespace ait

@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <vector>
 
 namespace ait::kernels::vit {
 
@@ -357,6 +359,93 @@ __global__ void vit_add_bias_kernel(
   C[idx] = f32_to_bf16(bf16_to_f32(C[idx]) + bf16_to_f32(bias[idx % N]));
 }
 
+// Transpose [L, H, D] BF16 -> [H, L, D] BF16 for strided-batched Tensor Core ViT attention.
+__global__ void vit_transpose_phd_to_hpd_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t L,
+    int32_t H,
+    int32_t D) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(L) * H * D;
+  if (idx >= total) return;
+  const int32_t d = static_cast<int32_t>(idx % D);
+  const int64_t t = idx / D;
+  const int32_t l = static_cast<int32_t>(t % L);
+  const int32_t h = static_cast<int32_t>(t / L);
+  dst[idx] = src[(static_cast<int64_t>(l) * H + h) * D + d];
+}
+
+// Transpose [H, bq, D] BF16 -> [bq, H, D] BF16 directly into output buffer.
+__global__ void vit_transpose_hpd_to_phd_kernel(
+    const __nv_bfloat16* __restrict__ src,
+    __nv_bfloat16* __restrict__ dst,
+    int32_t bq,
+    int32_t H,
+    int32_t D) {
+  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(bq) * H * D;
+  if (idx >= total) return;
+  const int32_t d = static_cast<int32_t>(idx % D);
+  const int64_t t = idx / D;
+  const int32_t h = static_cast<int32_t>(t % H);
+  const int32_t q = static_cast<int32_t>(t / H);
+  dst[idx] = src[(static_cast<int64_t>(h) * bq + q) * D + d];
+}
+
+// Exact FP32 row-wise softmax over S_f32 [num_rows, L] -> P_bf16 [num_rows, L] (1 CTA/row).
+// Caches S_f32 in SMEM when L <= 11264 (<=45 KiB, covers 1080p L=8160!) -> 1 HBM read + 1 BF16 write!
+__global__ void vit_row_softmax_f32_to_bf16_kernel(
+    const float* __restrict__ S_f32,
+    __nv_bfloat16* __restrict__ P_bf16,
+    int32_t L) {
+  const int32_t row = blockIdx.x;
+  const float* s_row = S_f32 + static_cast<int64_t>(row) * L;
+  __nv_bfloat16* p_row = P_bf16 + static_cast<int64_t>(row) * L;
+
+  if (L <= 11264) {
+    extern __shared__ float smem_s[];
+    float lmax = -INFINITY;
+    for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+      const float v = s_row[c];
+      smem_s[c] = v;
+      lmax = fmaxf(lmax, v);
+    }
+    const float rmax = block_reduce_max<256>(lmax);
+
+    float lsum = 0.0f;
+    for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+      const float e = __expf(smem_s[c] - rmax);
+      smem_s[c] = e;
+      lsum += e;
+    }
+    const float rsum = block_reduce_sum<256>(lsum);
+    const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+
+    for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+      p_row[c] = f32_to_bf16(smem_s[c] * inv_sum);
+    }
+    return;
+  }
+
+  float lmax = -INFINITY;
+  for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+    lmax = fmaxf(lmax, s_row[c]);
+  }
+  const float rmax = block_reduce_max<256>(lmax);
+
+  float lsum = 0.0f;
+  for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+    lsum += __expf(s_row[c] - rmax);
+  }
+  const float rsum = block_reduce_sum<256>(lsum);
+  const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
+
+  for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
+    p_row[c] = f32_to_bf16(__expf(s_row[c] - rmax) * inv_sum);
+  }
+}
+
 }  // namespace
 
 // ===========================================================================
@@ -524,21 +613,165 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
                                   size_t workspace_bytes,
                                   void* cuda_stream) {
   (void)use_fp16_acc;
-  (void)workspace;
-  (void)workspace_bytes;
   if (q_bf16.empty() || k_bf16.empty() || v_bf16.empty() || cu_seqlens.empty() || out_bf16.empty()) {
     return Status::error("vit::vit_varlen_flash_attn_bf16: empty tensor");
   }
   const int32_t num_seqs = static_cast<int32_t>(cu_seqlens.numel()) - 1;
   if (num_seqs <= 0) return Status::ok();
+  const int32_t total_patches = static_cast<int32_t>(q_bf16.shape[0]);
   const int32_t num_heads = static_cast<int32_t>(q_bf16.shape[q_bf16.ndim - 2]);
   const int32_t head_dim = static_cast<int32_t>(q_bf16.shape[q_bf16.ndim - 1]);
+  const int32_t eff_max_seq = (max_seqlen > 0) ? max_seqlen : total_patches;
+  cudaStream_t stream = as_stream(cuda_stream);
+
+  // Fast Path: Tiled cuBLAS BF16 Tensor Core Strided-Batched Attention (CUBLAS_COMPUTE_32F)
+  // with LOSSLESS FP32 pre-softmax scores (S_f32 -> SMEM FP32 softmax -> P_bf16 -> GEMM 2)!
+  // Keeps exact FlashAttention-2 pre-softmax logit precision (critical for sharp OCR ViT heads!).
+  auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+  if (eff_max_seq > 64 && workspace != nullptr && workspace_bytes >= 2ULL * 1024 * 1024) {
+    cublasHandle_t handle = get_cublas_handle(q_bf16.device_id);
+    const size_t max_kv_bytes = align256(static_cast<size_t>(num_heads) *
+                                         static_cast<size_t>(eff_max_seq) *
+                                         static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+    const size_t per_q_row_bytes =
+        static_cast<size_t>(num_heads) *
+            (static_cast<size_t>(eff_max_seq) * (sizeof(float) + sizeof(__nv_bfloat16)) +
+             2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
+        1024ULL;
+    if (handle != nullptr && workspace_bytes > 2ULL * max_kv_bytes + per_q_row_bytes * 16ULL) {
+      AIT_CUBLAS_CHECK(cublasSetStream(handle, stream));
+
+      std::vector<int32_t> h_cu(static_cast<size_t>(num_seqs) + 1, 0);
+      if (num_seqs == 1) {
+        h_cu[0] = 0;
+        h_cu[1] = total_patches;
+      } else if (cu_seqlens.mem_space == MemorySpace::Host ||
+                 cu_seqlens.mem_space == MemorySpace::PinnedHost) {
+        std::memcpy(h_cu.data(), cu_seqlens.data, h_cu.size() * sizeof(int32_t));
+      } else {
+        cudaError_t cerr = cudaMemcpyAsync(h_cu.data(), cu_seqlens.data,
+                                           h_cu.size() * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost, stream);
+        if (cerr != cudaSuccess) return cuda_status(cerr, "vit_attn cu_seqlens D2H");
+        cerr = cudaStreamSynchronize(stream);
+        if (cerr != cudaSuccess) return cuda_status(cerr, "vit_attn cu_seqlens sync");
+      }
+
+      int32_t actual_max_L = 0;
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        actual_max_L = std::max<int32_t>(actual_max_L, h_cu[static_cast<size_t>(s + 1)] -
+                                                           h_cu[static_cast<size_t>(s)]);
+      }
+      const size_t act_kv_bytes = align256(static_cast<size_t>(num_heads) *
+                                           static_cast<size_t>(actual_max_L) *
+                                           static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+      const size_t act_row_bytes =
+          static_cast<size_t>(num_heads) *
+              (static_cast<size_t>(actual_max_L) * (sizeof(float) + sizeof(__nv_bfloat16)) +
+               2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
+          1024ULL;
+      if (actual_max_L > 64 && workspace_bytes > 2ULL * act_kv_bytes + act_row_bytes * 16ULL) {
+      const __nv_bfloat16* Q_base = q_bf16.as<__nv_bfloat16>();
+      const __nv_bfloat16* K_base = k_bf16.as<__nv_bfloat16>();
+      const __nv_bfloat16* V_base = v_bf16.as<__nv_bfloat16>();
+      __nv_bfloat16* O_base = out_bf16.as<__nv_bfloat16>();
+      uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
+      const float alpha_scale = softmax_scale;
+      const float alpha_one = 1.0f;
+      const float beta_zero = 0.0f;
+
+      for (int32_t s = 0; s < num_seqs; ++s) {
+        const int32_t s_start = h_cu[static_cast<size_t>(s)];
+        const int32_t s_end = h_cu[static_cast<size_t>(s + 1)];
+        const int32_t L = s_end - s_start;
+        if (L <= 0) continue;
+
+        const size_t kv_bytes = align256(static_cast<size_t>(num_heads) * static_cast<size_t>(L) *
+                                         static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+        const size_t rem_ws = (workspace_bytes > 2ULL * kv_bytes) ? (workspace_bytes - 2ULL * kv_bytes) : 0ULL;
+        const size_t row_bytes =
+            static_cast<size_t>(num_heads) *
+                (static_cast<size_t>(L) * (sizeof(float) + sizeof(__nv_bfloat16)) +
+                 2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
+            1024ULL;
+        int32_t max_bq = static_cast<int32_t>(rem_ws / std::max<size_t>(1, row_bytes));
+        max_bq = std::min<int32_t>(L, std::clamp<int32_t>(max_bq, 1, 256));
+
+        __nv_bfloat16* K_t = reinterpret_cast<__nv_bfloat16*>(ws);
+        __nv_bfloat16* V_t = reinterpret_cast<__nv_bfloat16*>(ws + kv_bytes);
+        uint8_t* tile_ws = ws + 2ULL * kv_bytes;
+
+        const int64_t kv_elems = static_cast<int64_t>(L) * num_heads * head_dim;
+        const int kv_blocks = static_cast<int>((kv_elems + 255) / 256);
+        const int64_t seq_off = static_cast<int64_t>(s_start) * num_heads * head_dim;
+        vit_transpose_phd_to_hpd_kernel<<<kv_blocks, 256, 0, stream>>>(
+            K_base + seq_off, K_t, L, num_heads, head_dim);
+        vit_transpose_phd_to_hpd_kernel<<<kv_blocks, 256, 0, stream>>>(
+            V_base + seq_off, V_t, L, num_heads, head_dim);
+
+        const int64_t stride_kv = static_cast<int64_t>(L) * head_dim;
+        const size_t smem_bytes = (L <= 11264) ? (static_cast<size_t>(L) * sizeof(float)) : 0ULL;
+
+        for (int32_t q0 = 0; q0 < L; q0 += max_bq) {
+          const int32_t bq = std::min<int32_t>(max_bq, L - q0);
+          const size_t qo_bytes = align256(static_cast<size_t>(num_heads) * static_cast<size_t>(bq) *
+                                           static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+          const size_t s_bytes = align256(static_cast<size_t>(num_heads) * static_cast<size_t>(bq) *
+                                          static_cast<size_t>(L) * sizeof(float));
+          __nv_bfloat16* Q_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws);
+          __nv_bfloat16* O_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws + qo_bytes);
+          float* S_tile = reinterpret_cast<float*>(tile_ws + 2ULL * qo_bytes);
+          __nv_bfloat16* P_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws + 2ULL * qo_bytes + s_bytes);
+
+          const int64_t q_elems = static_cast<int64_t>(bq) * num_heads * head_dim;
+          const int q_blocks = static_cast<int>((q_elems + 255) / 256);
+          const int64_t q_off = static_cast<int64_t>(s_start + q0) * num_heads * head_dim;
+          vit_transpose_phd_to_hpd_kernel<<<q_blocks, 256, 0, stream>>>(
+              Q_base + q_off, Q_tile, bq, num_heads, head_dim);
+
+          const int64_t stride_qo = static_cast<int64_t>(bq) * head_dim;
+          const int64_t stride_sp = static_cast<int64_t>(bq) * L;
+
+          // GEMM 1: S_tile[h, bq, L] = softmax_scale * Q_tile[h, bq, D] @ K_t[h, L, D]^T (EXACT FP32!)
+          AIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+              handle, CUBLAS_OP_T, CUBLAS_OP_N,
+              L, bq, head_dim,
+              &alpha_scale,
+              K_t, CUDA_R_16BF, head_dim, stride_kv,
+              Q_tile, CUDA_R_16BF, head_dim, stride_qo,
+              &beta_zero,
+              S_tile, CUDA_R_32F, L, stride_sp,
+              num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+          // Lossless SMEM-cached FP32 row softmax -> BF16 P_tile[H * bq, L] (ZERO S_tile write-back!)
+          vit_row_softmax_f32_to_bf16_kernel<<<num_heads * bq, 256, smem_bytes, stream>>>(S_tile, P_tile, L);
+
+          // GEMM 2: O_tile[h, bq, D] = P_tile[h, bq, L] @ V_t[h, L, D] (BF16 out, FP32 acc!)
+          AIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
+              handle, CUBLAS_OP_N, CUBLAS_OP_N,
+              head_dim, bq, L,
+              &alpha_one,
+              V_t, CUDA_R_16BF, head_dim, stride_kv,
+              P_tile, CUDA_R_16BF, L, stride_sp,
+              &beta_zero,
+              O_tile, CUDA_R_16BF, head_dim, stride_qo,
+              num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+
+          vit_transpose_hpd_to_phd_kernel<<<q_blocks, 256, 0, stream>>>(
+              O_tile, O_base + q_off, bq, num_heads, head_dim);
+        }
+      }
+      return cuda_status(cudaGetLastError(), "vit_varlen_flash_attn_bf16_cublas");
+      }
+    }
+  }
+
+  // Fallback / Small-L (<= 64 or no workspace): zero-workspace scalar FlashAttention
   if (head_dim > 96) {
     return Status::error("vit::vit_varlen_flash_attn_bf16: head_dim > 96 unsupported");
   }
-  const int32_t eff_max_seq = (max_seqlen > 0) ? max_seqlen : static_cast<int32_t>(q_bf16.shape[0]);
   dim3 grid((eff_max_seq + 3) / 4, num_heads, num_seqs);
-  vit_varlen_flash_attn_bf16_kernel<<<grid, 128, 0, as_stream(cuda_stream)>>>(
+  vit_varlen_flash_attn_bf16_kernel<<<grid, 128, 0, stream>>>(
       q_bf16.as<__nv_bfloat16>(),
       k_bf16.as<__nv_bfloat16>(),
       v_bf16.as<__nv_bfloat16>(),

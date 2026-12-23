@@ -23,8 +23,10 @@ inline std::pair<int32_t, int32_t> qwen4_smart_resize(int32_t height,
   if (width <= 0) width = factor;
   if (factor <= 0) factor = 32;
 
-  const double h_d = static_cast<double>(height);
-  const double w_d = static_cast<double>(width);
+  double h_d = static_cast<double>(height);
+  double w_d = static_cast<double>(width);
+  if (h_d > w_d * 200.0) h_d = w_d * 200.0;
+  if (w_d > h_d * 200.0) w_d = h_d * 200.0;
   const double f_d = static_cast<double>(factor);
 
   int32_t h_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::llround(h_d / f_d)) * factor);
@@ -39,6 +41,13 @@ inline std::pair<int32_t, int32_t> qwen4_smart_resize(int32_t height,
     const double beta = std::sqrt(static_cast<double>(min_pixels) / std::max(1.0, h_d * w_d));
     h_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::ceil(h_d * beta / f_d)) * factor);
     w_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::ceil(w_d * beta / f_d)) * factor);
+  }
+  if (max_pixels > 0 &&
+      static_cast<int64_t>(h_bar) * static_cast<int64_t>(w_bar) > max_pixels) {
+    const double beta = std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
+                                  static_cast<double>(max_pixels));
+    h_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::floor(h_bar / beta / f_d)) * factor);
+    w_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::floor(w_bar / beta / f_d)) * factor);
   }
   return {h_bar, w_bar};
 }

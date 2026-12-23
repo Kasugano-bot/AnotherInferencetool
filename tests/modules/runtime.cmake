@@ -1,7 +1,11 @@
 add_executable(test_runtime_host
   "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_runtime_host.cpp"
+  "${CMAKE_SOURCE_DIR}/src/server/web_search.cpp"
   "${CMAKE_SOURCE_DIR}/src/server/http_server.cpp"
 )
 target_link_libraries(test_runtime_host PRIVATE ait_runtime)
-target_include_directories(test_runtime_host PRIVATE "${CMAKE_SOURCE_DIR}/src/host")
+target_include_directories(test_runtime_host PRIVATE
+  "${CMAKE_SOURCE_DIR}/src/host"
+  "${CMAKE_SOURCE_DIR}/src/server"
+)
 add_test(NAME test_runtime_host COMMAND test_runtime_host)

@@ -19,6 +19,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -209,8 +210,10 @@ struct HostSyncGate {
   void complete(Status st) {
     {
       std::lock_guard<std::mutex> lock(mu);
-      status = std::move(st);
-      ready = true;
+      if (!ready) {
+        status = std::move(st);
+        ready = true;
+      }
     }
     cv.notify_all();
   }
@@ -219,6 +222,17 @@ struct HostSyncGate {
     std::unique_lock<std::mutex> lock(mu);
     cv.wait(lock, [this]() { return ready; });
     return status;
+  }
+};
+
+struct HostSyncGateGuard {
+  HostSyncGate* gate = nullptr;
+  bool active = false;
+  void dismiss() { active = false; }
+  ~HostSyncGateGuard() {
+    if (active && gate) {
+      gate->complete(Status::error("GPU 0 exited before HostSyncGate completion"));
+    }
   }
 };
 
@@ -269,8 +283,10 @@ struct MtpDeviceWeights {
 };
 
 struct QsaRadixSnapHeader {
-  uint32_t magic = 0x51534132U;  // "QSA2" (includes per-layer seq_len + h39 tail)
+  uint32_t magic = 0x51534133U;  // "QSA3" (includes profile + engram_mode + kv_mode)
   uint32_t kv_mode = 0;
+  uint32_t profile = 0;
+  uint32_t engram_mode = 0;
   int32_t seq_len = 0;
   int32_t num_blocks = 0;
   int32_t num_layers = 0;
@@ -377,6 +393,12 @@ struct PendingRequest {
   bool done = false;
   Status final_status = Status::ok();
   std::atomic<bool> cancelled{false};
+  std::shared_ptr<std::atomic<bool>> external_cancel;
+
+  bool is_cancelled() const {
+    return cancelled.load(std::memory_order_relaxed) ||
+           (external_cancel && external_cancel->load(std::memory_order_relaxed));
+  }
 
   void push_token(const StreamedToken& tok) {
     {
@@ -408,10 +430,11 @@ struct SlotState {
   std::chrono::steady_clock::time_point first_tok_time;
 
   std::vector<int32_t> context;
+  std::vector<int32_t> radix_key_tokens;
   int32_t prompt_len = 0;
   int32_t prefill_pos = 0;
-  int32_t snapshot_target_len = -1;
-  bool radix_snapshot_saved = false;
+  std::vector<int32_t> snapshot_targets;
+  size_t next_snapshot_idx = 0;
   int32_t prefix_hit_tokens = 0;
 
   std::vector<int32_t> prompt_pos_3xT;
@@ -430,18 +453,22 @@ struct SlotState {
   int32_t last_tok = 0;
   uint32_t generated_count = 0;
   uint32_t decode_steps = 0;
+  uint32_t peak_batch_size = 1;
+  std::string final_finish_reason;
   double ttft_ms = 0.0;
   double prefill_tps = 0.0;
   bool initialized = false;
+  std::unordered_map<int32_t, int32_t> generated_tok_counts;
 
   void clear_for_free() {
     phase = Phase::Free;
     req.reset();
     context.clear();
+    radix_key_tokens.clear();
     prompt_len = 0;
     prefill_pos = 0;
-    snapshot_target_len = -1;
-    radix_snapshot_saved = false;
+    snapshot_targets.clear();
+    next_snapshot_idx = 0;
     prefix_hit_tokens = 0;
     prompt_pos_3xT.clear();
     mrope_delta = 0;
@@ -457,9 +484,12 @@ struct SlotState {
     last_tok = 0;
     generated_count = 0;
     decode_steps = 0;
+    peak_batch_size = 1;
+    final_finish_reason.clear();
     ttft_ms = 0.0;
     prefill_tps = 0.0;
     initialized = false;
+    generated_tok_counts.clear();
   }
 };
 
@@ -467,16 +497,29 @@ struct SlotState {
 
 struct ModelRunner::Impl {
   static constexpr int32_t kMaxSlots = static_cast<int32_t>(RuntimeConfig::kMaxSupportedBatchSize);
-  static constexpr int32_t kMaxDecodeM = 5;  // Supports MTP K=0..4 (verify M=1..5) and Batched B=1..4
+  static constexpr int32_t kMaxMtpVerifyM = 5;  // Supports MTP K=0..4 (verify M=1..5)
+  static constexpr int32_t kMaxDecodeM =
+      (kMaxSlots > kMaxMtpVerifyM) ? kMaxSlots : kMaxMtpVerifyM;  // Supports Batched B=1..16
+  static constexpr int32_t kMaxSoloGraphSlots = 4;  // Solo B=1 graphs kept lean on slots 0..3
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+
+  static constexpr bool is_batched_graph_size(int32_t b) {
+    return b == 2 || b == 3 || b == 4 || b == 6 || b == 8 || b == 12 || b == 16;
+  }
 
   ModelConfig model_cfg;
   RuntimeConfig rt_cfg;
   host::TelemetryCollector* telemetry = nullptr;
   bool ready = false;
   bool has_pack = false;
+  bool verbose_log = false;
   bool profile_timing = false;
   RequestTimingReport req_timing;
+
+  void log_diag(const char* tag, const std::string& msg, bool force = false) const {
+    if (!force && !verbose_log) return;
+    ait::log_diag_line(tag, msg);
+  }
 
   int32_t max_slots = kMaxSlots;
   int32_t max_blocks_per_slot = 65536;
@@ -487,6 +530,7 @@ struct ModelRunner::Impl {
   std::mutex sched_mu;
   std::condition_variable sched_cv;
   std::condition_variable pause_cv;
+  std::condition_variable cancel_drain_cv;
   std::deque<std::shared_ptr<PendingRequest>> pending_queue;
   bool stop_scheduler = false;
   bool pause_requested = false;
@@ -494,6 +538,8 @@ struct ModelRunner::Impl {
   std::thread scheduler_thread;
 
   std::array<SlotState, kMaxSlots> slots;
+  std::array<std::shared_ptr<PendingRequest>, kMaxSlots> active_slot_reqs;
+  std::array<ActiveSlotInfo, kMaxSlots> slot_snapshots;
   int32_t next_prefill_rr = 0;
 
   std::atomic<uint32_t> active_requests{0};
@@ -510,6 +556,108 @@ struct ModelRunner::Impl {
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
 
+  // Thread-safe Host LRU Cache for Vision Embeddings (max 64 items / 256 MiB):
+  // Multi-turn Codex / DeepSeek Harness screenshot sessions reuse historical image embeddings
+  // in 0.0 ms without re-running the 27-layer ViT!
+  struct VisionCacheKey {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint64_t byte_len = 0;
+    uint8_t kind = 0;
+    uint32_t fps_bits = 0;
+    int32_t max_frames = 0;
+    int64_t max_pixels = 0;
+    bool operator==(const VisionCacheKey& o) const {
+      return h1 == o.h1 && h2 == o.h2 && byte_len == o.byte_len && kind == o.kind &&
+             fps_bits == o.fps_bits && max_frames == o.max_frames && max_pixels == o.max_pixels;
+    }
+  };
+  struct VisionCacheKeyHash {
+    size_t operator()(const VisionCacheKey& k) const {
+      return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ULL) ^ k.byte_len ^
+                                 (static_cast<uint64_t>(k.kind) << 56));
+    }
+  };
+  struct VisionCacheEntry {
+    VisionCacheKey key;
+    std::array<int32_t, 3> grid_thw = {0, 0, 0};
+    std::vector<uint16_t> embeddings_bf16;
+  };
+  std::mutex vis_cache_mu;
+  std::list<VisionCacheEntry> vis_cache_lru;
+  std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash>
+      vis_cache_map;
+  size_t vis_cache_bytes = 0;
+  static constexpr size_t kMaxVisCacheEntries = 64;
+  static constexpr size_t kMaxVisCacheBytes = 256ULL * 1024 * 1024;
+
+  VisionCacheKey make_vis_cache_key(const host::MediaInput& mi) const {
+    VisionCacheKey k{};
+    k.byte_len = mi.raw_bytes.size();
+    k.kind = static_cast<uint8_t>(mi.kind);
+    std::memcpy(&k.fps_bits, &mi.video_fps, sizeof(uint32_t));
+    k.max_frames = mi.max_frames;
+    const bool is_vid = (mi.kind == host::MediaInput::Kind::VideoBytes ||
+                         mi.kind == host::MediaInput::Kind::VideoFile);
+    k.max_pixels = is_vid ? std::min<int64_t>(model_cfg.vision.video_max_pixels, 4194304LL)
+                          : std::min<int64_t>(model_cfg.vision.image_max_pixels, 3145728LL);
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    const uint8_t* p = mi.raw_bytes.data();
+    const size_t n = mi.raw_bytes.size();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      h1 = (h1 ^ w) * 1099511628211ULL;
+      h2 = ((h2 << 7) | (h2 >> 57)) ^ (w * 0xbf58476d1ce4e5b9ULL);
+    }
+    for (; i < n; ++i) {
+      h1 = (h1 ^ p[i]) * 1099511628211ULL;
+      h2 = (h2 * 31ULL) ^ p[i];
+    }
+    k.h1 = h1;
+    k.h2 = h2;
+    return k;
+  }
+
+  bool vis_cache_lookup(const VisionCacheKey& k,
+                        std::array<int32_t, 3>& out_grid,
+                        std::vector<uint16_t>& out_emb) {
+    std::lock_guard<std::mutex> lock(vis_cache_mu);
+    auto it = vis_cache_map.find(k);
+    if (it == vis_cache_map.end()) return false;
+    vis_cache_lru.splice(vis_cache_lru.begin(), vis_cache_lru, it->second);
+    out_grid = it->second->grid_thw;
+    out_emb = it->second->embeddings_bf16;
+    return true;
+  }
+
+  void vis_cache_insert(const VisionCacheKey& k,
+                        const std::array<int32_t, 3>& grid,
+                        std::vector<uint16_t> emb) {
+    const size_t entry_bytes = emb.size() * sizeof(uint16_t);
+    if (entry_bytes == 0 || entry_bytes > kMaxVisCacheBytes) return;
+    std::lock_guard<std::mutex> lock(vis_cache_mu);
+    auto it = vis_cache_map.find(k);
+    if (it != vis_cache_map.end()) {
+      vis_cache_bytes -= it->second->embeddings_bf16.size() * sizeof(uint16_t);
+      vis_cache_lru.erase(it->second);
+      vis_cache_map.erase(it);
+    }
+    while ((vis_cache_lru.size() >= kMaxVisCacheEntries ||
+            vis_cache_bytes + entry_bytes > kMaxVisCacheBytes) &&
+           !vis_cache_lru.empty()) {
+      const auto& back = vis_cache_lru.back();
+      vis_cache_bytes -= back.embeddings_bf16.size() * sizeof(uint16_t);
+      vis_cache_map.erase(back.key);
+      vis_cache_lru.pop_back();
+    }
+    vis_cache_lru.push_front(VisionCacheEntry{k, grid, std::move(emb)});
+    vis_cache_map[k] = vis_cache_lru.begin();
+    vis_cache_bytes += entry_bytes;
+  }
+
   PinnedHostPool::Allocation host_embed_pinned;
   const uint16_t* embed_table_bf16 = nullptr;
   int32_t embed_vocab_size = 0;
@@ -521,6 +669,9 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_dyn_pos_stage;       // [0]=main_sp, [1]=main_sl, [2]=mtp_sp, [3]=mtp_sl
   PinnedHostPool::Allocation h_batched_meta_stage;  // [0..3]=slot_ids, [4..7]=sp, [8..11]=sl, [12..15]=delta
   PinnedHostPool::Allocation h_bt_shadow;           // [max_slots * max_blocks_per_slot] int32 race-free shadow
+  PinnedHostPool::Allocation h_pen_ids_stage;       // [4096] int32 for repetition/presence/frequency penalties
+  PinnedHostPool::Allocation h_pen_cnts_stage;      // [4096] int32 counts
+  static constexpr int32_t kMaxPenaltyTokens = 4096;
 
   struct QsaTailBackup {
     void* tail_bf16 = nullptr;
@@ -545,12 +696,12 @@ struct ModelRunner::Impl {
     int32_t* d_mtp_dyn_start_pos = nullptr;
     int32_t* d_mtp_dyn_seq_len = nullptr;
 
-    // Device-resident per-step batched metadata block (16 contiguous int32s, 1-copy H2D in Graph!)
+    // Device-resident per-step batched metadata block (4 * kMaxSlots contiguous int32s, 1-copy H2D!)
     int32_t* d_batched_meta = nullptr;
-    int32_t* d_slot_ids = nullptr;              // [4]
-    int32_t* d_start_pos_per_slot = nullptr;    // [4]
-    int32_t* d_seq_len_per_slot = nullptr;      // [4]
-    int32_t* d_mrope_delta_per_slot = nullptr;  // [4]
+    int32_t* d_slot_ids = nullptr;              // [kMaxSlots]
+    int32_t* d_start_pos_per_slot = nullptr;    // [kMaxSlots]
+    int32_t* d_seq_len_per_slot = nullptr;      // [kMaxSlots]
+    int32_t* d_mrope_delta_per_slot = nullptr;  // [kMaxSlots]
 
     // Fixed main 40-layer decode scratch (max M = kMaxDecodeM = 5)
     TensorView d_hc;
@@ -597,6 +748,8 @@ struct ModelRunner::Impl {
     TensorView d_draft_in;
     TensorView d_acc_out;
     TensorView d_num_acc_out;
+    TensorView d_pen_ids;
+    TensorView d_pen_cnts;
 
     // Lightweight MTP Verify Replay Cache (~1.9 MiB inside existing DeviceArena)
     std::vector<TensorView> verify_dn_qkv;
@@ -622,6 +775,16 @@ struct ModelRunner::Impl {
     bool kv_copy_ev_recorded = false;
     DeviceArena arena;
     DecodeScratch dec;
+    // Reusable per-GPU pinned buffers + O(1) generation-stamp arrays for tiered KV miss resolution
+    PinnedHostPool::Allocation h_miss_cnt_stage;
+    PinnedHostPool::Allocation h_miss_stage;
+    PinnedHostPool::Allocation h_sel_stage;
+    size_t miss_stage_elems = 0;
+    std::vector<uint32_t> miss_seen_gen;
+    std::vector<uint32_t> prot_seen_gen;
+    uint32_t seen_gen_counter = 1;
+    std::vector<host::KvPagedBlockRef> dedup_misses_scratch;
+    std::vector<int32_t> protected_phys_scratch;
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
     std::vector<cudaEvent_t> timing_events;
 #endif
@@ -666,17 +829,17 @@ struct ModelRunner::Impl {
     size_t qsa_block_kv_bytes = 0;
     int32_t qsa_gpu_slots = 0;
 
-    // Captured CUDA Graphs:
-    //   - Single-slot B=1: decode_graphs[slot][m] (m=1..5) + mtp_draft_graphs[slot]
-    //   - Batched B=2..4:  batched_decode_graphs[B] (dynamic d_slot_ids[B] on device!)
-    std::array<std::array<CudaGraph, 6>, kMaxSlots> decode_graphs;
-    std::array<std::array<bool, 6>, kMaxSlots> graph_captured{};
-    std::array<std::array<bool, 6>, kMaxSlots> graph_warmed_up{};
-    std::array<std::array<bool, 6>, kMaxSlots> graph_failed{};
-    std::array<CudaGraph, kMaxSlots> mtp_draft_graphs;
-    std::array<bool, kMaxSlots> mtp_graph_captured{};
-    std::array<bool, kMaxSlots> mtp_graph_warmed_up{};
-    std::array<bool, kMaxSlots> mtp_graph_failed{};
+    // Captured CUDA Graphs (memory-lean for 16-slot RTX 3060 budget):
+    //   - Single-slot B=1: decode_graphs[0..3][m] (m=1..5) + mtp_draft_graphs[0..3]
+    //   - Batched B:       batched_decode_graphs[B] for key sizes B in {2,3,4,6,8,12,16}
+    std::array<std::array<CudaGraph, 6>, kMaxSoloGraphSlots> decode_graphs;
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_captured{};
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_warmed_up{};
+    std::array<std::array<bool, 6>, kMaxSoloGraphSlots> graph_failed{};
+    std::array<CudaGraph, kMaxSoloGraphSlots> mtp_draft_graphs;
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_captured{};
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_warmed_up{};
+    std::array<bool, kMaxSoloGraphSlots> mtp_graph_failed{};
 
     std::array<CudaGraph, kMaxSlots + 1> batched_decode_graphs;
     std::array<bool, kMaxSlots + 1> batched_graph_captured{};
@@ -767,10 +930,32 @@ struct ModelRunner::Impl {
   double ema_slot_decode_tps = 0.0;
 
   Status run_dual_gpu(const std::function<Status(int)>& fn) {
-    gpus[0].worker.submit([&]() { return fn(0); });
-    gpus[1].worker.submit([&]() { return fn(1); });
+    gpus[0].worker.submit([&]() {
+      Status s = fn(0);
+      if (!s) comm.signal_abort();
+      return s;
+    });
+    gpus[1].worker.submit([&]() {
+      Status s = fn(1);
+      if (!s) comm.signal_abort();
+      return s;
+    });
     Status s0 = gpus[0].worker.wait();
     Status s1 = gpus[1].worker.wait();
+    if (comm.is_aborted_or_timed_out()) {
+      log_diag("ait-err",
+               "DualGpuComm abort/timeout triggered; synchronizing streams and resetting comm state",
+               true);
+      gpus[0].compute_stream.synchronize();
+      gpus[1].compute_stream.synchronize();
+      gpus[0].copy_stream.synchronize();
+      gpus[1].copy_stream.synchronize();
+      comm.reset_state();
+      invalidate_cuda_graphs();
+      if (!s0) return s0;
+      if (!s1) return s1;
+      return Status::error("DualGpuComm safety timeout/abort triggered; comm epoch reset cleanly");
+    }
     if (!s0) return s0;
     return s1;
   }
@@ -778,7 +963,7 @@ struct ModelRunner::Impl {
   void invalidate_cuda_graphs() {
     for (int g = 0; g < 2; ++g) {
       auto& dev = gpus[static_cast<size_t>(g)];
-      for (int s = 0; s < kMaxSlots; ++s) {
+      for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
         for (size_t k = 0; k < dev.decode_graphs[static_cast<size_t>(s)].size(); ++k) {
           dev.decode_graphs[static_cast<size_t>(s)][k].destroy();
           dev.graph_captured[static_cast<size_t>(s)][k] = false;
@@ -805,7 +990,7 @@ struct ModelRunner::Impl {
     for (int b = 2; b <= kMaxSlots; ++b) {
       if (dev0.batched_graph_captured[static_cast<size_t>(b)]) return true;
     }
-    for (int s = 0; s < kMaxSlots; ++s) {
+    for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
       for (size_t m = 1; m < 6; ++m) {
         if (dev0.graph_captured[static_cast<size_t>(s)][m]) return true;
       }
@@ -822,7 +1007,8 @@ struct ModelRunner::Impl {
 
     const int32_t H = model_cfg.hidden_size;             // 2048
     const int32_t HC_DIM = model_cfg.hc_stream_dim();    // 8192
-    const int32_t M = kMaxDecodeM;                       // 5
+    const int32_t M = kMaxDecodeM;                       // 16
+    const int32_t MV = kMaxMtpVerifyM;                   // 5 (B=1 MTP verify replay only)
     const int32_t n_dn = std::max<int32_t>(1, model_cfg.num_deltanet_layers());
     const int32_t n_qsa = std::max<int32_t>(1, model_cfg.num_qsa_layers());
     const int32_t v_local = std::max<int32_t>(1, model_cfg.deltanet_num_v_heads / 2);
@@ -841,11 +1027,12 @@ struct ModelRunner::Impl {
     d.ws_bytes = kSharedWsBytes;
     d.ws = dev.arena.alloc(d.ws_bytes, 256);
 
-    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(32 * sizeof(int32_t), 256));
+    const size_t dyn_elems = static_cast<size_t>(16 + 4 * kMaxSlots);
+    int32_t* dyn_block = static_cast<int32_t*>(dev.arena.alloc(dyn_elems * sizeof(int32_t), 256));
     if (!d.ws || !dyn_block) {
       return Status::error("Failed to reserve fixed DecodeScratch from DeviceArena");
     }
-    memset_device_zero(dev.device_id, dyn_block, 32 * sizeof(int32_t),
+    memset_device_zero(dev.device_id, dyn_block, dyn_elems * sizeof(int32_t),
                        dev.compute_stream.native_handle());
     d.d_dyn_start_pos = dyn_block + 0;
     d.d_dyn_seq_len = dyn_block + 1;
@@ -853,10 +1040,10 @@ struct ModelRunner::Impl {
     d.d_mtp_dyn_seq_len = dyn_block + 3;
 
     d.d_batched_meta = dyn_block + 16;
-    d.d_slot_ids = d.d_batched_meta + 0;
-    d.d_start_pos_per_slot = d.d_batched_meta + 4;
-    d.d_seq_len_per_slot = d.d_batched_meta + 8;
-    d.d_mrope_delta_per_slot = d.d_batched_meta + 12;
+    d.d_slot_ids = d.d_batched_meta + 0 * kMaxSlots;
+    d.d_start_pos_per_slot = d.d_batched_meta + 1 * kMaxSlots;
+    d.d_seq_len_per_slot = d.d_batched_meta + 2 * kMaxSlots;
+    d.d_mrope_delta_per_slot = d.d_batched_meta + 3 * kMaxSlots;
 
     d.d_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
     d.d_hc_ple = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
@@ -894,28 +1081,30 @@ struct ModelRunner::Impl {
     d.d_h39_verify = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
 
     d.d_mtp_h_cur = dev.arena.alloc_tensor({1, HC_DIM}, DType::BF16);
-    d.d_mtp_emb = dev.arena.alloc_tensor({M, H}, DType::BF16);
-    d.d_mtp_hc = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
-    d.d_mtp_h_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    d.d_mtp_emb = dev.arena.alloc_tensor({MV, H}, DType::BF16);
+    d.d_mtp_hc = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
+    d.d_mtp_h_in = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
     d.d_tok_out = dev.arena.alloc_tensor({M}, DType::INT32);
-    d.d_draft_in = dev.arena.alloc_tensor({M}, DType::INT32);
-    d.d_acc_out = dev.arena.alloc_tensor({M}, DType::INT32);
+    d.d_draft_in = dev.arena.alloc_tensor({MV}, DType::INT32);
+    d.d_acc_out = dev.arena.alloc_tensor({MV}, DType::INT32);
     d.d_num_acc_out = dev.arena.alloc_tensor({1}, DType::INT32);
+    d.d_pen_ids = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
+    d.d_pen_cnts = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
 
     d.verify_dn_qkv.resize(static_cast<size_t>(n_dn));
     d.verify_dn_z.resize(static_cast<size_t>(n_dn));
     d.verify_dn_a.resize(static_cast<size_t>(n_dn));
     d.verify_dn_b.resize(static_cast<size_t>(n_dn));
     for (int32_t i = 0; i < n_dn; ++i) {
-      d.verify_dn_qkv[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, qkv_dim_local}, DType::BF16);
-      d.verify_dn_z[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, z_dim_local}, DType::BF16);
-      d.verify_dn_a[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
-      d.verify_dn_b[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
+      d.verify_dn_qkv[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, qkv_dim_local}, DType::BF16);
+      d.verify_dn_z[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, z_dim_local}, DType::BF16);
+      d.verify_dn_a[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, v_local}, DType::BF16);
+      d.verify_dn_b[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, MV, v_local}, DType::BF16);
     }
-    d.verify_ple_hc_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    d.verify_ple_hc_in = dev.arena.alloc_tensor({MV, HC_DIM}, DType::BF16);
     d.verify_qsa_idx_k.resize(static_cast<size_t>(n_qsa));
     for (int32_t q = 0; q < n_qsa; ++q) {
-      d.verify_qsa_idx_k[static_cast<size_t>(q)] = dev.arena.alloc_tensor({1, M, idx_hkv, idx_hd}, DType::BF16);
+      d.verify_qsa_idx_k[static_cast<size_t>(q)] = dev.arena.alloc_tensor({1, MV, idx_hkv, idx_hd}, DType::BF16);
     }
 
     if (d.d_logits.empty() || d.d_h39_pool.empty() || d.verify_dn_qkv.back().empty() ||
@@ -1530,11 +1719,21 @@ struct ModelRunner::Impl {
 
   // Immediately release a completed/cancelled slot's physical blocks & tiered KV hot slots!
   void release_slot_resources(int32_t slot_id) {
+    const bool is_tiered =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (is_tiered) {
+      // Ensure any in-flight D2H cold-RAM archive finishes BEFORE freeing physical IDs / hot slots!
+      run_dual_gpu([&](int g) -> Status {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        dev.copy_stream.synchronize();
+        dev.kv_copy_ev_recorded = false;
+        return Status::ok();
+      });
+    }
+
     std::vector<int32_t> freed_phys;
     block_allocator.free_slot(slot_id, &freed_phys);
 
-    const bool is_tiered =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     if (is_tiered && !freed_phys.empty()) {
       const int32_t n_qsa = static_cast<int32_t>(gpus[0].qsa_caches.size());
       for (int g = 0; g < 2; ++g) {
@@ -1638,7 +1837,7 @@ struct ModelRunner::Impl {
 
     const bool use_fixed = (!is_prefill && dev.dec.allocated && num_tokens <= kMaxDecodeM);
     const bool direct_replay_idx_k =
-        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM &&
+        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
          qsa_cache_idx >= 0 &&
          static_cast<size_t>(qsa_cache_idx) < dev.dec.verify_qsa_idx_k.size());
 
@@ -1771,7 +1970,8 @@ struct ModelRunner::Impl {
 
     // Tiered KV (eager mode only; graph mode handles prepare/archive around cudaGraphLaunch!)
     if (is_tiered && !graph_capture_mode) {
-      if (dev.kv_copy_ev_recorded && host::kv_tier_has_evictions(kv_tier, g, qsa_cache_idx)) {
+      // Wait for prior copy_stream archive BEFORE preparing write slots (prevents first-eviction race!)
+      if (dev.kv_copy_ev_recorded) {
         dev.kv_copy_ev.wait_on(dev.compute_stream);
       }
       std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(num_blks));
@@ -1790,9 +1990,6 @@ struct ModelRunner::Impl {
           cache.k_scales.empty() ? nullptr : cache.k_scales.data,
           cache.v_scales.empty() ? nullptr : cache.v_scales.data, cs, assigned_slots, any_evicted);
       if (!st) return st;
-      if (any_evicted && dev.kv_copy_ev_recorded) {
-        dev.kv_copy_ev.wait_on(dev.compute_stream);
-      }
     }
 
     st = kernels::qsa::qsa_kv_append(d_k, d_v, d_idx_k, cache, start_pos, cs);
@@ -1839,55 +2036,226 @@ struct ModelRunner::Impl {
     st = kernels::qsa::qsa_indexer_topk(d_idx_q, cache, d_sel, d_miss, d_miss_cnt, ws, ws_bytes, cs);
     if (!st) return st;
 
+    bool subchunked_prefill_done = false;
     if (is_tiered && !graph_capture_mode) {
+      const int32_t num_queries_stat = is_prefill ? num_tokens : 1;
       if (!host::kv_tier_has_evictions(kv_tier, g, qsa_cache_idx)) {
-        host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr, 0,
-                                           nullptr, max_blocks_per_slot, nullptr, nullptr, nullptr,
-                                           nullptr, xs);
+        host::kv_tier_record_hot_hit(kv_tier, num_queries_stat);
       } else {
-        std::vector<int32_t> h_miss_counts(static_cast<size_t>(num_tokens), 0);
-        cuda_memcpy_async(h_miss_counts.data(), d_miss_cnt.data,
-                          h_miss_counts.size() * sizeof(int32_t), MemorySpace::Host,
-                          MemorySpace::Device, cs);
-        dev.compute_stream.synchronize();
+        const bool use_pinned_mc =
+            (dev.h_miss_cnt_stage.host_ptr != nullptr &&
+             static_cast<size_t>(num_tokens) * sizeof(int32_t) <= dev.h_miss_cnt_stage.nbytes);
+        std::vector<int32_t> h_miss_counts_fb;
+        int32_t* h_mc_ptr = nullptr;
+        MemorySpace mc_space = MemorySpace::Host;
+        if (use_pinned_mc) {
+          h_mc_ptr = static_cast<int32_t*>(dev.h_miss_cnt_stage.host_ptr);
+          mc_space = MemorySpace::PinnedHost;
+        } else {
+          h_miss_counts_fb.assign(static_cast<size_t>(num_tokens), 0);
+          h_mc_ptr = h_miss_counts_fb.data();
+        }
+        st = cuda_memcpy_async(h_mc_ptr, d_miss_cnt.data,
+                               static_cast<size_t>(num_tokens) * sizeof(int32_t), mc_space,
+                               MemorySpace::Device, cs);
+        if (!st) return st;
+        st = dev.compute_stream.synchronize();
+        if (!st) return st;
         int32_t max_row_miss = 0;
-        for (int32_t mc : h_miss_counts) max_row_miss = std::max(max_row_miss, mc);
+        for (int32_t r = 0; r < num_tokens; ++r) {
+          max_row_miss = std::max(max_row_miss, h_mc_ptr[r]);
+        }
         if (max_row_miss > 0) {
           const size_t total_sel =
               static_cast<size_t>(num_tokens) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
-          std::vector<int32_t> all_misses(total_sel, -1);
-          std::vector<int32_t> all_sel(total_sel, -1);
-          cuda_memcpy_async(all_misses.data(), d_miss.data, all_misses.size() * sizeof(int32_t),
-                            MemorySpace::Host, MemorySpace::Device, xs);
-          cuda_memcpy_async(all_sel.data(), d_sel.data, all_sel.size() * sizeof(int32_t),
-                            MemorySpace::Host, MemorySpace::Device, xs);
-          dev.copy_stream.synchronize();
+          const bool use_pinned_sel =
+              (dev.h_miss_stage.host_ptr != nullptr && dev.h_sel_stage.host_ptr != nullptr &&
+               total_sel <= dev.miss_stage_elems);
+          std::vector<int32_t> all_misses_fb, all_sel_fb;
+          int32_t* all_misses_ptr = nullptr;
+          int32_t* all_sel_ptr = nullptr;
+          MemorySpace sel_space = MemorySpace::Host;
+          if (use_pinned_sel) {
+            all_misses_ptr = static_cast<int32_t*>(dev.h_miss_stage.host_ptr);
+            all_sel_ptr = static_cast<int32_t*>(dev.h_sel_stage.host_ptr);
+            sel_space = MemorySpace::PinnedHost;
+          } else {
+            all_misses_fb.assign(total_sel, -1);
+            all_sel_fb.assign(total_sel, -1);
+            all_misses_ptr = all_misses_fb.data();
+            all_sel_ptr = all_sel_fb.data();
+          }
+          st = cuda_memcpy_async(all_misses_ptr, d_miss.data, total_sel * sizeof(int32_t),
+                                 sel_space, MemorySpace::Device, xs);
+          if (!st) return st;
+          st = cuda_memcpy_async(all_sel_ptr, d_sel.data, total_sel * sizeof(int32_t),
+                                 sel_space, MemorySpace::Device, xs);
+          if (!st) return st;
+          st = dev.copy_stream.synchronize();
+          if (!st) return st;
 
-          std::unordered_set<int32_t> uniq_phys;
-          std::vector<host::KvPagedBlockRef> dedup_misses;
+          // O(1) generation-stamp deduplication (ZERO hash-table mallocs & ZERO 1M duplicate LRU touches!)
+          if (static_cast<int32_t>(dev.miss_seen_gen.size()) < max_blocks_per_slot) {
+            dev.miss_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
+            dev.prot_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
+          }
+          auto next_gen = [&]() -> uint32_t {
+            uint32_t g_val = ++dev.seen_gen_counter;
+            if (g_val == 0) {
+              std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
+              std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
+              g_val = ++dev.seen_gen_counter;
+            }
+            return g_val;
+          };
+          const uint32_t gen = next_gen();
+
+          auto& dedup_misses = dev.dedup_misses_scratch;
+          auto& protected_phys = dev.protected_phys_scratch;
+          dedup_misses.clear();
+          protected_phys.clear();
+
           for (int32_t r = 0; r < num_tokens; ++r) {
-            const int32_t cnt = std::clamp<int32_t>(h_miss_counts[static_cast<size_t>(r)], 0,
-                                                    model_cfg.qsa_top_k_blocks);
+            const int32_t cnt =
+                std::clamp<int32_t>(h_mc_ptr[r], 0, model_cfg.qsa_top_k_blocks);
+            const size_t row_base = static_cast<size_t>(r) * model_cfg.qsa_top_k_blocks;
             for (int32_t k = 0; k < cnt; ++k) {
-              const int32_t bid =
-                  all_misses[static_cast<size_t>(r) * model_cfg.qsa_top_k_blocks + k];
+              const int32_t bid = all_misses_ptr[row_base + k];
               const int32_t phys = block_allocator.get_phys(slot_id, bid);
-              if (bid >= 0 && phys >= 0 && uniq_phys.insert(phys).second) {
+              if (bid >= 0 && phys >= 0 && phys < max_blocks_per_slot &&
+                  dev.miss_seen_gen[static_cast<size_t>(phys)] != gen) {
+                dev.miss_seen_gen[static_cast<size_t>(phys)] = gen;
                 dedup_misses.push_back({slot_id, bid, phys, false});
               }
             }
           }
-          std::vector<int32_t> protected_phys;
-          protected_phys.reserve(all_sel.size() + static_cast<size_t>(num_blks));
           for (int32_t pid : write_phys_ids) {
-            if (pid >= 0) protected_phys.push_back(pid);
+            if (pid >= 0 && pid < max_blocks_per_slot &&
+                dev.prot_seen_gen[static_cast<size_t>(pid)] != gen) {
+              dev.prot_seen_gen[static_cast<size_t>(pid)] = gen;
+              protected_phys.push_back(pid);
+            }
           }
-          for (int32_t bid : all_sel) {
+          for (size_t idx = 0; idx < total_sel; ++idx) {
+            const int32_t bid = all_sel_ptr[idx];
+            if (bid < 0) continue;
             const int32_t pid = block_allocator.get_phys(slot_id, bid);
-            if (pid >= 0) protected_phys.push_back(pid);
+            if (pid >= 0 && pid < max_blocks_per_slot &&
+                dev.prot_seen_gen[static_cast<size_t>(pid)] != gen) {
+              dev.prot_seen_gen[static_cast<size_t>(pid)] = gen;
+              protected_phys.push_back(pid);
+            }
           }
 
-          if (!dedup_misses.empty()) {
+          // Guard against ultra-long (>84K) adversarial prefill chunks whose union of selected
+          // blocks exceeds the GPU hot pool capacity: greedily sub-slice queries [q0, q1) so
+          // each sub-slice's union fits cleanly inside safe_pool_cap (zero self-eviction!).
+          const size_t safe_pool_cap =
+              static_cast<size_t>(std::max<int32_t>(1, dev.qsa_gpu_slots - 32));
+          if (is_prefill && !dedup_misses.empty() && protected_phys.size() > safe_pool_cap) {
+            subchunked_prefill_done = true;
+            const size_t out_row_bytes =
+                static_cast<size_t>(qsa_hq_local) * static_cast<size_t>(qsa_hd) * sizeof(uint16_t);
+            std::vector<int32_t> row_new_phys;
+            row_new_phys.reserve(static_cast<size_t>(model_cfg.qsa_top_k_blocks));
+            int32_t q0 = 0;
+            while (q0 < num_tokens) {
+              const uint32_t sgen = next_gen();
+              protected_phys.clear();
+              for (int32_t pid : write_phys_ids) {
+                if (pid >= 0 && pid < max_blocks_per_slot &&
+                    dev.prot_seen_gen[static_cast<size_t>(pid)] != sgen) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+              }
+              int32_t q1 = q0;
+              while (q1 < num_tokens) {
+                row_new_phys.clear();
+                const uint32_t rgen = next_gen();
+                const size_t row_base =
+                    static_cast<size_t>(q1) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(slot_id, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.prot_seen_gen[static_cast<size_t>(phys)] != sgen &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != rgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = rgen;
+                    row_new_phys.push_back(phys);
+                  }
+                }
+                if (q1 > q0 && protected_phys.size() + row_new_phys.size() > safe_pool_cap) {
+                  break;
+                }
+                for (int32_t pid : row_new_phys) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+                ++q1;
+              }
+              const int32_t sq = q1 - q0;
+              const uint32_t mgen = next_gen();
+              dedup_misses.clear();
+              for (int32_t r = q0; r < q1; ++r) {
+                const size_t row_base =
+                    static_cast<size_t>(r) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(slot_id, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != mgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = mgen;
+                    if (host::kv_tier_get_hot_slot(kv_tier, g, qsa_cache_idx, phys) < 0) {
+                      dedup_misses.push_back({slot_id, bid, phys, false});
+                    }
+                  }
+                }
+              }
+              if (!dedup_misses.empty()) {
+                std::sort(dedup_misses.begin(), dedup_misses.end(),
+                          [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                            return a.idx_phys_blk < b.idx_phys_blk;
+                          });
+                st = host::kv_tier_resolve_misses_paged(
+                    kv_tier, g, qsa_cache_idx, dedup_misses.data(),
+                    static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                    static_cast<int32_t>(protected_phys.size()),
+                    dev.d_layer_block_tables[static_cast<size_t>(qsa_cache_idx)],
+                    max_blocks_per_slot, cache.k_pool.data, cache.v_pool.data,
+                    cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+                    cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, sq);
+                if (!st) return st;
+                st = dev.copy_stream.synchronize();
+                if (!st) return st;
+              } else {
+                host::kv_tier_record_hot_hit(kv_tier, sq);
+              }
+              TensorView d_q_sub = d_q.slice_dim0(q0, sq);
+              TensorView d_gate_sub = d_gate.slice_dim0(q0, sq);
+              TensorView d_k_sub = d_k.slice_dim0(q0, sq);
+              TensorView d_v_sub = d_v.slice_dim0(q0, sq);
+              TensorView d_sel_sub = d_sel.slice_dim0(q0, sq);
+              TensorView d_attn_out_sub = TensorView::make_contiguous(
+                  static_cast<uint8_t*>(d_attn_out.data) + static_cast<size_t>(q0) * out_row_bytes,
+                  {1, sq, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+              st = kernels::qsa::qsa_prefill_attn(d_q_sub, d_gate_sub, d_k_sub, d_v_sub, cache,
+                                                  d_sel_sub, start_pos + q0, d_attn_out_sub,
+                                                  qsa_scale, ws, ws_bytes, cs);
+              if (!st) return st;
+              if (q1 < num_tokens) {
+                st = dev.compute_stream.synchronize();
+                if (!st) return st;
+              }
+              q0 = q1;
+            }
+          } else if (!dedup_misses.empty()) {
+            std::sort(dedup_misses.begin(), dedup_misses.end(),
+                      [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                        return a.idx_phys_blk < b.idx_phys_blk;
+                      });
             st = host::kv_tier_resolve_misses_paged(
                 kv_tier, g, qsa_cache_idx, dedup_misses.data(),
                 static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
@@ -1895,26 +2263,29 @@ struct ModelRunner::Impl {
                 dev.d_layer_block_tables[static_cast<size_t>(qsa_cache_idx)], max_blocks_per_slot,
                 cache.k_pool.data, cache.v_pool.data,
                 cache.k_scales.empty() ? nullptr : cache.k_scales.data,
-                cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
+                cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, num_queries_stat);
             if (!st) return st;
-            dev.copy_stream.synchronize();
+            st = dev.copy_stream.synchronize();
+            if (!st) return st;
+          } else {
+            host::kv_tier_record_hot_hit(kv_tier, num_queries_stat);
           }
         } else {
-          host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_cache_idx, nullptr, 0, nullptr, 0,
-                                             nullptr, max_blocks_per_slot, nullptr, nullptr,
-                                             nullptr, nullptr, xs);
+          host::kv_tier_record_hot_hit(kv_tier, num_queries_stat);
         }
       }
     }
 
-    if (is_prefill) {
-      st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
-                                          d_attn_out, qsa_scale, ws, ws_bytes, cs);
-    } else {
-      st = kernels::qsa::qsa_sparse_decode_attn(d_q, d_gate, cache, d_sel, d_attn_out, qsa_scale,
-                                                ws, ws_bytes, cs);
+    if (!subchunked_prefill_done) {
+      if (is_prefill) {
+        st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
+                                            d_attn_out, qsa_scale, ws, ws_bytes, cs);
+      } else {
+        st = kernels::qsa::qsa_sparse_decode_attn(d_q, d_gate, cache, d_sel, d_attn_out, qsa_scale,
+                                                  ws, ws_bytes, cs);
+      }
+      if (!st) return st;
     }
-    if (!st) return st;
 
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {num_tokens, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device,
@@ -1942,6 +2313,7 @@ struct ModelRunner::Impl {
                                   std::vector<uint8_t>& ev_tags) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope step_scope(dev.arena);
+    HostSyncGateGuard gate_guard{engram_gate, (g == 0 && engram_gate != nullptr && !graph_capture_mode)};
     void* cs = dev.compute_stream.native_handle();
     void* xs = dev.copy_stream.native_handle();
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
@@ -2047,6 +2419,7 @@ struct ModelRunner::Impl {
           if (g == 0 && engram_gate) {
             const auto ew_t0 = std::chrono::steady_clock::now();
             engram_gate->complete(engram.wait_ready(engram_ticket));
+            gate_guard.dismiss();
             if (do_time) {
               step_engram_wait_ms =
                   std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ew_t0)
@@ -2064,7 +2437,7 @@ struct ModelRunner::Impl {
           dev.engram_h2d_ev.wait_on(dev.compute_stream);
         }
 
-        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM) {
+        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM) {
           st = cuda_memcpy_async(dev.dec.verify_ple_hc_in.data, d_hc.data, d_hc.nbytes(),
                                  MemorySpace::Device, MemorySpace::Device, cs);
           if (!st) return st;
@@ -2095,7 +2468,7 @@ struct ModelRunner::Impl {
 
         TensorView d_qkv, d_z, d_a, d_b, d_dn_out;
         const bool direct_replay =
-            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxDecodeM &&
+            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
              dn_idx >= 0 && static_cast<size_t>(dn_idx) < dev.dec.verify_dn_qkv.size());
         if (use_fixed) {
           void* qkv_p = direct_replay ? dev.dec.verify_dn_qkv[static_cast<size_t>(dn_idx)].data
@@ -2288,9 +2661,11 @@ struct ModelRunner::Impl {
     }
 
     const size_t s_idx = static_cast<size_t>(slot_id);
+    const bool solo_graph_slot_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
     const bool graph_eligible =
-        (!is_prefill && rt_cfg.enable_cuda_graph && num_tokens >= 1 && num_tokens <= kMaxDecodeM &&
-         rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
+        (!is_prefill && solo_graph_slot_ok && rt_cfg.enable_cuda_graph && num_tokens >= 1 &&
+         num_tokens <= kMaxMtpVerifyM && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
+         gpus[0].dec.allocated &&
          !gpus[0].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
          !gpus[1].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
          tiered_graph_safe &&
@@ -2348,10 +2723,16 @@ struct ModelRunner::Impl {
           return Status::ok();
         });
         if (cap_st.is_ok()) {
+          log_diag("ait-graph",
+                   "captured decode graph slot=" + std::to_string(slot_id) +
+                       " M=" + std::to_string(num_tokens));
           publish_telemetry();
         } else {
-          std::cerr << "[ait-server] CUDA Graph capture (slot=" << slot_id << ", M=" << num_tokens
-                    << ") fell back to eager: " << cap_st.message << "\n";
+          log_diag("ait-warn",
+                   "CUDA Graph capture (slot=" + std::to_string(slot_id) +
+                       ", M=" + std::to_string(num_tokens) + ") fell back to eager: " +
+                       cap_st.message,
+                   true);
         }
       }
 
@@ -2378,6 +2759,9 @@ struct ModelRunner::Impl {
 
           std::vector<std::vector<int32_t>> tiered_slots;
           if (is_tiered) {
+            if (dev.kv_copy_ev_recorded) {
+              dev.kv_copy_ev.wait_on(dev.compute_stream);
+            }
             tiered_slots.resize(static_cast<size_t>(n_main_qsa));
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -2419,9 +2803,7 @@ struct ModelRunner::Impl {
                   c.k_scales.empty() ? nullptr : c.k_scales.data,
                   c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
               if (!as) return as;
-              host::kv_tier_resolve_misses_paged(kv_tier, g, q, nullptr, 0, nullptr, 0, nullptr,
-                                                 max_blocks_per_slot, nullptr, nullptr, nullptr,
-                                                 nullptr, xs);
+              host::kv_tier_record_hot_hit(kv_tier, num_tokens);
             }
             dev.kv_copy_ev.record(dev.copy_stream);
             dev.kv_copy_ev_recorded = true;
@@ -2633,7 +3015,7 @@ struct ModelRunner::Impl {
     std::vector<int32_t> write_phys_ids;
     std::vector<int32_t> assigned_slots;
     if (is_tiered && !graph_capture_mode) {
-      if (dev.kv_copy_ev_recorded && host::kv_tier_has_evictions(kv_tier, g, qsa_idx)) {
+      if (dev.kv_copy_ev_recorded) {
         dev.kv_copy_ev.wait_on(dev.compute_stream);
       }
       std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(B));
@@ -2654,9 +3036,6 @@ struct ModelRunner::Impl {
           cache.k_scales.empty() ? nullptr : cache.k_scales.data,
           cache.v_scales.empty() ? nullptr : cache.v_scales.data, cs, assigned_slots, any_evicted);
       if (!st) return st;
-      if (any_evicted && dev.kv_copy_ev_recorded) {
-        dev.kv_copy_ev.wait_on(dev.compute_stream);
-      }
     }
 
     // 2. Batched KV Append into shared k_pool / v_pool (+ scales)
@@ -2693,59 +3072,214 @@ struct ModelRunner::Impl {
     if (!st) return st;
 
     // Resolve cold KV misses across ALL B active slots simultaneously without evicting any active slot's blocks!
+    bool subbatched_decode_done = false;
     if (is_tiered && !graph_capture_mode) {
       if (!host::kv_tier_has_evictions(kv_tier, g, qsa_idx)) {
-        host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_idx, nullptr, 0, nullptr, 0, nullptr,
-                                           max_blocks_per_slot, nullptr, nullptr, nullptr, nullptr,
-                                           xs);
+        host::kv_tier_record_hot_hit(kv_tier, B);
       } else {
         std::vector<int32_t> h_miss_counts(static_cast<size_t>(B), 0);
-        cuda_memcpy_async(h_miss_counts.data(), d_miss_cnt.data,
-                          h_miss_counts.size() * sizeof(int32_t), MemorySpace::Host,
-                          MemorySpace::Device, cs);
-        dev.compute_stream.synchronize();
+        st = cuda_memcpy_async(h_miss_counts.data(), d_miss_cnt.data,
+                               h_miss_counts.size() * sizeof(int32_t), MemorySpace::Host,
+                               MemorySpace::Device, cs);
+        if (!st) return st;
+        st = dev.compute_stream.synchronize();
+        if (!st) return st;
         int32_t max_row_miss = 0;
         for (int32_t mc : h_miss_counts) max_row_miss = std::max(max_row_miss, mc);
         if (max_row_miss > 0) {
           const size_t total_sel =
               static_cast<size_t>(B) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
-          std::vector<int32_t> all_misses(total_sel, -1);
-          std::vector<int32_t> all_sel(total_sel, -1);
-          cuda_memcpy_async(all_misses.data(), d_miss.data, all_misses.size() * sizeof(int32_t),
-                            MemorySpace::Host, MemorySpace::Device, xs);
-          cuda_memcpy_async(all_sel.data(), d_sel.data, all_sel.size() * sizeof(int32_t),
-                            MemorySpace::Host, MemorySpace::Device, xs);
-          dev.copy_stream.synchronize();
+          const bool use_pinned_sel =
+              (dev.h_miss_stage.host_ptr != nullptr && dev.h_sel_stage.host_ptr != nullptr &&
+               total_sel <= dev.miss_stage_elems);
+          std::vector<int32_t> all_misses_fb, all_sel_fb;
+          int32_t* all_misses_ptr = nullptr;
+          int32_t* all_sel_ptr = nullptr;
+          MemorySpace sel_space = MemorySpace::Host;
+          if (use_pinned_sel) {
+            all_misses_ptr = static_cast<int32_t*>(dev.h_miss_stage.host_ptr);
+            all_sel_ptr = static_cast<int32_t*>(dev.h_sel_stage.host_ptr);
+            sel_space = MemorySpace::PinnedHost;
+          } else {
+            all_misses_fb.assign(total_sel, -1);
+            all_sel_fb.assign(total_sel, -1);
+            all_misses_ptr = all_misses_fb.data();
+            all_sel_ptr = all_sel_fb.data();
+          }
+          st = cuda_memcpy_async(all_misses_ptr, d_miss.data, total_sel * sizeof(int32_t),
+                                 sel_space, MemorySpace::Device, xs);
+          if (!st) return st;
+          st = cuda_memcpy_async(all_sel_ptr, d_sel.data, total_sel * sizeof(int32_t),
+                                 sel_space, MemorySpace::Device, xs);
+          if (!st) return st;
+          st = dev.copy_stream.synchronize();
+          if (!st) return st;
 
-          std::unordered_set<int32_t> uniq_phys;
-          std::vector<host::KvPagedBlockRef> dedup_misses;
-          std::vector<int32_t> protected_phys;
-          protected_phys.reserve(total_sel + static_cast<size_t>(B));
+          if (static_cast<int32_t>(dev.miss_seen_gen.size()) < max_blocks_per_slot) {
+            dev.miss_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
+            dev.prot_seen_gen.assign(static_cast<size_t>(max_blocks_per_slot), 0);
+          }
+          auto next_gen = [&]() -> uint32_t {
+            uint32_t g_val = ++dev.seen_gen_counter;
+            if (g_val == 0) {
+              std::fill(dev.miss_seen_gen.begin(), dev.miss_seen_gen.end(), 0);
+              std::fill(dev.prot_seen_gen.begin(), dev.prot_seen_gen.end(), 0);
+              g_val = ++dev.seen_gen_counter;
+            }
+            return g_val;
+          };
+          const uint32_t gen = next_gen();
+          auto& dedup_misses = dev.dedup_misses_scratch;
+          auto& protected_phys = dev.protected_phys_scratch;
+          dedup_misses.clear();
+          protected_phys.clear();
+
           for (int32_t pid : write_phys_ids) {
-            if (pid >= 0) protected_phys.push_back(pid);
+            if (pid >= 0 && pid < max_blocks_per_slot &&
+                dev.prot_seen_gen[static_cast<size_t>(pid)] != gen) {
+              dev.prot_seen_gen[static_cast<size_t>(pid)] = gen;
+              protected_phys.push_back(pid);
+            }
           }
 
           for (int32_t b = 0; b < B; ++b) {
             const int32_t sid = h_slot_ids[b];
             const int32_t cnt = std::clamp<int32_t>(h_miss_counts[static_cast<size_t>(b)], 0,
                                                     model_cfg.qsa_top_k_blocks);
+            const size_t row_base = static_cast<size_t>(b) * model_cfg.qsa_top_k_blocks;
             for (int32_t k = 0; k < cnt; ++k) {
-              const int32_t bid =
-                  all_misses[static_cast<size_t>(b) * model_cfg.qsa_top_k_blocks + k];
+              const int32_t bid = all_misses_ptr[row_base + k];
               const int32_t phys = block_allocator.get_phys(sid, bid);
-              if (bid >= 0 && phys >= 0 && uniq_phys.insert(phys).second) {
+              if (bid >= 0 && phys >= 0 && phys < max_blocks_per_slot &&
+                  dev.miss_seen_gen[static_cast<size_t>(phys)] != gen) {
+                dev.miss_seen_gen[static_cast<size_t>(phys)] = gen;
                 dedup_misses.push_back({sid, bid, phys, false});
               }
             }
             for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
-              const int32_t bid = all_sel[static_cast<size_t>(b) * model_cfg.qsa_top_k_blocks + k];
+              const int32_t bid = all_sel_ptr[row_base + k];
               if (bid < 0) continue;
               const int32_t phys = block_allocator.get_phys(sid, bid);
-              if (phys >= 0) protected_phys.push_back(phys);
+              if (phys >= 0 && phys < max_blocks_per_slot &&
+                  dev.prot_seen_gen[static_cast<size_t>(phys)] != gen) {
+                dev.prot_seen_gen[static_cast<size_t>(phys)] = gen;
+                protected_phys.push_back(phys);
+              }
             }
           }
 
-          if (!dedup_misses.empty()) {
+          // Guard against B=5..16 concurrent long-context tiered decode whose combined Top-512
+          // working set exceeds GPU hot pool capacity: greedily sub-batch slots [b0, b1) so no
+          // slot's miss-resolution can EVER evict another in-flight slot's attended KV blocks!
+          const size_t safe_pool_cap =
+              static_cast<size_t>(std::max<int32_t>(1, dev.qsa_gpu_slots - 32));
+          if (!dedup_misses.empty() && protected_phys.size() > safe_pool_cap) {
+            subbatched_decode_done = true;
+            const size_t out_row_bytes =
+                static_cast<size_t>(qsa_hq_local) * static_cast<size_t>(qsa_hd) * sizeof(uint16_t);
+            std::vector<int32_t> slot_new_phys;
+            slot_new_phys.reserve(static_cast<size_t>(model_cfg.qsa_top_k_blocks));
+            int32_t b0 = 0;
+            while (b0 < B) {
+              const uint32_t sgen = next_gen();
+              protected_phys.clear();
+              for (int32_t pid : write_phys_ids) {
+                if (pid >= 0 && pid < max_blocks_per_slot &&
+                    dev.prot_seen_gen[static_cast<size_t>(pid)] != sgen) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+              }
+              int32_t b1 = b0;
+              while (b1 < B) {
+                slot_new_phys.clear();
+                const uint32_t rgen = next_gen();
+                const int32_t sid = h_slot_ids[b1];
+                const size_t row_base =
+                    static_cast<size_t>(b1) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(sid, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.prot_seen_gen[static_cast<size_t>(phys)] != sgen &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != rgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = rgen;
+                    slot_new_phys.push_back(phys);
+                  }
+                }
+                if (b1 > b0 && protected_phys.size() + slot_new_phys.size() > safe_pool_cap) {
+                  break;
+                }
+                for (int32_t pid : slot_new_phys) {
+                  dev.prot_seen_gen[static_cast<size_t>(pid)] = sgen;
+                  protected_phys.push_back(pid);
+                }
+                ++b1;
+              }
+              const int32_t sb = b1 - b0;
+              const uint32_t mgen = next_gen();
+              dedup_misses.clear();
+              for (int32_t bi = b0; bi < b1; ++bi) {
+                const int32_t sid = h_slot_ids[bi];
+                const size_t row_base =
+                    static_cast<size_t>(bi) * static_cast<size_t>(model_cfg.qsa_top_k_blocks);
+                for (int32_t k = 0; k < model_cfg.qsa_top_k_blocks; ++k) {
+                  const int32_t bid = all_sel_ptr[row_base + k];
+                  if (bid < 0) continue;
+                  const int32_t phys = block_allocator.get_phys(sid, bid);
+                  if (phys >= 0 && phys < max_blocks_per_slot &&
+                      dev.miss_seen_gen[static_cast<size_t>(phys)] != mgen) {
+                    dev.miss_seen_gen[static_cast<size_t>(phys)] = mgen;
+                    if (host::kv_tier_get_hot_slot(kv_tier, g, qsa_idx, phys) < 0) {
+                      dedup_misses.push_back({sid, bid, phys, false});
+                    }
+                  }
+                }
+              }
+              if (!dedup_misses.empty()) {
+                std::sort(dedup_misses.begin(), dedup_misses.end(),
+                          [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                            return a.idx_phys_blk < b.idx_phys_blk;
+                          });
+                st = host::kv_tier_resolve_misses_paged(
+                    kv_tier, g, qsa_idx, dedup_misses.data(),
+                    static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
+                    static_cast<int32_t>(protected_phys.size()),
+                    dev.d_layer_block_tables[static_cast<size_t>(qsa_idx)], max_blocks_per_slot,
+                    cache.k_pool.data, cache.v_pool.data,
+                    cache.k_scales.empty() ? nullptr : cache.k_scales.data,
+                    cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, sb);
+                if (!st) return st;
+                st = dev.copy_stream.synchronize();
+                if (!st) return st;
+              } else {
+                host::kv_tier_record_hot_hit(kv_tier, sb);
+              }
+              kernels::qsa::QsaBatchedSlotViews sub_views = slot_views;
+              sub_views.batch_size = sb;
+              sub_views.d_slot_ids = slot_views.d_slot_ids + b0;
+              TensorView d_q_sub = d_q.slice_dim0(b0, sb);
+              TensorView d_gate_sub = d_gate.slice_dim0(b0, sb);
+              TensorView d_sel_sub = d_sel.slice_dim0(b0, sb);
+              TensorView d_attn_out_sub = TensorView::make_contiguous(
+                  static_cast<uint8_t*>(d_attn_out.data) + static_cast<size_t>(b0) * out_row_bytes,
+                  {sb, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
+              st = kernels::qsa::qsa_sparse_decode_attn_batched(
+                  d_q_sub, d_gate_sub, cache, sub_views, d_sel_sub, d_attn_out_sub, qsa_scale, ws,
+                  ws_bytes, cs);
+              if (!st) return st;
+              if (b1 < B) {
+                st = dev.compute_stream.synchronize();
+                if (!st) return st;
+              }
+              b0 = b1;
+            }
+          } else if (!dedup_misses.empty()) {
+            std::sort(dedup_misses.begin(), dedup_misses.end(),
+                      [](const host::KvPagedBlockRef& a, const host::KvPagedBlockRef& b) {
+                        return a.idx_phys_blk < b.idx_phys_blk;
+                      });
             st = host::kv_tier_resolve_misses_paged(
                 kv_tier, g, qsa_idx, dedup_misses.data(),
                 static_cast<int32_t>(dedup_misses.size()), protected_phys.data(),
@@ -2753,22 +3287,25 @@ struct ModelRunner::Impl {
                 dev.d_layer_block_tables[static_cast<size_t>(qsa_idx)], max_blocks_per_slot,
                 cache.k_pool.data, cache.v_pool.data,
                 cache.k_scales.empty() ? nullptr : cache.k_scales.data,
-                cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs);
+                cache.v_scales.empty() ? nullptr : cache.v_scales.data, xs, B);
             if (!st) return st;
-            dev.copy_stream.synchronize();
+            st = dev.copy_stream.synchronize();
+            if (!st) return st;
+          } else {
+            host::kv_tier_record_hot_hit(kv_tier, B);
           }
         } else {
-          host::kv_tier_resolve_misses_paged(kv_tier, g, qsa_idx, nullptr, 0, nullptr, 0, nullptr,
-                                             max_blocks_per_slot, nullptr, nullptr, nullptr, nullptr,
-                                             xs);
+          host::kv_tier_record_hot_hit(kv_tier, B);
         }
       }
     }
 
     // 4. Batched Sparse FlashDecoding across all B isolated conversations!
-    st = kernels::qsa::qsa_sparse_decode_attn_batched(d_q, d_gate, cache, slot_views, d_sel,
-                                                      d_attn_out, qsa_scale, ws, ws_bytes, cs);
-    if (!st) return st;
+    if (!subbatched_decode_done) {
+      st = kernels::qsa::qsa_sparse_decode_attn_batched(d_q, d_gate, cache, slot_views, d_sel,
+                                                        d_attn_out, qsa_scale, ws, ws_bytes, cs);
+      if (!st) return st;
+    }
 
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {B, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
@@ -2785,6 +3322,7 @@ struct ModelRunner::Impl {
                                           HostSyncGate* engram_gate,
                                           uint64_t engram_ticket) {
     auto& dev = gpus[static_cast<size_t>(g)];
+    HostSyncGateGuard gate_guard{engram_gate, (g == 0 && engram_gate != nullptr && !graph_capture_mode)};
     void* cs = dev.compute_stream.native_handle();
     void* xs = dev.copy_stream.native_handle();
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
@@ -2812,10 +3350,10 @@ struct ModelRunner::Impl {
         dev.dec.d_topk_w.data, {B, model_cfg.num_experts_per_tok}, DType::FP32,
         MemorySpace::Device, dev_id);
 
-    // 1 single 64-byte H2D copy loads d_slot_ids[4], d_start_pos_per_slot[4], d_seq_len_per_slot[4], d_mrope_delta_per_slot[4]!
+    // 1 single H2D copy loads d_slot_ids, d_start_pos_per_slot, d_seq_len_per_slot, d_mrope_delta_per_slot!
     Status st = cuda_memcpy_async(dev.dec.d_batched_meta, h_batched_meta_stage.host_ptr,
-                                  16 * sizeof(int32_t), MemorySpace::Device,
-                                  MemorySpace::PinnedHost, cs);
+                                  static_cast<size_t>(4 * kMaxSlots) * sizeof(int32_t),
+                                  MemorySpace::Device, MemorySpace::PinnedHost, cs);
     if (!st) return st;
     st = cuda_memcpy_async(d_hc.data, h_hc_stage.host_ptr, d_hc.nbytes(),
                            MemorySpace::Device, MemorySpace::PinnedHost, cs);
@@ -2844,6 +3382,7 @@ struct ModelRunner::Impl {
         } else {
           if (g == 0) {
             engram_gate->complete(engram.wait_ready(engram_ticket));
+            gate_guard.dismiss();
           }
           st = engram_gate->wait();
           if (!st) return st;
@@ -2980,17 +3519,17 @@ struct ModelRunner::Impl {
     }
 
     // 1. Stage B HC-4 embeddings, batched metadata, and B Engram 3-token windows on host!
-    std::array<int32_t, kMaxSlots> tok_ids_b = {0, 0, 0, 0};
+    std::array<int32_t, kMaxSlots> tok_ids_b{};
     std::array<host::EngramBatchedTokenWindow, kMaxSlots> engram_wins;
     auto* meta = static_cast<int32_t*>(h_batched_meta_stage.host_ptr);
-    std::memset(meta, 0, 16 * sizeof(int32_t));
+    std::memset(meta, 0, static_cast<size_t>(4 * kMaxSlots) * sizeof(int32_t));
 
     for (int32_t s = 0; s < kMaxSlots; ++s) {
       const auto& sl = slots[static_cast<size_t>(s)];
       if (sl.phase != SlotState::Phase::Free) {
-        meta[4 + s] = sl.qsa_seq_len;
-        meta[8 + s] = sl.qsa_seq_len + 1;
-        meta[12 + s] = sl.mrope_delta;
+        meta[1 * kMaxSlots + s] = sl.qsa_seq_len;
+        meta[2 * kMaxSlots + s] = sl.qsa_seq_len + 1;
+        meta[3 * kMaxSlots + s] = sl.mrope_delta;
       }
     }
     for (int32_t b = 0; b < B; ++b) {
@@ -3026,9 +3565,10 @@ struct ModelRunner::Impl {
 
     const size_t b_idx = static_cast<size_t>(B);
     const bool graph_eligible =
-        (rt_cfg.enable_cuda_graph && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
-         gpus[0].dec.allocated && !gpus[0].batched_graph_failed[b_idx] &&
-         !gpus[1].batched_graph_failed[b_idx] && tiered_graph_safe);
+        (is_batched_graph_size(B) && rt_cfg.enable_cuda_graph &&
+         rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
+         !gpus[0].batched_graph_failed[b_idx] && !gpus[1].batched_graph_failed[b_idx] &&
+         tiered_graph_safe);
 
     auto copy_h39_rows_to_slots = [&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
@@ -3059,8 +3599,8 @@ struct ModelRunner::Impl {
           auto& dev = gpus[static_cast<size_t>(g)];
           Status s = dev.batched_decode_graphs[b_idx].begin_capture(dev.compute_stream);
           if (s.is_ok()) {
-            s = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4, /*graph_capture_mode=*/true,
-                                                 nullptr, 0);
+            s = execute_40_layers_batched_on_gpu(g, B, meta, meta + kMaxSlots,
+                                                 /*graph_capture_mode=*/true, nullptr, 0);
             Status end_s = dev.batched_decode_graphs[b_idx].end_capture(dev.compute_stream);
             if (s.is_ok()) s = end_s;
           }
@@ -3074,10 +3614,13 @@ struct ModelRunner::Impl {
           return Status::ok();
         });
         if (cap_st.is_ok()) {
+          log_diag("ait-graph", "captured batched decode graph B=" + std::to_string(B));
           publish_telemetry();
         } else {
-          std::cerr << "[ait-server] Batched CUDA Graph capture (B=" << B
-                    << ") fell back to eager: " << cap_st.message << "\n";
+          log_diag("ait-warn",
+                   "Batched CUDA Graph capture (B=" + std::to_string(B) +
+                       ") fell back to eager: " + cap_st.message,
+                   true);
         }
       }
 
@@ -3089,7 +3632,7 @@ struct ModelRunner::Impl {
           tiered_phys.resize(static_cast<size_t>(B));
           for (int32_t b = 0; b < B; ++b) {
             const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
-            const int32_t sp = meta[4 + sid];
+            const int32_t sp = meta[kMaxSlots + sid];
             const int32_t lb = sp / blk_sz;
             const int32_t phys = block_allocator.get_phys(sid, lb);
             tiered_refs[static_cast<size_t>(b)] = {sid, lb, phys, (sp % blk_sz) != 0};
@@ -3104,6 +3647,9 @@ struct ModelRunner::Impl {
 
           std::vector<std::vector<int32_t>> tiered_slots;
           if (is_tiered) {
+            if (dev.kv_copy_ev_recorded) {
+              dev.kv_copy_ev.wait_on(dev.compute_stream);
+            }
             tiered_slots.resize(static_cast<size_t>(n_main_qsa));
             for (int32_t q = 0; q < n_main_qsa; ++q) {
               auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -3135,9 +3681,7 @@ struct ModelRunner::Impl {
                   c.k_scales.empty() ? nullptr : c.k_scales.data,
                   c.v_scales.empty() ? nullptr : c.v_scales.data, xs);
               if (!as) return as;
-              host::kv_tier_resolve_misses_paged(kv_tier, g, q, nullptr, 0, nullptr, 0, nullptr,
-                                                 max_blocks_per_slot, nullptr, nullptr, nullptr,
-                                                 nullptr, xs);
+              host::kv_tier_record_hot_hit(kv_tier, B);
             }
             dev.kv_copy_ev.record(dev.copy_stream);
             dev.kv_copy_ev_recorded = true;
@@ -3153,7 +3697,7 @@ struct ModelRunner::Impl {
     HostSyncGate engram_gate;
 
     Status fwd_st = run_dual_gpu([&](int g) -> Status {
-      Status st = execute_40_layers_batched_on_gpu(g, B, meta, meta + 4,
+      Status st = execute_40_layers_batched_on_gpu(g, B, meta, meta + kMaxSlots,
                                                    /*graph_capture_mode=*/false, &engram_gate,
                                                    engram_ticket);
       if (!st) return st;
@@ -3220,7 +3764,9 @@ struct ModelRunner::Impl {
       TensorView d_inj = dev.arena.alloc_tensor({num_tokens, model_cfg.hc_count}, DType::FP32);
       TensorView d_partial;
       TensorView d_pos = dev.arena.alloc_tensor({3, num_tokens}, DType::INT32);
-      if (d_emb.empty() || d_hc_mtp.empty() || !ws) return Status::ok();
+      if (d_emb.empty() || d_hc_mtp.empty() || !ws) {
+        return Status::error("GPU DeviceArena exhausted in prefill_mtp_layer_chunk");
+      }
 
       cuda_memcpy_async(d_emb.data, h_hc_stage.host_ptr, d_emb.nbytes(),
                         MemorySpace::Device, MemorySpace::PinnedHost, cs);
@@ -3413,8 +3959,9 @@ struct ModelRunner::Impl {
           !is_tiered || ((block_allocator.allocated_total() + 1 < gpus[0].qsa_gpu_slots) &&
                          !host::kv_tier_has_evictions(kv_tier, 0, mtp_qsa_idx) &&
                          !host::kv_tier_has_evictions(kv_tier, 1, mtp_qsa_idx));
+      const bool mtp_slot_graph_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
       const bool graph_eligible =
-          (rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
+          (mtp_slot_graph_ok && rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
            !gpus[1].mtp_graph_failed[s_idx] && tiered_graph_safe);
 
       if (graph_eligible && gpus[0].mtp_graph_warmed_up[s_idx]) {
@@ -3437,8 +3984,12 @@ struct ModelRunner::Impl {
             return Status::ok();
           });
           if (!cap_st) {
-            std::cerr << "[ait-server] MTP draft CUDA Graph capture (slot=" << slot_id
-                      << ") fell back to eager: " << cap_st.message << "\n";
+            log_diag("ait-warn",
+                     "MTP draft CUDA Graph capture (slot=" + std::to_string(slot_id) +
+                         ") fell back to eager: " + cap_st.message,
+                     true);
+          } else {
+            log_diag("ait-graph", "captured MTP draft graph slot=" + std::to_string(slot_id));
           }
         }
 
@@ -3452,6 +4003,9 @@ struct ModelRunner::Impl {
             void* xs = dev.copy_stream.native_handle();
             std::vector<int32_t> hot_slots;
             if (is_tiered) {
+              if (dev.kv_copy_ev_recorded) {
+                dev.kv_copy_ev.wait_on(dev.compute_stream);
+              }
               bool dummy_ev = false;
               Status ps = host::kv_tier_prepare_write_slots_paged(
                   kv_tier, g, mtp_qsa_idx, &mtp_ref, 1,
@@ -3789,22 +4343,22 @@ struct ModelRunner::Impl {
     if (block_allocator.slot_blocks(slot_id) < num_blocks) return false;
     const int32_t* slot_phys = block_allocator.slot_table_data(slot_id);
 
-    // In tiered mode, verify all `num_blocks` are resident hot in GPU before snapshotting
+    // In tiered mode, blocks up to qsa_gpu_slots can be packed seamlessly from GPU hot slots
+    // OR directly from Tier-1 Pinned Cold RAM if a concurrent slot evicted any block earlier!
     if (is_tiered) {
       if (num_blocks > gpus[0].qsa_gpu_slots) return false;
-      for (int g = 0; g < 2; ++g) {
-        for (int32_t q = 0; q < n_qsa; ++q) {
-          const int32_t layer_blks =
-              (q == n_qsa - 1) ? ((mtp_seq_len + blk_sz - 1) / blk_sz) : num_blocks;
-          for (int32_t lb = 0; lb < layer_blks; ++lb) {
-            if (host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) < 0) return false;
-          }
-        }
-      }
+      run_dual_gpu([&](int g) -> Status {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        dev.copy_stream.synchronize();
+        dev.kv_copy_ev_recorded = false;
+        return Status::ok();
+      });
     }
 
     QsaRadixSnapHeader hdr{};
     hdr.kv_mode = static_cast<uint32_t>(rt_cfg.kv_mode);
+    hdr.profile = static_cast<uint32_t>(rt_cfg.profile);
+    hdr.engram_mode = static_cast<uint32_t>(rt_cfg.engram_mode);
     hdr.seq_len = seq_len;
     hdr.num_blocks = num_blocks;
     hdr.num_layers = n_qsa;
@@ -3905,20 +4459,40 @@ struct ModelRunner::Impl {
           kv_src_slots[static_cast<size_t>(lb)] =
               is_tiered ? host::kv_tier_get_hot_slot(kv_tier, g, q, slot_phys[lb]) : slot_phys[lb];
         }
-        gather_runs_d2h(p, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        uint8_t* dst_k_base = p;
+        gather_runs_d2h(dst_k_base, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
         p += kv_slice;
-        gather_runs_d2h(p, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
+        uint8_t* dst_v_base = p;
+        gather_runs_d2h(dst_v_base, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b, cs);
         p += kv_slice;
+        uint8_t* dst_ks_base = nullptr;
+        uint8_t* dst_vs_base = nullptr;
         if (scale_slice > 0) {
-          gather_runs_d2h(p, c.k_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
+          dst_ks_base = p;
+          gather_runs_d2h(dst_ks_base, c.k_scales.data, kv_src_slots.data(), num_blocks,
+                          scale_blk_b, cs);
           p += scale_slice;
-          gather_runs_d2h(p, c.v_scales.data, kv_src_slots.data(), num_blocks, scale_blk_b, cs);
+          dst_vs_base = p;
+          gather_runs_d2h(dst_vs_base, c.v_scales.data, kv_src_slots.data(), num_blocks,
+                          scale_blk_b, cs);
           p += scale_slice;
+        }
+        if (is_tiered) {
+          for (int32_t lb = 0; lb < num_blocks; ++lb) {
+            if (kv_src_slots[static_cast<size_t>(lb)] < 0) {
+              host::kv_tier_copy_block_from_cold(
+                  kv_tier, g, q, slot_phys[lb],
+                  dst_k_base + static_cast<size_t>(lb) * kv_blk_b,
+                  dst_v_base + static_cast<size_t>(lb) * kv_blk_b,
+                  dst_ks_base ? (dst_ks_base + static_cast<size_t>(lb) * scale_blk_b) : nullptr,
+                  dst_vs_base ? (dst_vs_base + static_cast<size_t>(lb) * scale_blk_b) : nullptr);
+            }
+          }
         }
         if (bt_slice > 0) {
           auto* bt_out = reinterpret_cast<int32_t*>(p);
           for (int32_t lb = 0; lb < num_blocks; ++lb) {
-            bt_out[lb] = (kv_src_slots[static_cast<size_t>(lb)] >= 0) ? lb : -1;
+            bt_out[lb] = lb;
           }
         }
       }
@@ -3942,7 +4516,9 @@ struct ModelRunner::Impl {
     }
     QsaRadixSnapHeader hdr{};
     std::memcpy(&hdr, qsa_buf.data(), sizeof(hdr));
-    if (hdr.magic != 0x51534132U || hdr.kv_mode != static_cast<uint32_t>(rt_cfg.kv_mode) ||
+    if (hdr.magic != 0x51534133U || hdr.kv_mode != static_cast<uint32_t>(rt_cfg.kv_mode) ||
+        hdr.profile != static_cast<uint32_t>(rt_cfg.profile) ||
+        hdr.engram_mode != static_cast<uint32_t>(rt_cfg.engram_mode) ||
         hdr.num_layers != static_cast<int32_t>(gpus[0].qsa_caches.size())) {
       return false;
     }
@@ -4054,6 +4630,8 @@ struct ModelRunner::Impl {
 
         std::vector<int32_t> kv_dst_slots(static_cast<size_t>(num_blocks), -1);
         if (is_tiered) {
+          dev.copy_stream.synchronize();
+          dev.kv_copy_ev_recorded = false;
           std::vector<host::KvPagedBlockRef> refs(static_cast<size_t>(num_blocks));
           for (int32_t lb = 0; lb < num_blocks; ++lb) {
             refs[static_cast<size_t>(lb)] = {slot_id, lb, slot_phys[lb], false};
@@ -4106,60 +4684,61 @@ struct ModelRunner::Impl {
   void print_timing_report() const {
     if (!profile_timing) return;
     const auto& r = req_timing;
-    auto dump_bucket = [](const char* label, const StageTimingAccum& a) {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(3);
+    auto dump_bucket = [&](const char* label, const StageTimingAccum& a) {
       if (a.calls == 0) return;
       const double n = static_cast<double>(a.calls);
       const double sum_gpu = a.h2d_ms + a.ple_gpu_ms + a.hc4_ms + a.deltanet_ms +
                              a.qsa_indexer_ms + a.moe_ms + a.allreduce_ms + a.lm_head_ms;
       const double host_oh = std::max(0.0, a.wall_ms - a.gpu_total_ms);
-      std::cerr << std::fixed << std::setprecision(3)
-                << "[AIT-TIMING] " << label << " (calls=" << a.calls << ", tokens=" << a.tokens
-                << "):\n"
-                << "  wall/call=" << (a.wall_ms / n) << " ms | gpu_total/call="
-                << (a.gpu_total_ms / n) << " ms | host_dispatch/call="
-                << (a.host_dispatch_ms / n) << " ms | host_overhead/call=" << (host_oh / n)
-                << " ms\n"
-                << "  GPU breakdown/call (ms): "
-                << "H2D=" << (a.h2d_ms / n)
-                << " | PLE=" << (a.ple_gpu_ms / n)
-                << " (engram_wait=" << (a.engram_host_wait_ms / n) << ")"
-                << " | HC4=" << (a.hc4_ms / n)
-                << " | DeltaNet=" << (a.deltanet_ms / n)
-                << " | QSA+Idx=" << (a.qsa_indexer_ms / n)
-                << " | MoE=" << (a.moe_ms / n)
-                << " | AllReduce=" << (a.allreduce_ms / n)
-                << " | lm_head=" << (a.lm_head_ms / n)
-                << " | sum=" << (sum_gpu / n) << "\n";
+      oss << "[AIT-TIMING] " << label << " (calls=" << a.calls << ", tokens=" << a.tokens
+          << "):\n"
+          << "  wall/call=" << (a.wall_ms / n) << " ms | gpu_total/call="
+          << (a.gpu_total_ms / n) << " ms | host_dispatch/call="
+          << (a.host_dispatch_ms / n) << " ms | host_overhead/call=" << (host_oh / n)
+          << " ms\n"
+          << "  GPU breakdown/call (ms): "
+          << "H2D=" << (a.h2d_ms / n)
+          << " | PLE=" << (a.ple_gpu_ms / n)
+          << " (engram_wait=" << (a.engram_host_wait_ms / n) << ")"
+          << " | HC4=" << (a.hc4_ms / n)
+          << " | DeltaNet=" << (a.deltanet_ms / n)
+          << " | QSA+Idx=" << (a.qsa_indexer_ms / n)
+          << " | MoE=" << (a.moe_ms / n)
+          << " | AllReduce=" << (a.allreduce_ms / n)
+          << " | lm_head=" << (a.lm_head_ms / n)
+          << " | sum=" << (sum_gpu / n) << "\n";
     };
     const bool cg_active = any_cuda_graph_captured();
-    std::cerr << "[AIT-TIMING] ===== Profile=" << profile_name(rt_cfg.profile)
-              << " KV=" << kv_mode_name(rt_cfg.kv_mode)
-              << " MTP_K=" << mtp.active_steps()
-              << " MAX_BATCH=" << max_slots
-              << " CUDA_GRAPH=" << (cg_active ? "ON" : "OFF")
-              << " gen_toks=" << r.generated_tokens << " =====\n";
+    oss << "[AIT-TIMING] ===== Profile=" << profile_name(rt_cfg.profile)
+        << " KV=" << kv_mode_name(rt_cfg.kv_mode)
+        << " MTP_K=" << mtp.active_steps()
+        << " MAX_BATCH=" << max_slots
+        << " CUDA_GRAPH=" << (cg_active ? "ON" : "OFF")
+        << " gen_toks=" << r.generated_tokens << " =====\n";
     dump_bucket("PREFILL", r.prefill);
     dump_bucket("DECODE_FWD", r.decode);
-    if (r.generated_tokens > 1) {
+    if (r.generated_tokens > 1 && r.decode_total_wall_ms > 1e-3) {
       const double gen = static_cast<double>(r.generated_tokens - 1);
       const double mtp_tot = r.mtp_save_ms + r.mtp_draft_ms + r.mtp_verify_sample_ms +
                              r.mtp_rollback_replay_ms + r.mtp_cache_sync_ms;
       const double outer_oh =
           std::max(0.0, r.decode_total_wall_ms - r.decode.wall_ms - mtp_tot - r.sampling_ms);
-      std::cerr << std::fixed << std::setprecision(3)
-                << "[AIT-TIMING] DECODE_LOOP total=" << r.decode_total_wall_ms
-                << " ms (" << (r.decode_total_wall_ms / gen) << " ms/tok, "
-                << (gen * 1000.0 / std::max(1e-6, r.decode_total_wall_ms)) << " tok/s)\n"
-                << "  MTP/gen_tok (ms): save=" << (r.mtp_save_ms / gen)
-                << " | draft=" << (r.mtp_draft_ms / gen)
-                << " | verify_samp=" << (r.mtp_verify_sample_ms / gen)
-                << " | rollback_replay=" << (r.mtp_rollback_replay_ms / gen)
-                << " (count=" << r.mtp_rollbacks << ")"
-                << " | mtp_sync=" << (r.mtp_cache_sync_ms / gen)
-                << " | k0_sample=" << (r.sampling_ms / gen)
-                << " | outer_host=" << (outer_oh / gen) << "\n";
+      const double decode_tps = (gen * 1000.0) / r.decode_total_wall_ms;
+      oss << "[AIT-TIMING] DECODE_LOOP total=" << r.decode_total_wall_ms
+          << " ms (" << (r.decode_total_wall_ms / gen) << " ms/tok, "
+          << decode_tps << " tok/s)\n"
+          << "  MTP/gen_tok (ms): save=" << (r.mtp_save_ms / gen)
+          << " | draft=" << (r.mtp_draft_ms / gen)
+          << " | verify_samp=" << (r.mtp_verify_sample_ms / gen)
+          << " | rollback_replay=" << (r.mtp_rollback_replay_ms / gen)
+          << " (count=" << r.mtp_rollbacks << ")"
+          << " | mtp_sync=" << (r.mtp_cache_sync_ms / gen)
+          << " | k0_sample=" << (r.sampling_ms / gen)
+          << " | outer_host=" << (outer_oh / gen) << "\n";
     }
-    std::cerr << std::flush;
+    ait::log_stderr_atomic(oss.str());
   }
 
   // =========================================================================
@@ -4167,8 +4746,12 @@ struct ModelRunner::Impl {
   // =========================================================================
 
   bool is_stop_token(const SlotState& sl, int32_t tid) const {
+    // Stop ONLY on <|im_end|> (248046) and caller-provided stop_token_ids!
+    // Never stop chat generation on <|endoftext|> (248044) because Qwen4 occasionally emits
+    // 248044 as a document separator inside long <think> reasoning (Strata #9245).
+    if (tid == 248046) return true;
     for (int32_t e : model_cfg.eos_token_ids) {
-      if (tid == e) return true;
+      if (e != 248044 && tid == e) return true;
     }
     if (sl.req) {
       for (int32_t s : sl.req->req.stop_token_ids) {
@@ -4176,6 +4759,82 @@ struct ModelRunner::Impl {
       }
     }
     return false;
+  }
+
+  Status apply_slot_penalties(SlotState& sl, TensorView logits_view, void* cs) {
+    if (!sl.req) return Status::ok();
+    const auto& sp = sl.req->req.sampling;
+    if (sp.repetition_penalty == 1.0f && sp.frequency_penalty == 0.0f &&
+        sp.presence_penalty == 0.0f) {
+      return Status::ok();
+    }
+    auto& dev0 = gpus[0];
+    if (!dev0.dec.allocated || !h_pen_ids_stage.host_ptr || !h_pen_cnts_stage.host_ptr) {
+      return Status::ok();
+    }
+    auto* h_ids = static_cast<int32_t*>(h_pen_ids_stage.host_ptr);
+    auto* h_cnts = static_cast<int32_t*>(h_pen_cnts_stage.host_ptr);
+    int32_t n_uniq = 0;
+
+    if (sp.repetition_penalty != 1.0f && sl.generated_tok_counts.empty()) {
+      // Include recent prompt tokens for repetition_penalty on first token
+      std::unordered_map<int32_t, int32_t> tmp;
+      const size_t start = (sl.context.size() > 2048) ? (sl.context.size() - 2048) : 0;
+      for (size_t i = start; i < sl.context.size(); ++i) tmp[sl.context[i]] += 1;
+      for (const auto& [tid, cnt] : tmp) {
+        if (n_uniq >= kMaxPenaltyTokens) break;
+        h_ids[n_uniq] = tid;
+        h_cnts[n_uniq] = cnt;
+        ++n_uniq;
+      }
+    } else {
+      for (const auto& [tid, cnt] : sl.generated_tok_counts) {
+        if (n_uniq >= kMaxPenaltyTokens) break;
+        h_ids[n_uniq] = tid;
+        h_cnts[n_uniq] = cnt;
+        ++n_uniq;
+      }
+    }
+    if (n_uniq <= 0) return Status::ok();
+
+    Status st = cuda_memcpy_async(dev0.dec.d_pen_ids.data, h_ids,
+                                  static_cast<size_t>(n_uniq) * sizeof(int32_t),
+                                  MemorySpace::Device, MemorySpace::PinnedHost, cs);
+    if (!st) return st;
+    st = cuda_memcpy_async(dev0.dec.d_pen_cnts.data, h_cnts,
+                           static_cast<size_t>(n_uniq) * sizeof(int32_t), MemorySpace::Device,
+                           MemorySpace::PinnedHost, cs);
+    if (!st) return st;
+    return kernels::ops::apply_sampling_penalties(
+        logits_view, dev0.dec.d_pen_ids.as<int32_t>(), dev0.dec.d_pen_cnts.as<int32_t>(), n_uniq,
+        sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+  }
+
+  void update_slot_snapshot(const SlotState& sl) {
+    const int32_t sid = sl.slot_id;
+    if (sid < 0 || sid >= kMaxSlots) return;
+    std::lock_guard<std::mutex> lock(sched_mu);
+    auto& snap = slot_snapshots[static_cast<size_t>(sid)];
+    if (sl.phase == SlotState::Phase::Free || !sl.req) {
+      snap = ActiveSlotInfo{};
+      snap.slot_id = sid;
+      snap.phase = "free";
+      active_slot_reqs[static_cast<size_t>(sid)].reset();
+      return;
+    }
+    snap.slot_id = sid;
+    snap.request_id = sl.req->req.request_id;
+    snap.phase = (sl.phase == SlotState::Phase::Prefilling) ? "prefilling" : "decoding";
+    snap.prompt_tokens = static_cast<uint32_t>(std::max<int32_t>(0, sl.prompt_len));
+    snap.prefill_pos = static_cast<uint32_t>(std::max<int32_t>(0, sl.prefill_pos));
+    snap.generated_tokens = sl.generated_count;
+    snap.max_new_tokens = sl.req->req.max_new_tokens;
+    snap.elapsed_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                  sl.req->enqueue_time)
+            .count();
+    snap.stream = sl.req->req.stream;
+    active_slot_reqs[static_cast<size_t>(sid)] = sl.req;
   }
 
   uint32_t count_active_slots_unlocked() const {
@@ -4200,8 +4859,42 @@ struct ModelRunner::Impl {
   void complete_and_free_slot(SlotState& sl, Status st) {
     const int32_t sid = sl.slot_id;
     auto req_ptr = sl.req;
+    const bool was_cancelled = (req_ptr && req_ptr->is_cancelled());
+    if (verbose_log || !st.is_ok() || was_cancelled) {
+      const double dec_sec =
+          (sl.generated_count > 1)
+              ? std::chrono::duration<double>(std::chrono::steady_clock::now() - sl.first_tok_time)
+                    .count()
+              : 0.0;
+      const double dec_tps =
+          (sl.generated_count > 1 && dec_sec > 1e-6)
+              ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
+              : 0.0;
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << (req_ptr ? req_ptr->req.request_id : "?")
+          << " profile=" << profile_name(rt_cfg.profile)
+          << " kv=" << kv_mode_name(rt_cfg.kv_mode)
+          << " slot=" << sid
+          << " B_peak=" << sl.peak_batch_size
+          << " prompt=" << sl.prompt_len
+          << " cached=" << sl.prefix_hit_tokens
+          << " gen=" << sl.generated_count
+          << " finish=" << (sl.final_finish_reason.empty() ? (was_cancelled ? "cancelled" : "none")
+                                                           : sl.final_finish_reason)
+          << " cancel=" << (was_cancelled ? 1 : 0)
+          << " vit_ms=" << sl.vit_encode_ms
+          << " ttft_ms=" << sl.ttft_ms
+          << " prefill_tps=" << sl.prefill_tps
+          << " decode_tps=" << dec_tps
+          << " mtp_acc=" << mtp.acceptance_rate()
+          << " qsa_hot=" << kv_tier.stats().hot_hit_rate;
+      if (!st.is_ok()) oss << " err=\"" << st.message << "\"";
+      log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
+    }
     release_slot_resources(sid);
     sl.clear_for_free();
+    update_slot_snapshot(sl);
     if (req_ptr) {
       req_ptr->finish(std::move(st));
     }
@@ -4212,6 +4905,7 @@ struct ModelRunner::Impl {
       std::lock_guard<std::mutex> slock(stats_mu);
       inf_stats.active_context_len = sum_active_context_tokens();
     }
+    cancel_drain_cv.notify_all();
     publish_telemetry();
     if (act == 0 && profile_timing) {
       print_timing_report();
@@ -4241,6 +4935,7 @@ struct ModelRunner::Impl {
     st_tok.token_id = tid;
     st_tok.is_finished = finished;
     st_tok.finish_reason = reason;
+    if (finished && !reason.empty()) sl.final_finish_reason = reason;
     st_tok.ttft_ms = sl.ttft_ms;
     st_tok.decode_tps = own_decode_tps;
     st_tok.raw_tps_no_mtp = own_raw_tps;
@@ -4274,49 +4969,157 @@ struct ModelRunner::Impl {
 
     reset_slot_device_states(sid);
 
-    // 1. Native Multimodal Vision Streaming (ArenaScope releases immediately after encode!)
+    // 1. Prepare multimodal metadata & deterministic content hashes BEFORE Radix lookup so:
+    //    - Multimodal prompts build collision-free negative content-hash keys for Radix Prefix Cache!
+    //    - Images completely covered by a Radix prefix hit skip GPU ViT completely (0.0 ms, 0 RAM)!
+    //    - Uncovered historical screenshots still hit the Host Vision Embedding LRU Cache in 0.0 ms!
     std::vector<int32_t> img_grids;
     std::vector<int32_t> vid_grids;
-    if (!greq.media_inputs.empty() && rt_cfg.enable_vision) {
-      host::PreparedVisionBatch vbatch;
-      Status st = vision_preproc.preprocess(greq.media_inputs, vbatch);
-      if (!st) return st;
-      for (size_t i = 0; i < greq.media_inputs.size() && i * 3 + 2 < vbatch.grid_thw.size(); ++i) {
-        const bool is_vid = (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
+    host::PreparedVisionBatch vbatch;
+    const bool has_vision =
+        (!greq.precomputed_patches_bf16.empty() || !greq.media_inputs.empty()) &&
+        rt_cfg.enable_vision;
+    const auto& vcfg = model_cfg.vision;
+    const int32_t patch_dim =
+        vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    const int32_t merge_area = std::max<int32_t>(1, vcfg.spatial_merge_size * vcfg.spatial_merge_size);
+    const int32_t out_h = vcfg.out_hidden_size;
+
+    size_t num_vis_items = 0;
+    std::vector<VisionCacheKey> item_keys;
+    std::vector<uint64_t> item_hash64;
+    std::vector<int32_t> item_patch_start;
+    std::vector<int32_t> item_patch_count;
+    std::vector<int32_t> item_vis_start;
+    std::vector<int32_t> item_vis_count;
+
+    if (has_vision) {
+      if (sl.req && sl.req->is_cancelled()) return Status::ok();
+      Status st = Status::ok();
+      if (!greq.precomputed_patches_bf16.empty()) {
+        const int64_t num_patches =
+            static_cast<int64_t>(greq.precomputed_patches_bf16.size()) /
+            std::max<int32_t>(1, patch_dim);
+        vbatch.patches_bf16 = TensorView::make_contiguous(
+            const_cast<uint16_t*>(greq.precomputed_patches_bf16.data()), {num_patches, patch_dim},
+            DType::BF16, MemorySpace::Host, -1);
+        vbatch.grid_thw = greq.precomputed_grid_thw;
+        vbatch.cu_seqlens = greq.precomputed_cu_seqlens;
+        vbatch.max_seqlen = greq.precomputed_max_seqlen;
+        vbatch.total_llm_visual_tokens = greq.precomputed_total_vis_tokens;
+        vbatch.decode_preproc_ms = greq.precomputed_preproc_ms;
+      } else {
+        st = vision_preproc.preprocess(greq.media_inputs, vbatch);
+        if (!st) return st;
+      }
+
+      num_vis_items = std::min(greq.media_inputs.size(), vbatch.grid_thw.size() / 3);
+      if (num_vis_items == 0 && vbatch.grid_thw.size() >= 3) {
+        num_vis_items = vbatch.grid_thw.size() / 3;
+      }
+      item_keys.resize(num_vis_items);
+      item_hash64.assign(num_vis_items, 0);
+      item_patch_start.assign(num_vis_items, 0);
+      item_patch_count.assign(num_vis_items, 0);
+      item_vis_start.assign(num_vis_items, 0);
+      item_vis_count.assign(num_vis_items, 0);
+
+      int32_t patch_cursor = 0;
+      int32_t vis_tok_cursor = 0;
+      const auto* patch_bytes_base = static_cast<const uint8_t*>(vbatch.patches_bf16.data);
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t gt = vbatch.grid_thw[i * 3];
+        const int32_t gh = vbatch.grid_thw[i * 3 + 1];
+        const int32_t gw = vbatch.grid_thw[i * 3 + 2];
+        const int32_t pcnt = gt * gh * gw;
+        const int32_t vcnt = pcnt / merge_area;
+        item_patch_start[i] = patch_cursor;
+        item_patch_count[i] = pcnt;
+        item_vis_start[i] = vis_tok_cursor;
+        item_vis_count[i] = vcnt;
+        patch_cursor += pcnt;
+        vis_tok_cursor += vcnt;
+
+        const bool is_vid = (i < greq.media_inputs.size()) &&
+                            (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
                              greq.media_inputs[i].kind == host::MediaInput::Kind::VideoFile);
         auto& dst = is_vid ? vid_grids : img_grids;
-        dst.push_back(vbatch.grid_thw[i * 3]);
-        dst.push_back(vbatch.grid_thw[i * 3 + 1]);
-        dst.push_back(vbatch.grid_thw[i * 3 + 2]);
-      }
-      ArenaScope vit_out_scope0(gpus[0].arena);
-      ArenaScope vit_out_scope1(gpus[1].arena);
-      DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
-      CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
-      TensorView vis_emb0, vis_emb1;
-      st = vision_streamer.encode(vbatch, arenas, streams, comm, vis_emb0, vis_emb1,
-                                  sl.vit_encode_ms, sl.vit_h2d_ms);
-      if (!st) return st;
-      {
-        std::lock_guard<std::mutex> slock(stats_mu);
-        last_vit_encode_ms = sl.vit_encode_ms;
-        last_vit_stream_h2d_ms = sl.vit_h2d_ms;
-      }
-      publish_telemetry();
-      if (!vis_emb0.empty()) {
-        sl.h_vis_embeddings.resize(vis_emb0.nbytes() / sizeof(uint16_t));
-        st = cuda_memcpy_async(sl.h_vis_embeddings.data(), vis_emb0.data, vis_emb0.nbytes(),
-                               MemorySpace::Host, MemorySpace::Device,
-                               gpus[0].compute_stream.native_handle());
-        if (!st) return st;
-        st = gpus[0].compute_stream.synchronize();
-        if (!st) return st;
+        dst.push_back(gt);
+        dst.push_back(gh);
+        dst.push_back(gw);
+
+        uint64_t mh = 0x517cc1b727220a95ULL;
+        if (i < greq.media_inputs.size() && !greq.media_inputs[i].raw_bytes.empty()) {
+          item_keys[i] = make_vis_cache_key(greq.media_inputs[i]);
+          mh = item_keys[i].h1 ^ (item_keys[i].h2 * 0x9e3779b97f4a7c15ULL) ^
+               (item_keys[i].byte_len * 0xbf58476d1ce4e5b9ULL);
+        } else if (patch_bytes_base && pcnt > 0) {
+          const uint8_t* p = patch_bytes_base +
+                             static_cast<size_t>(item_patch_start[i]) *
+                                 static_cast<size_t>(patch_dim) * sizeof(uint16_t);
+          const size_t nbytes =
+              static_cast<size_t>(pcnt) * static_cast<size_t>(patch_dim) * sizeof(uint16_t);
+          uint64_t h1 = 14695981039346656037ULL;
+          size_t off = 0;
+          for (; off + 8 <= nbytes; off += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + off, 8);
+            h1 = (h1 ^ w) * 1099511628211ULL;
+          }
+          for (; off < nbytes; ++off) h1 = (h1 ^ p[off]) * 1099511628211ULL;
+          mh = h1;
+        }
+        mh ^= (static_cast<uint64_t>(gt) << 40) ^ (static_cast<uint64_t>(gh) << 20) ^
+              static_cast<uint64_t>(gw) ^ (is_vid ? 0xA5A5A5A5A5A5A5A5ULL : 0ULL);
+        item_hash64[i] = mh;
       }
     }
 
-    // 2. Compute exact 3D mRoPE position IDs for full prompt
+    // 2. Build prompt context, mode-namespaced deterministic multimodal Radix key tokens, & 3D mRoPE IDs
+    //    `radix_key_tokens[0]` encodes (profile, kv_mode, engram_mode) in [-2^31+1 .. -2^30] so
+    //    `speed` and `fidelity` snapshots coexist cleanly without shadowing each other across switches!
     sl.context = greq.prompt_tokens;
     sl.prompt_len = static_cast<int32_t>(greq.prompt_tokens.size());
+    const uint32_t mode_ns_bits =
+        0x40000000U |
+        ((static_cast<uint32_t>(rt_cfg.profile) & 0xFFU) << 16) |
+        ((static_cast<uint32_t>(rt_cfg.kv_mode) & 0xFFU) << 8) |
+        (static_cast<uint32_t>(rt_cfg.engram_mode) & 0xFFU);
+    sl.radix_key_tokens.clear();
+    sl.radix_key_tokens.reserve(static_cast<size_t>(sl.prompt_len) + 1ULL);
+    sl.radix_key_tokens.push_back(-static_cast<int32_t>(mode_ns_bits));
+    sl.radix_key_tokens.insert(sl.radix_key_tokens.end(), greq.prompt_tokens.begin(),
+                               greq.prompt_tokens.end());
+    if (has_vision && num_vis_items > 0) {
+      auto mix64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        uint64_t x = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        x ^= (x >> 30);
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= (x >> 27);
+        x *= 0x94d049bb133111ebULL;
+        x ^= (x >> 31);
+        return x;
+      };
+      size_t cur_item = 0;
+      int32_t local_vis_idx = 0;
+      for (int32_t pos = 0; pos < sl.prompt_len; ++pos) {
+        const int32_t tid = sl.context[static_cast<size_t>(pos)];
+        if (tid == model_cfg.image_token_id || tid == model_cfg.video_token_id) {
+          while (cur_item < num_vis_items && local_vis_idx >= item_vis_count[cur_item]) {
+            local_vis_idx -= item_vis_count[cur_item];
+            ++cur_item;
+          }
+          const uint64_t mh =
+              (cur_item < num_vis_items) ? item_hash64[cur_item] : 0xDEADBEEFCAFEBABEULL;
+          const uint32_t mag = static_cast<uint32_t>(
+              (mix64(mh, static_cast<uint64_t>(local_vis_idx)) & 0x3FFFFFFEU) | 1U);
+          // Guaranteed strictly in [-1073741823, -1] — disjoint from vocab [0..248319] AND mode tag!
+          sl.radix_key_tokens[static_cast<size_t>(pos) + 1ULL] = -static_cast<int32_t>(mag);
+          ++local_vis_idx;
+        }
+      }
+    }
+
     host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
                                      sl.prompt_pos_3xT, sl.mrope_delta);
 
@@ -4327,16 +5130,18 @@ struct ModelRunner::Impl {
     sl.qsa_seq_len = 0;
     sl.mtp_seq_len = 0;
 
-    // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore
+    // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore (ENABLED for both text AND multimodal!)
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
-    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.h_vis_embeddings.empty()) {
-      const auto match = radix_cache.lookup(greq.prompt_tokens.data(), sl.prompt_len - 1);
-      if (match.snapshot_id != 0 && match.matched_tokens > 0) {
+    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64) {
+      // Length `sl.prompt_len` = 1 mode tag + (prompt_len - 1) prompt tokens!
+      const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), sl.prompt_len);
+      if (match.snapshot_id != 0 && match.matched_tokens > 1) {
+        const int32_t matched_prompt_toks = match.matched_tokens - 1;
         const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
         const size_t dn_ple_size = 2ULL * (gpus[0].deltanet_single_slot_bytes +
                                            gpus[0].ple_conv_single_slot_bytes + h39_b);
         const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
-        const int32_t m_blks = (match.matched_tokens + blk_sz - 1) / blk_sz;
+        const int32_t m_blks = (matched_prompt_toks + blk_sz - 1) / blk_sz;
         const size_t est_qsa_size =
             sizeof(QsaRadixSnapHeader) +
             2ULL * gpus[0].qsa_caches.size() *
@@ -4346,58 +5151,321 @@ struct ModelRunner::Impl {
         std::vector<uint8_t> qsa_buf(est_qsa_size);
         int32_t restored_qsa_sl = 0;
         int32_t restored_mtp_sl = 0;
-        if (radix_cache
-                .restore_snapshot(match.snapshot_id, dn_ple_buf.data(), dn_ple_buf.size(),
-                                  qsa_buf.data(), qsa_buf.size())
-                .is_ok() &&
-            unpack_radix_snapshot(sid, dn_ple_buf, qsa_buf, d_h39_slot, restored_qsa_sl,
-                                  restored_mtp_sl)) {
-          sl.prefix_hit_tokens = match.matched_tokens;
+        Status rst = radix_cache.restore_snapshot(match.snapshot_id, dn_ple_buf.data(),
+                                                  dn_ple_buf.size(), qsa_buf.data(),
+                                                  qsa_buf.size());
+        if (!rst.is_ok()) {
+          log_diag("ait-warn",
+                   "radix restore_snapshot failed id=" + greq.request_id +
+                       " snap=" + std::to_string(match.snapshot_id) + ": " + rst.message,
+                   true);
+        } else if (!unpack_radix_snapshot(sid, dn_ple_buf, qsa_buf, d_h39_slot, restored_qsa_sl,
+                                          restored_mtp_sl)) {
+          log_diag("ait-warn",
+                   "radix unpack_radix_snapshot rejected id=" + greq.request_id +
+                       " snap=" + std::to_string(match.snapshot_id) +
+                       " matched=" + std::to_string(matched_prompt_toks),
+                   true);
+        } else {
+          sl.prefix_hit_tokens = matched_prompt_toks;
           sl.qsa_seq_len = restored_qsa_sl;
-          sl.mtp_seq_len = restored_mtp_sl;
-          if (sl.mtp_full_synced && sl.prefix_hit_tokens > 0 &&
-              sl.prefix_hit_tokens < sl.prompt_len) {
-            const int32_t bpos = sl.prefix_hit_tokens - 1;
-            const int32_t bpos3[3] = {
-                sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
-                sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
-                sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-            Status mst = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.prefix_hit_tokens,
-                                                 bpos, 1, bpos3, d_h39_slot);
-            if (!mst) return mst;
-            sl.mtp_seq_len = bpos + 1;
+          if (sl.mtp_full_synced && restored_mtp_sl != sl.prefix_hit_tokens - 1) {
+            // Snapshot was captured while B>=2 or mtp=0 (mtp_seq_len != prefix_hit - 1):
+            // re-enable clean local MTP from 0 instead of indexing unpopulated MTP KV slots!
+            sl.mtp_full_synced = false;
+            sl.mtp_ready_for_draft = false;
+            sl.mtp_seq_len = 0;
+            log_diag("ait-radix",
+                     "mtp_desync_fallback id=" + greq.request_id +
+                         " matched=" + std::to_string(sl.prefix_hit_tokens) +
+                         " restored_mtp_sl=" + std::to_string(restored_mtp_sl));
+          } else {
+            sl.mtp_seq_len = restored_mtp_sl;
           }
+          log_diag("ait-radix",
+                   "hit id=" + greq.request_id + " snap=" + std::to_string(match.snapshot_id) +
+                       " matched=" + std::to_string(sl.prefix_hit_tokens) + "/" +
+                       std::to_string(sl.prompt_len) +
+                       " nvme=" + std::to_string(match.from_nvme ? 1 : 0));
         }
       }
     }
 
-    // Advance vision cursors past any prefix-cached visual tokens
-    sl.vis_cursor = 0;
+    // Count visual tokens already covered by the restored Radix prefix so we skip encoding them!
+    int32_t skipped_vis_tokens = 0;
     for (int32_t i = 0; i < sl.prefix_hit_tokens; ++i) {
       const int32_t tid = greq.prompt_tokens[static_cast<size_t>(i)];
       if (tid == model_cfg.image_token_id || tid == model_cfg.video_token_id) {
-        ++sl.vis_cursor;
+        ++skipped_vis_tokens;
       }
     }
-    sl.mtp_vis_cursor = sl.vis_cursor;
-    if (sl.prefix_hit_tokens < sl.prompt_len) {
-      const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
+
+    // 4. Native Multimodal Vision Streaming ONLY for items not completely inside [0, prefix_hit_tokens)
+    sl.vit_encode_ms = 0.0;
+    sl.vit_h2d_ms = 0.0;
+    sl.h_vis_embeddings.clear();
+    if (has_vision && num_vis_items > 0) {
+      std::vector<std::vector<uint16_t>> item_embs(num_vis_items);
+      std::vector<size_t> miss_items;
+
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        if (item_vis_start[i] + item_vis_count[i] <= skipped_vis_tokens) {
+          // Entire media item is already baked into the restored Radix KV/DeltaNet state!
+          continue;
+        }
+        const int32_t gt = vbatch.grid_thw[i * 3];
+        const int32_t gh = vbatch.grid_thw[i * 3 + 1];
+        const int32_t gw = vbatch.grid_thw[i * 3 + 2];
+        const bool cacheable =
+            (i < greq.media_inputs.size() && !greq.media_inputs[i].raw_bytes.empty());
+        if (cacheable) {
+          std::array<int32_t, 3> cached_grid = {0, 0, 0};
+          if (vis_cache_lookup(item_keys[i], cached_grid, item_embs[i]) &&
+              cached_grid[0] == gt && cached_grid[1] == gh && cached_grid[2] == gw &&
+              static_cast<int32_t>(item_embs[i].size()) == item_vis_count[i] * out_h) {
+            continue;
+          }
+          item_embs[i].clear();
+        }
+        miss_items.push_back(i);
+      }
+
+      if (!miss_items.empty()) {
+        if (sl.req && sl.req->is_cancelled()) return Status::ok();
+
+        host::PreparedVisionBatch sub_batch;
+        std::vector<uint16_t> sub_patches_storage;
+        const bool encode_all = (miss_items.size() == num_vis_items);
+        if (encode_all) {
+          sub_batch = vbatch;
+        } else {
+          int32_t sub_total_patches = 0;
+          for (size_t idx : miss_items) sub_total_patches += item_patch_count[idx];
+          sub_patches_storage.resize(static_cast<size_t>(sub_total_patches) *
+                                     static_cast<size_t>(patch_dim));
+          const auto* src_p = static_cast<const uint16_t*>(vbatch.patches_bf16.data);
+          sub_batch.cu_seqlens.push_back(0);
+          int32_t run_p = 0;
+          for (size_t idx : miss_items) {
+            const int32_t gt = vbatch.grid_thw[idx * 3];
+            const int32_t gh = vbatch.grid_thw[idx * 3 + 1];
+            const int32_t gw = vbatch.grid_thw[idx * 3 + 2];
+            const int32_t pcnt = item_patch_count[idx];
+            std::memcpy(
+                sub_patches_storage.data() +
+                    static_cast<size_t>(run_p) * static_cast<size_t>(patch_dim),
+                src_p + static_cast<size_t>(item_patch_start[idx]) * static_cast<size_t>(patch_dim),
+                static_cast<size_t>(pcnt) * static_cast<size_t>(patch_dim) * sizeof(uint16_t));
+            sub_batch.grid_thw.push_back(gt);
+            sub_batch.grid_thw.push_back(gh);
+            sub_batch.grid_thw.push_back(gw);
+            const int32_t fseq = gh * gw;
+            for (int32_t t = 0; t < gt; ++t) {
+              run_p += fseq;
+              sub_batch.cu_seqlens.push_back(run_p);
+            }
+            if (fseq > sub_batch.max_seqlen) sub_batch.max_seqlen = fseq;
+            sub_batch.total_llm_visual_tokens += item_vis_count[idx];
+          }
+          sub_batch.patches_bf16 = TensorView::make_contiguous(
+              sub_patches_storage.data(), {sub_total_patches, patch_dim}, DType::BF16,
+              MemorySpace::Host, -1);
+        }
+
+        ArenaScope vit_out_scope0(gpus[0].arena);
+        ArenaScope vit_out_scope1(gpus[1].arena);
+        DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
+        CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
+        TensorView vis_emb0, vis_emb1;
+        Status st = vision_streamer.encode(sub_batch, arenas, streams, comm, vis_emb0, vis_emb1,
+                                           sl.vit_encode_ms, sl.vit_h2d_ms);
+        if (!st) return st;
+
+        std::vector<uint16_t> miss_host_emb;
+        if (!vis_emb0.empty()) {
+          miss_host_emb.resize(vis_emb0.nbytes() / sizeof(uint16_t));
+          st = cuda_memcpy_async(miss_host_emb.data(), vis_emb0.data, vis_emb0.nbytes(),
+                                 MemorySpace::Host, MemorySpace::Device,
+                                 gpus[0].compute_stream.native_handle());
+          if (!st) return st;
+          st = gpus[0].compute_stream.synchronize();
+          if (!st) return st;
+        }
+
+        size_t elem_off = 0;
+        for (size_t idx : miss_items) {
+          const size_t n_elems =
+              static_cast<size_t>(item_vis_count[idx]) * static_cast<size_t>(out_h);
+          if (elem_off + n_elems <= miss_host_emb.size()) {
+            item_embs[idx].assign(miss_host_emb.begin() + static_cast<ptrdiff_t>(elem_off),
+                                  miss_host_emb.begin() + static_cast<ptrdiff_t>(elem_off + n_elems));
+            if (idx < greq.media_inputs.size() && !greq.media_inputs[idx].raw_bytes.empty()) {
+              const std::array<int32_t, 3> g3 = {vbatch.grid_thw[idx * 3],
+                                                 vbatch.grid_thw[idx * 3 + 1],
+                                                 vbatch.grid_thw[idx * 3 + 2]};
+              vis_cache_insert(item_keys[idx], g3, item_embs[idx]);
+            }
+          }
+          elem_off += n_elems;
+        }
+      }
+
+      // Splice ONLY remaining uncached visual tokens [skipped_vis_tokens .. total_vis) in reading order
+      size_t rem_vis_elems = 0;
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t item_end = item_vis_start[i] + item_vis_count[i];
+        if (item_end <= skipped_vis_tokens) continue;
+        const int32_t trim = std::max<int32_t>(0, skipped_vis_tokens - item_vis_start[i]);
+        const size_t trim_elems = static_cast<size_t>(trim) * static_cast<size_t>(out_h);
+        if (trim_elems < item_embs[i].size()) {
+          rem_vis_elems += (item_embs[i].size() - trim_elems);
+        }
+      }
+      sl.h_vis_embeddings.reserve(rem_vis_elems);
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t item_end = item_vis_start[i] + item_vis_count[i];
+        if (item_end <= skipped_vis_tokens) continue;
+        const int32_t trim = std::max<int32_t>(0, skipped_vis_tokens - item_vis_start[i]);
+        const size_t trim_elems = static_cast<size_t>(trim) * static_cast<size_t>(out_h);
+        if (trim_elems < item_embs[i].size()) {
+          sl.h_vis_embeddings.insert(sl.h_vis_embeddings.end(),
+                                     item_embs[i].begin() + static_cast<ptrdiff_t>(trim_elems),
+                                     item_embs[i].end());
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> slock(stats_mu);
+        last_vit_encode_ms = sl.vit_encode_ms;
+        last_vit_stream_h2d_ms = sl.vit_h2d_ms;
+      }
+      publish_telemetry();
+    }
+
+    // Cursors index into `sl.h_vis_embeddings` starting directly at `sl.prefix_hit_tokens`!
+    sl.vis_cursor = 0;
+    sl.mtp_vis_cursor = 0;
+    if (sl.prefix_hit_tokens > 0 && sl.prefix_hit_tokens < sl.prompt_len) {
+      if (sl.mtp_full_synced) {
+        const int32_t bpos = sl.prefix_hit_tokens - 1;
+        const int32_t bpos3[3] = {
+            sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
+            sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
+            sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+        Status mst = prefill_mtp_layer_chunk(
+            sid, sl.context.data() + sl.prefix_hit_tokens, bpos, 1, bpos3, d_h39_slot,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+        if (!mst) return mst;
+        sl.mtp_seq_len = bpos + 1;
+      } else {
+        const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
+        if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
+          ++sl.mtp_vis_cursor;
+        }
+      }
+    } else if (sl.prefix_hit_tokens == 0 && sl.prompt_len > 0) {
+      const int32_t first_tid = greq.prompt_tokens[0];
       if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
         ++sl.mtp_vis_cursor;
       }
     }
 
+    // 5. Plan Radix snapshot checkpoints:
+    //    (a) Leading System+Tools prefix boundary (reused across brand-new sessions on Turn 1!)
+    //    (b) Final prompt prefix (`prompt_len - 1`, capped to hot GPU slots in tiered >84K mode)
     sl.prefill_pos = sl.prefix_hit_tokens;
-    const int32_t snap_len = sl.prompt_len - 1;
-    const bool is_tiered_kv =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
-    const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
-    const int32_t snap_blks = (snap_len + blk_sz - 1) / blk_sz;
-    const bool should_snapshot =
-        (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.prefix_hit_tokens < snap_len &&
-         sl.h_vis_embeddings.empty() && (!is_tiered_kv || snap_blks <= gpus[0].qsa_gpu_slots));
-    sl.snapshot_target_len = should_snapshot ? snap_len : -1;
-    sl.radix_snapshot_saved = false;
+    sl.snapshot_targets.clear();
+    sl.next_snapshot_idx = 0;
+
+    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64) {
+      const bool is_tiered_kv =
+          (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+      const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+      const int32_t max_hot_tokens =
+          is_tiered_kv ? std::max<int32_t>(0, (gpus[0].qsa_gpu_slots - 1) * blk_sz) : sl.prompt_len;
+
+      int32_t final_snap_len = sl.prompt_len - 1;
+      if (is_tiered_kv) {
+        const int32_t snap_blks = (final_snap_len + blk_sz - 1) / blk_sz;
+        if (snap_blks > gpus[0].qsa_gpu_slots) {
+          final_snap_len = std::min<int32_t>(final_snap_len, max_hot_tokens);
+        }
+      }
+
+      // Detect end of consecutive leading `<|im_start|>system\n...<|im_end|>\n` blocks
+      // AND the last `<|im_end|>\n` immediately before the trailing `<|im_start|>assistant\n`
+      // generation suffix (Qwen4 IDs: <|im_start|>=248045, "system"=8678, "assistant"=74455,
+      // "\n"=198, <|im_end|>=248046).
+      constexpr int32_t kImStart = 248045;
+      constexpr int32_t kImEnd = 248046;
+      constexpr int32_t kRoleSystem = 8678;
+      constexpr int32_t kRoleAssistant = 74455;
+      constexpr int32_t kNewline = 198;
+      int32_t sys_prefix_len = 0;
+      int32_t scan = 0;
+      while (scan + 3 < sl.prompt_len &&
+             sl.context[static_cast<size_t>(scan)] == kImStart &&
+             sl.context[static_cast<size_t>(scan + 1)] == kRoleSystem) {
+        int32_t end_pos = scan + 2;
+        while (end_pos < sl.prompt_len && sl.context[static_cast<size_t>(end_pos)] != kImEnd) {
+          ++end_pos;
+        }
+        if (end_pos >= sl.prompt_len) break;
+        scan = end_pos + 1;
+        if (scan < sl.prompt_len && sl.context[static_cast<size_t>(scan)] == kNewline) {
+          ++scan;
+        }
+        sys_prefix_len = scan;
+      }
+
+      // Find the trailing `<|im_end|>\n` boundary right before `<|im_start|>assistant\n...`:
+      //   - For normal chat generation suffixes (4-5 tokens: `<|im_start|>assistant\n<think>[</think>]`),
+      //     snapshotting directly at `turn_boundary_len` costs 0 extra RAM while maximizing reuse across
+      //     multi-turn chats, consecutive user/tool appends, AND assistant-prefill turns!
+      //   - For long assistant prefills (>8 tokens after `<|im_end|>\n`), keep BOTH `turn_boundary_len`
+      //     (if distinct from `sys_prefix_len`) AND `final_snap_len`.
+      int32_t turn_boundary_len = -1;
+      for (int32_t pos = sl.prompt_len - 1; pos >= 1; --pos) {
+        if (sl.context[static_cast<size_t>(pos)] == kImEnd) {
+          int32_t after = pos + 1;
+          if (after < sl.prompt_len && sl.context[static_cast<size_t>(after)] == kNewline) {
+            ++after;
+          }
+          if (after + 2 < sl.prompt_len &&
+              sl.context[static_cast<size_t>(after)] == kImStart &&
+              sl.context[static_cast<size_t>(after + 1)] == kRoleAssistant &&
+              sl.context[static_cast<size_t>(after + 2)] == kNewline) {
+            turn_boundary_len = after;
+          }
+          break;
+        }
+      }
+
+      if (turn_boundary_len >= 64 && turn_boundary_len < final_snap_len &&
+          (sl.prompt_len - turn_boundary_len) <= 8) {
+        final_snap_len = turn_boundary_len;
+      }
+
+      if (sys_prefix_len >= 256 && sl.prefix_hit_tokens < sys_prefix_len &&
+          sys_prefix_len < final_snap_len) {
+        const int32_t sys_blks = (sys_prefix_len + blk_sz - 1) / blk_sz;
+        if (!is_tiered_kv || sys_blks <= gpus[0].qsa_gpu_slots - 1) {
+          sl.snapshot_targets.push_back(sys_prefix_len);
+        }
+      }
+      if (turn_boundary_len >= 64 && turn_boundary_len > sys_prefix_len + 64 &&
+          sl.prefix_hit_tokens < turn_boundary_len && turn_boundary_len < final_snap_len) {
+        const int32_t tb_blks = (turn_boundary_len + blk_sz - 1) / blk_sz;
+        if (!is_tiered_kv || tb_blks <= gpus[0].qsa_gpu_slots - 1) {
+          sl.snapshot_targets.push_back(turn_boundary_len);
+        }
+      }
+      if (final_snap_len >= 64 && sl.prefix_hit_tokens < final_snap_len) {
+        sl.snapshot_targets.push_back(final_snap_len);
+      }
+    }
+
     sl.initialized = true;
     return Status::ok();
   }
@@ -4409,7 +5477,27 @@ struct ModelRunner::Impl {
     const int32_t sid = sl.slot_id;
     const int32_t base_chunk =
         std::max<int32_t>(1, static_cast<int32_t>(rt_cfg.prefill_chunk_size));
-    const int32_t max_chunk = has_decoding_peers ? std::min<int32_t>(base_chunk, 1024) : base_chunk;
+    int32_t max_chunk = has_decoding_peers ? std::min<int32_t>(base_chunk, 1024) : base_chunk;
+
+    // In tiered KV modes (fp8-tiered / bf16-tiered), once blocks spill past the ~84K GPU hot pool,
+    // cap prefill chunk <= 512 tokens so the union of selected top-512 blocks across a chunk never
+    // thrashes the ~22K hot-slot pool intra-chunk (dramatically boosts >84K hit rate & prefill speed!).
+    const bool is_tiered_kv =
+        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+    if (is_tiered_kv) {
+      bool any_evict = false;
+      const int32_t n_qsa = static_cast<int32_t>(qsa_layer_indices.size());
+      for (int32_t q = 0; q < n_qsa; ++q) {
+        if (host::kv_tier_has_evictions(kv_tier, 0, q) ||
+            host::kv_tier_has_evictions(kv_tier, 1, q)) {
+          any_evict = true;
+          break;
+        }
+      }
+      if (any_evict) {
+        max_chunk = std::min<int32_t>(max_chunk, 512);
+      }
+    }
 
     TensorView d_logits[2] = {gpus[0].dec.d_logits, gpus[1].dec.d_logits};
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
@@ -4486,14 +5574,16 @@ struct ModelRunner::Impl {
       return Status::ok();
     };
 
-    const bool waiting_for_snap = (sl.snapshot_target_len > 0 && !sl.radix_snapshot_saved);
-    const int32_t target_end = waiting_for_snap ? sl.snapshot_target_len : sl.prompt_len;
+    const bool waiting_for_snap = (sl.next_snapshot_idx < sl.snapshot_targets.size());
+    const int32_t cur_snap_target =
+        waiting_for_snap ? sl.snapshot_targets[sl.next_snapshot_idx] : -1;
+    const int32_t target_end = waiting_for_snap ? cur_snap_target : sl.prompt_len;
     const int32_t cur_len = std::min<int32_t>(max_chunk, target_end - sl.prefill_pos);
 
     if (cur_len > 0) {
-      const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == sl.snapshot_target_len);
+      const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == cur_snap_target);
       const bool reaches_end = (!waiting_for_snap && sl.prefill_pos + cur_len == sl.prompt_len);
-      const int32_t mtp_end = waiting_for_snap ? (sl.snapshot_target_len - 1) : (sl.prompt_len - 1);
+      const int32_t mtp_end = waiting_for_snap ? (cur_snap_target - 1) : (sl.prompt_len - 1);
       Status st = exec_one_slice(sl.prefill_pos, cur_len, mtp_end,
                                  /*need_final_logits=*/reaches_end,
                                  /*need_final_h39=*/(reaches_snap || reaches_end));
@@ -4502,34 +5592,61 @@ struct ModelRunner::Impl {
       if (reaches_snap) {
         std::vector<uint8_t> dn_ple_buf;
         std::vector<uint8_t> qsa_buf;
-        if (pack_radix_snapshot(sid, sl.snapshot_target_len, sl.mtp_seq_len, d_h39_slot,
+        if (pack_radix_snapshot(sid, cur_snap_target, sl.mtp_seq_len, d_h39_slot,
                                 dn_ple_buf, qsa_buf)) {
-          radix_cache.insert_snapshot(sl.req->req.prompt_tokens.data(), sl.snapshot_target_len,
-                                      dn_ple_buf.data(), dn_ple_buf.size(), qsa_buf.data(),
-                                      qsa_buf.size());
+          Status ist = radix_cache.insert_snapshot(sl.radix_key_tokens.data(), cur_snap_target + 1,
+                                                   dn_ple_buf.data(), dn_ple_buf.size(),
+                                                   qsa_buf.data(), qsa_buf.size());
+          if (!ist.is_ok()) {
+            log_diag("ait-warn",
+                     "radix insert_snapshot failed id=" + sl.req->req.request_id + ": " +
+                         ist.message,
+                     true);
+          } else {
+            log_diag("ait-radix",
+                     "saved id=" + sl.req->req.request_id +
+                         " len=" + std::to_string(cur_snap_target) +
+                         " dn_kb=" + std::to_string(dn_ple_buf.size() / 1024) +
+                         " qsa_kb=" + std::to_string(qsa_buf.size() / 1024));
+          }
+        } else {
+          log_diag("ait-warn",
+                   "radix pack_radix_snapshot failed id=" + sl.req->req.request_id +
+                       " target=" + std::to_string(cur_snap_target) +
+                       " kv=" + kv_mode_name(rt_cfg.kv_mode),
+                   true);
         }
-        if (sl.mtp_full_synced && sl.snapshot_target_len > 0) {
-          const int32_t bpos = sl.snapshot_target_len - 1;
+        if (sl.mtp_full_synced && cur_snap_target > 0 && cur_snap_target < sl.prompt_len) {
+          const int32_t bpos = cur_snap_target - 1;
           const int32_t bpos3[3] = {
               sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-          st = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.snapshot_target_len, bpos, 1,
-                                       bpos3, d_h39_slot);
+          st = prefill_mtp_layer_chunk(
+              sid, sl.context.data() + cur_snap_target, bpos, 1, bpos3, d_h39_slot,
+              sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+              sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
           if (!st) return st;
           sl.mtp_seq_len = bpos + 1;
         }
-        sl.radix_snapshot_saved = true;
+        ++sl.next_snapshot_idx;
 
-        // Immediately run the final 1 prompt token [prompt_len - 1] in the same turn (<3 ms!)
-        st = exec_one_slice(sl.snapshot_target_len, 1, sl.snapshot_target_len,
-                            /*need_final_logits=*/true, /*need_final_h39=*/true);
-        if (!st) return st;
+        // If this was the final snapshot and only the short generation suffix (1..8 tokens)
+        // remains, immediately run those remaining tokens in the same turn to keep TTFT minimal!
+        if (sl.next_snapshot_idx == sl.snapshot_targets.size() &&
+            cur_snap_target < sl.prompt_len &&
+            (sl.prompt_len - cur_snap_target) <= 8) {
+          const int32_t tail_len = sl.prompt_len - cur_snap_target;
+          st = exec_one_slice(cur_snap_target, tail_len, sl.prompt_len - 1,
+                              /*need_final_logits=*/true, /*need_final_h39=*/true);
+          if (!st) return st;
+        }
       }
     }
 
     if (sl.prefill_pos < sl.prompt_len) {
-      return Status::ok();  // More prefill chunks remain; yield to interleaved decode!
+      update_slot_snapshot(sl);
+      return Status::ok();  // More prefill chunks remain; yield to interleaved decode / cancel checks!
     }
 
     // Prompt complete! Sample first output token immediately and emit!
@@ -4538,12 +5655,12 @@ struct ModelRunner::Impl {
       auto& dev0 = gpus[0];
       TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
       TensorView logits_1 = d_logits[0].slice_dim0(0, 1);
+      Status st = apply_slot_penalties(sl, logits_1, dev0.compute_stream.native_handle());
+      if (!st) return st;
       auto sp = sl.req->req.sampling;
-      if (sp.temperature > 0.0f) {
-        sp.seed ^= (static_cast<uint64_t>(sid + 1) * 0xbf58476d1ce4e5b9ULL);
-      }
-      Status st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
-                                              dev0.compute_stream.native_handle());
+      // Deterministic per-token RNG seed strictly from (base_seed, token_pos=0); NO slot_id mixing!
+      st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
+                                       dev0.compute_stream.native_handle());
       if (!st) return st;
       cuda_memcpy_async(h_tok_out_stage.host_ptr, tok_out_1.data, sizeof(int32_t),
                         MemorySpace::PinnedHost, MemorySpace::Device,
@@ -4567,19 +5684,22 @@ struct ModelRunner::Impl {
     }
 
     sl.context.push_back(first_tok);
+    sl.generated_tok_counts[first_tok] += 1;
     sl.last_tok = first_tok;
     sl.generated_count = 1;
-    req_timing.generated_tokens = sl.generated_count;
+    if (profile_timing) req_timing.generated_tokens += 1;
 
     const bool first_stop = is_stop_token(sl, first_tok) ||
                             sl.generated_count >= sl.req->req.max_new_tokens ||
-                            sl.context.size() >= rt_cfg.max_context;
+                            sl.context.size() >= rt_cfg.max_context ||
+                            (sl.req && sl.req->is_cancelled());
     emit_slot_token(sl, first_tok, first_stop, is_stop_token(sl, first_tok) ? "stop" : "length",
                     0.0, 0.0, 0.0);
     if (first_stop) {
       complete_and_free_slot(sl, Status::ok());
     } else {
       sl.phase = SlotState::Phase::Decoding;
+      update_slot_snapshot(sl);
       publish_telemetry();
     }
     return Status::ok();
@@ -4591,6 +5711,7 @@ struct ModelRunner::Impl {
     const auto& greq = sl.req->req;
     const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
     const bool do_time = profile_timing;
+    const auto step_wall_t0 = std::chrono::steady_clock::now();
 
     // Seamlessly re-enable MTP K=3 if this slot previously stepped in batched B>=2 mode!
     if (use_mtp && !sl.mtp_ready_for_draft) {
@@ -4632,7 +5753,13 @@ struct ModelRunner::Impl {
       const auto t0 = std::chrono::steady_clock::now();
       Status dst = run_mtp_draft_steps(sid, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
                                        draft_toks);
-      if (!dst) draft_toks.clear();
+      if (!dst) {
+        log_diag("ait-warn",
+                 "mtp_draft fallback id=" + greq.request_id + " slot=" + std::to_string(sid) +
+                     ": " + dst.message,
+                 true);
+        draft_toks.clear();
+      }
       if (do_time) {
         req_timing.mtp_draft_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -4667,7 +5794,9 @@ struct ModelRunner::Impl {
     auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
     auto sp = greq.sampling;
     if (sp.temperature > 0.0f) {
-      sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL);
+      // Exact linear offset matching sample_tokens_kernel(seed + b * kGoldenRatio):
+      // token position `generated_count + b` gets IDENTICAL seed across B=1, MTP K=3, and B=2..4!
+      sp.seed = greq.sampling.seed + static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
     }
 
     std::vector<int32_t> accepted;
@@ -4675,6 +5804,8 @@ struct ModelRunner::Impl {
     if (n_verify == 1) {
       const auto samp_t0 = std::chrono::steady_clock::now();
       auto& dev0 = gpus[0];
+      st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
+      if (!st) return st;
       TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
       st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
                                        dev0.compute_stream.native_handle());
@@ -4706,6 +5837,8 @@ struct ModelRunner::Impl {
       const auto ver_t0 = std::chrono::steady_clock::now();
       auto& dev0 = gpus[0];
       void* cs0 = dev0.compute_stream.native_handle();
+      st = apply_slot_penalties(sl, verify_logits[0], cs0);
+      if (!st) return st;
       const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
       std::memcpy(h_stage_i32 + 0, draft_toks.data(),
                   static_cast<size_t>(k_drafts) * sizeof(int32_t));
@@ -4762,15 +5895,19 @@ struct ModelRunner::Impl {
       }
     }
 
-    const double dec_sec = std::chrono::duration<double>(
-                               std::chrono::steady_clock::now() - sl.first_tok_time)
-                               .count();
+    const auto step_now = std::chrono::steady_clock::now();
+    if (do_time) {
+      req_timing.decode_total_wall_ms +=
+          std::chrono::duration<double, std::milli>(step_now - step_wall_t0).count();
+    }
+    const double dec_sec = std::chrono::duration<double>(step_now - sl.first_tok_time).count();
     for (size_t i = 0; i < accepted.size(); ++i) {
       const int32_t tok = accepted[i];
       sl.context.push_back(tok);
+      sl.generated_tok_counts[tok] += 1;
       sl.last_tok = tok;
       sl.generated_count += 1;
-      req_timing.generated_tokens = sl.generated_count;
+      if (do_time) req_timing.generated_tokens += 1;
       const double cur_tps =
           (sl.generated_count > 1 && dec_sec > 1e-6)
               ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
@@ -4781,7 +5918,7 @@ struct ModelRunner::Impl {
               : cur_tps;
       const bool stop_now = is_stop_token(sl, tok) || sl.generated_count >= greq.max_new_tokens ||
                             sl.context.size() >= rt_cfg.max_context ||
-                            (sl.req && sl.req->cancelled.load());
+                            (sl.req && sl.req->is_cancelled());
       emit_slot_token(sl, tok, stop_now, is_stop_token(sl, tok) ? "stop" : "length", cur_tps,
                       cur_tps, cur_raw);
       if (stop_now) {
@@ -4789,7 +5926,10 @@ struct ModelRunner::Impl {
         return Status::ok();
       }
     }
-    if (sl.generated_count % 8 == 0) publish_telemetry();
+    if (sl.generated_count % 8 == 0) {
+      update_slot_snapshot(sl);
+      publish_telemetry();
+    }
     return Status::ok();
   }
 
@@ -4800,6 +5940,10 @@ struct ModelRunner::Impl {
     active_ids.reserve(decoding_slots.size());
     for (int32_t sid : decoding_slots) {
       auto& sl = slots[static_cast<size_t>(sid)];
+      if (sl.req && sl.req->is_cancelled()) {
+        complete_and_free_slot(sl, Status::ok());
+        continue;
+      }
       sl.mtp_full_synced = false;
       sl.mtp_ready_for_draft = false;
       const int32_t req_toks = sl.qsa_seq_len + 1;
@@ -4821,14 +5965,18 @@ struct ModelRunner::Impl {
     Status st = forward_40_layers_batched(active_ids);
     if (!st) return st;
 
-    // 3. Per-slot sampling on GPU 0 (fast batched call if all greedy; per-row if heterogeneous!)
+    // 3. Per-slot penalties & sampling on GPU 0 (fast batched call if all greedy without penalties!)
     auto& dev0 = gpus[0];
     void* cs0 = dev0.compute_stream.native_handle();
     bool all_greedy = true;
-    for (int32_t sid : active_ids) {
-      if (slots[static_cast<size_t>(sid)].req->req.sampling.temperature > 0.0f) {
-        all_greedy = false;
-        break;
+    for (int32_t b = 0; b < B; ++b) {
+      auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
+      const auto& sp = sl.req->req.sampling;
+      if (sp.temperature > 0.0f) all_greedy = false;
+      if (sp.repetition_penalty != 1.0f || sp.frequency_penalty != 0.0f ||
+          sp.presence_penalty != 0.0f) {
+        st = apply_slot_penalties(sl, dev0.dec.d_logits.slice_dim0(b, 1), cs0);
+        if (!st) return st;
       }
     }
 
@@ -4843,8 +5991,8 @@ struct ModelRunner::Impl {
         const auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
         auto sp = sl.req->req.sampling;
         if (sp.temperature > 0.0f) {
-          sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL) ^
-                     (static_cast<uint64_t>(sl.slot_id + 1) * 0xbf58476d1ce4e5b9ULL);
+          sp.seed = sl.req->req.sampling.seed +
+                    static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
         }
         TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
         st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);
@@ -4861,6 +6009,14 @@ struct ModelRunner::Impl {
 
     const double step_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count();
+    if (profile_timing) {
+      const double step_ms = step_sec * 1000.0;
+      req_timing.decode_total_wall_ms += step_ms;
+      req_timing.decode.calls += 1;
+      req_timing.decode.tokens += static_cast<uint64_t>(B);
+      req_timing.decode.wall_ms += step_ms;
+      req_timing.generated_tokens += static_cast<uint64_t>(B);
+    }
     const double inst_agg_tps =
         (step_sec > 1e-6) ? (static_cast<double>(B) / step_sec) : 0.0;
     const double inst_slot_tps = inst_agg_tps / static_cast<double>(B);
@@ -4883,6 +6039,7 @@ struct ModelRunner::Impl {
       const int32_t tok = h_toks[b];
       sl.qsa_seq_len += 1;
       sl.context.push_back(tok);
+      sl.generated_tok_counts[tok] += 1;
       sl.last_tok = tok;
       sl.generated_count += 1;
       sl.decode_steps += 1;
@@ -4891,12 +6048,14 @@ struct ModelRunner::Impl {
       const bool stop_now = is_stop_token(sl, tok) ||
                             sl.generated_count >= sl.req->req.max_new_tokens ||
                             sl.context.size() >= rt_cfg.max_context ||
-                            (sl.req && sl.req->cancelled.load());
+                            (sl.req && sl.req->is_cancelled());
       emit_slot_token(sl, tok, stop_now, is_stop_token(sl, tok) ? "stop" : "length",
                       ema_agg_decode_tps, ema_slot_decode_tps, ema_agg_decode_tps);
       if (stop_now) {
         complete_and_free_slot(sl, Status::ok());
         any_finished = true;
+      } else if (sl.generated_count % 4 == 0) {
+        update_slot_snapshot(sl);
       }
     }
     if (!any_finished && (max_gen % 4 == 0)) {
@@ -4907,16 +6066,33 @@ struct ModelRunner::Impl {
 
   void scheduler_loop() {
     while (true) {
-      // 1. Reap cancelled slots, handle pause/shutdown, and admit FIFO pending requests
+      // 1. Reap cancelled slots & cancelled queued entries, handle pause/shutdown, and admit FIFO requests
       std::vector<int32_t> newly_admitted;
       {
         std::unique_lock<std::mutex> lock(sched_mu);
         for (int32_t s = 0; s < max_slots; ++s) {
           auto& sl = slots[static_cast<size_t>(s)];
-          if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->cancelled.load()) {
+          if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->is_cancelled()) {
             lock.unlock();
             complete_and_free_slot(sl, Status::ok());
             lock.lock();
+          }
+        }
+        // Purge ALL cancelled requests anywhere in pending_queue (not just front!)
+        if (!pending_queue.empty()) {
+          bool purged_any = false;
+          for (auto it = pending_queue.begin(); it != pending_queue.end();) {
+            if ((*it)->is_cancelled()) {
+              (*it)->finish(Status::ok());
+              it = pending_queue.erase(it);
+              purged_any = true;
+            } else {
+              ++it;
+            }
+          }
+          if (purged_any) {
+            queued_requests.store(static_cast<uint32_t>(pending_queue.size()));
+            cancel_drain_cv.notify_all();
           }
         }
 
@@ -4937,6 +6113,7 @@ struct ModelRunner::Impl {
           queued_requests.store(0);
           active_requests.store(0);
           active_batch_size.store(0);
+          cancel_drain_cv.notify_all();
           break;
         }
 
@@ -4956,7 +6133,7 @@ struct ModelRunner::Impl {
         while (!pause_requested && cur_active < static_cast<uint32_t>(max_slots) &&
                !pending_queue.empty()) {
           auto front = pending_queue.front();
-          if (front->cancelled.load()) {
+          if (front->is_cancelled()) {
             pending_queue.pop_front();
             front->finish(Status::ok());
             queued_requests.store(static_cast<uint32_t>(pending_queue.size()));
@@ -4965,8 +6142,6 @@ struct ModelRunner::Impl {
           const int32_t prompt_blks =
               static_cast<int32_t>((front->req.prompt_tokens.size() + static_cast<size_t>(blk_sz) - 1) /
                                    static_cast<size_t>(blk_sz));
-          // Account for unallocated prompt blocks already committed to currently Prefilling slots
-          // so simultaneous huge prompts never over-admit past the 65,536-block pool!
           int32_t prefill_deficit = 0;
           for (int32_t s = 0; s < max_slots; ++s) {
             const auto& active_sl = slots[static_cast<size_t>(s)];
@@ -4983,9 +6158,8 @@ struct ModelRunner::Impl {
                   : std::min<int32_t>(64, std::max<int32_t>(0, max_blocks_per_slot - prompt_blks));
           if (!block_allocator.can_admit(prompt_blks, static_cast<int32_t>(cur_active), 64) ||
               eff_free < (prompt_blks + eff_headroom)) {
-            break;  // Wait until active conversations release enough shared physical blocks
+            break;
           }
-          // Pick lowest free slot ID (ensures solo B=1 always prefers slot 0!)
           int32_t free_sid = -1;
           for (int32_t s = 0; s < max_slots; ++s) {
             if (slots[static_cast<size_t>(s)].phase == SlotState::Phase::Free) {
@@ -5003,6 +6177,19 @@ struct ModelRunner::Impl {
           sl.prompt_len = static_cast<int32_t>(front->req.prompt_tokens.size());
           sl.req = std::move(front);
           sl.admit_time = std::chrono::steady_clock::now();
+          active_slot_reqs[static_cast<size_t>(free_sid)] = sl.req;
+          {
+            auto& snap = slot_snapshots[static_cast<size_t>(free_sid)];
+            snap.slot_id = free_sid;
+            snap.request_id = sl.req->req.request_id;
+            snap.phase = "prefilling";
+            snap.prompt_tokens = static_cast<uint32_t>(sl.prompt_len);
+            snap.prefill_pos = 0;
+            snap.generated_tokens = 0;
+            snap.max_new_tokens = sl.req->req.max_new_tokens;
+            snap.elapsed_ms = 0.0;
+            snap.stream = sl.req->req.stream;
+          }
           newly_admitted.push_back(free_sid);
           ++cur_active;
 
@@ -5031,12 +6218,24 @@ struct ModelRunner::Impl {
 
       // 2. Initialize any newly admitted slots (Vision encode + mRoPE + Radix restore)
       const uint32_t cur_active_now = count_active_slots_unlocked();
+      for (int32_t s = 0; s < max_slots; ++s) {
+        if (slots[static_cast<size_t>(s)].phase != SlotState::Phase::Free) {
+          slots[static_cast<size_t>(s)].peak_batch_size =
+              std::max(slots[static_cast<size_t>(s)].peak_batch_size, cur_active_now);
+        }
+      }
       for (int32_t sid : newly_admitted) {
         auto& sl = slots[static_cast<size_t>(sid)];
         if (sl.phase == SlotState::Phase::Free) continue;
+        if (sl.req && sl.req->is_cancelled()) {
+          complete_and_free_slot(sl, Status::ok());
+          continue;
+        }
         Status ist = initialize_admitted_slot(sl, cur_active_now);
         if (!ist) {
           complete_and_free_slot(sl, std::move(ist));
+        } else if (sl.req && sl.req->is_cancelled()) {
+          complete_and_free_slot(sl, Status::ok());
         }
       }
 
@@ -5044,13 +6243,16 @@ struct ModelRunner::Impl {
       std::vector<int32_t> decoding_slots;
       std::vector<int32_t> prefilling_slots;
       for (int32_t s = 0; s < max_slots; ++s) {
-        const auto ph = slots[static_cast<size_t>(s)].phase;
-        if (ph == SlotState::Phase::Decoding) decoding_slots.push_back(s);
-        else if (ph == SlotState::Phase::Prefilling) prefilling_slots.push_back(s);
+        auto& sl = slots[static_cast<size_t>(s)];
+        if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->is_cancelled()) {
+          complete_and_free_slot(sl, Status::ok());
+          continue;
+        }
+        if (sl.phase == SlotState::Phase::Decoding) decoding_slots.push_back(s);
+        else if (sl.phase == SlotState::Phase::Prefilling) prefilling_slots.push_back(s);
       }
 
       if (!prefilling_slots.empty()) {
-        // Round-robin pick among prefilling slots so simultaneous arrivals all hit TTFT rapidly
         int32_t chosen_pf = prefilling_slots[0];
         for (int32_t off = 0; off < max_slots; ++off) {
           int32_t cand = (next_prefill_rr + off) % max_slots;
@@ -5061,16 +6263,27 @@ struct ModelRunner::Impl {
           }
         }
         auto& sl = slots[static_cast<size_t>(chosen_pf)];
-        Status pst = step_prefill_chunk(sl, !decoding_slots.empty());
-        if (!pst) {
-          complete_and_free_slot(sl, std::move(pst));
+        if (sl.req && sl.req->is_cancelled()) {
+          complete_and_free_slot(sl, Status::ok());
+        } else {
+          Status pst = step_prefill_chunk(sl, !decoding_slots.empty());
+          if (!pst) {
+            complete_and_free_slot(sl, std::move(pst));
+          } else if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->is_cancelled()) {
+            complete_and_free_slot(sl, Status::ok());
+          }
         }
       }
 
       // 4. Decode Step across all currently Decoding slots (B==1 fast MTP/Graph OR B=2..4 Batched!)
       decoding_slots.clear();
       for (int32_t s = 0; s < max_slots; ++s) {
-        if (slots[static_cast<size_t>(s)].phase == SlotState::Phase::Decoding) {
+        auto& sl = slots[static_cast<size_t>(s)];
+        if (sl.phase == SlotState::Phase::Decoding) {
+          if (sl.req && sl.req->is_cancelled()) {
+            complete_and_free_slot(sl, Status::ok());
+            continue;
+          }
           decoding_slots.push_back(s);
         }
       }
@@ -5154,8 +6367,19 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
         static_cast<uint32_t>(blk_sz));
     impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
   }
-  if (const char* pt = std::getenv("AIT_PROFILE_TIMING"); pt && pt[0] != '\0' && pt[0] != '0') {
+  const char* venv = std::getenv("AIT_VERBOSE_LOG");
+  impl_->verbose_log = impl_->rt_cfg.verbose || (venv && venv[0] != '\0' && venv[0] != '0');
+  const char* pt = std::getenv("AIT_PROFILE_TIMING");
+  if (pt && pt[0] != '\0') {
+    impl_->profile_timing = (pt[0] != '0');
+  } else if (impl_->verbose_log) {
     impl_->profile_timing = true;
+  }
+  if (impl_->verbose_log) {
+    impl_->log_diag("ait-init",
+                    "verbose logging enabled (profile_timing=" +
+                        std::to_string(impl_->profile_timing ? 1 : 0) + ")",
+                    true);
   }
 
   for (int g = 0; g < 2; ++g) {
@@ -5228,15 +6452,39 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
                                    impl_->h_dyn_pos_stage);
   if (!st) return st;
   std::memset(impl_->h_dyn_pos_stage.host_ptr, 0, 16 * sizeof(int32_t));
-  st = impl_->pinned_pool.allocate(16 * sizeof(int32_t), false, "batched_meta_stage",
+  const size_t batched_meta_bytes =
+      static_cast<size_t>(4 * ModelRunner::Impl::kMaxSlots) * sizeof(int32_t);
+  st = impl_->pinned_pool.allocate(batched_meta_bytes, false, "batched_meta_stage",
                                    impl_->h_batched_meta_stage);
   if (!st) return st;
-  std::memset(impl_->h_batched_meta_stage.host_ptr, 0, 16 * sizeof(int32_t));
+  std::memset(impl_->h_batched_meta_stage.host_ptr, 0, batched_meta_bytes);
   const size_t bt_shadow_bytes = static_cast<size_t>(impl_->max_slots) *
                                  static_cast<size_t>(impl_->max_blocks_per_slot) * sizeof(int32_t);
   st = impl_->pinned_pool.allocate(bt_shadow_bytes, false, "bt_shadow", impl_->h_bt_shadow);
   if (!st) return st;
   std::memset(impl_->h_bt_shadow.host_ptr, 0xFF, bt_shadow_bytes);
+  st = impl_->pinned_pool.allocate(static_cast<size_t>(Impl::kMaxPenaltyTokens) * sizeof(int32_t),
+                                   false, "pen_ids_stage", impl_->h_pen_ids_stage);
+  if (!st) return st;
+  st = impl_->pinned_pool.allocate(static_cast<size_t>(Impl::kMaxPenaltyTokens) * sizeof(int32_t),
+                                   false, "pen_cnts_stage", impl_->h_pen_cnts_stage);
+  if (!st) return st;
+  const size_t miss_elems = max_chunk * static_cast<size_t>(impl_->model_cfg.qsa_top_k_blocks);
+  for (int g = 0; g < 2; ++g) {
+    auto& dev = impl_->gpus[static_cast<size_t>(g)];
+    st = impl_->pinned_pool.allocate(max_chunk * sizeof(int32_t), false,
+                                     "miss_cnt_g" + std::to_string(g), dev.h_miss_cnt_stage);
+    if (!st) return st;
+    st = impl_->pinned_pool.allocate(miss_elems * sizeof(int32_t), false,
+                                     "miss_sel_g" + std::to_string(g), dev.h_miss_stage);
+    if (!st) return st;
+    st = impl_->pinned_pool.allocate(miss_elems * sizeof(int32_t), false,
+                                     "all_sel_g" + std::to_string(g), dev.h_sel_stage);
+    if (!st) return st;
+    dev.miss_stage_elems = miss_elems;
+    dev.miss_seen_gen.assign(static_cast<size_t>(impl_->max_blocks_per_slot), 0);
+    dev.prot_seen_gen.assign(static_cast<size_t>(impl_->max_blocks_per_slot), 0);
+  }
 
   const std::string embed_shard = shard_default_filename(ShardKind::HostEmbedBf16);
   if (const auto* em = impl_->pack.manifest().find_shard(embed_shard);
@@ -5323,6 +6571,8 @@ void ModelRunner::shutdown() {
   if (!impl_) return;
   std::lock_guard<std::mutex> lock(impl_->maint_mu);
   impl_->ready = false;
+  // Wake any in-flight GPU spin-wait immediately so SIGTERM never stalls waiting on scheduler_thread!
+  impl_->comm.signal_abort();
   impl_->stop_scheduler_thread();
   impl_->invalidate_cuda_graphs();
   for (int g = 0; g < 2; ++g) {
@@ -5368,20 +6618,44 @@ Status ModelRunner::switch_profile(Profile new_profile,
   std::lock_guard<std::mutex> lock(impl_->maint_mu);
   const auto t0 = std::chrono::steady_clock::now();
 
+  const uint32_t clamped_mtp = std::min<uint32_t>(new_mtp_steps, 4U);
   const bool profile_changed = (new_profile != impl_->rt_cfg.profile);
   const bool kv_changed = (new_kv_mode != impl_->rt_cfg.kv_mode);
   const bool engram_changed = (new_engram_mode != impl_->rt_cfg.engram_mode);
+  const bool mtp_changed = (clamped_mtp != impl_->rt_cfg.mtp_steps);
+
+  if (!profile_changed && !kv_changed && !engram_changed && !mtp_changed) {
+    reload_ms = 0.0;
+    std::ostringstream oss;
+    oss << "noop already active " << profile_name(impl_->rt_cfg.profile) << "/"
+        << kv_mode_name(impl_->rt_cfg.kv_mode) << "/engram="
+        << engram_mode_name(impl_->rt_cfg.engram_mode) << "/mtp=" << impl_->rt_cfg.mtp_steps;
+    impl_->log_diag("ait-profile", oss.str());
+    return Status::ok();
+  }
 
   RuntimeConfig trial_cfg = impl_->rt_cfg;
   trial_cfg.profile = new_profile;
   trial_cfg.kv_mode = new_kv_mode;
   trial_cfg.engram_mode = new_engram_mode;
-  trial_cfg.mtp_steps = std::min<uint32_t>(new_mtp_steps, 4U);
+  trial_cfg.mtp_steps = clamped_mtp;
 
   const auto est = estimate_vram_budget(impl_->model_cfg, trial_cfg);
   if (est.exceeds_usable_vram || est.total_per_gpu_gib > VramBudgetEstimate::kUsableVramCapGiB) {
     return Status::error("Requested profile/kv_mode exceeds RTX 3060 11.65 GiB usable VRAM (" +
                          std::to_string(est.total_per_gpu_gib) + " GiB); use fp8-tiered or fp4-vram");
+  }
+
+  // Pre-validate dense shards BEFORE releasing existing buffers so failures leave engine intact!
+  if (impl_->has_pack && profile_changed) {
+    for (int g = 0; g < 2; ++g) {
+      const std::string dense_name = shard_default_filename(
+          new_profile == Profile::Fidelity ? ShardKind::DenseW8 : ShardKind::DenseW4, g);
+      const auto* sm = impl_->pack.manifest().find_shard(dense_name);
+      if (!sm || sm->payload_bytes == 0) {
+        return Status::error("Missing dense shard for profile switch: " + dense_name);
+      }
+    }
   }
 
   // Cleanly drain all active continuous-batching slots before mutating weights/buffers!
@@ -5391,9 +6665,27 @@ Status ModelRunner::switch_profile(Profile new_profile,
     ~ResumeGuard() { p->resume_scheduler(); }
   } resume_guard{impl_.get()};
 
+  // Synchronize ALL GPU compute & copy streams and reset comm/shadow state cleanly!
+  if (impl_->has_pack) {
+    impl_->run_dual_gpu([&](int g) -> Status {
+      auto& dev = impl_->gpus[static_cast<size_t>(g)];
+      dev.compute_stream.synchronize();
+      dev.copy_stream.synchronize();
+      dev.kv_copy_ev_recorded = false;
+      return Status::ok();
+    });
+    impl_->comm.reset_state();
+  }
+  if (impl_->h_bt_shadow.host_ptr) {
+    std::memset(impl_->h_bt_shadow.host_ptr, 0xFF, impl_->h_bt_shadow.nbytes);
+  }
+
+  const RuntimeConfig old_cfg = impl_->rt_cfg;
   impl_->rt_cfg = trial_cfg;
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
-  impl_->invalidate_cuda_graphs();
+  if (profile_changed || kv_changed || engram_changed) {
+    impl_->invalidate_cuda_graphs();
+  }
   impl_->block_allocator.reset_all();
 
   if (impl_->has_pack) {
@@ -5413,9 +6705,6 @@ Status ModelRunner::switch_profile(Profile new_profile,
         const std::string dense_name = shard_default_filename(
             new_profile == Profile::Fidelity ? ShardKind::DenseW8 : ShardKind::DenseW4, g);
         const auto* sm = impl_->pack.manifest().find_shard(dense_name);
-        if (!sm || sm->payload_bytes == 0) {
-          return Status::error("Missing dense shard for profile switch: " + dense_name);
-        }
         dev.dense_bytes = static_cast<size_t>(sm->payload_bytes);
         Status s = alloc_device_bytes(dev.device_id, dev.dense_bytes, dev.dense_buf);
         if (!s) return s;
@@ -5426,25 +6715,51 @@ Status ModelRunner::switch_profile(Profile new_profile,
         dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / (1024.0 * 1024.0);
         return Status::ok();
       });
-      if (!st) return st;
+      if (!st) {
+        impl_->rt_cfg = old_cfg;
+        return st;
+      }
     }
 
     if (kv_changed) {
       Status st = impl_->kv_tier.init(impl_->model_cfg, impl_->rt_cfg, impl_->pinned_pool);
-      if (!st) return st;
-      st = impl_->run_dual_gpu([&](int g) -> Status { return impl_->allocate_states_and_kv(g); });
-      if (!st) return st;
+      if (!st) {
+        impl_->rt_cfg = old_cfg;
+        return st;
+      }
+      st = impl_->run_dual_gpu([&](int g) -> Status {
+        Status s = impl_->allocate_states_and_kv(g);
+        if (!s) return s;
+        return impl_->gpus[static_cast<size_t>(g)].compute_stream.synchronize();
+      });
+      if (!st) {
+        impl_->rt_cfg = old_cfg;
+        return st;
+      }
     }
 
     if (engram_changed) {
       Status st =
           impl_->engram.init(impl_->model_cfg, impl_->rt_cfg, impl_->pack, impl_->pinned_pool);
-      if (!st) return st;
+      if (!st) {
+        impl_->rt_cfg = old_cfg;
+        return st;
+      }
     }
   }
 
   reload_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "switch " << profile_name(old_cfg.profile) << "/" << kv_mode_name(old_cfg.kv_mode)
+        << "/mtp=" << old_cfg.mtp_steps << " -> " << profile_name(impl_->rt_cfg.profile) << "/"
+        << kv_mode_name(impl_->rt_cfg.kv_mode) << "/mtp=" << impl_->rt_cfg.mtp_steps
+        << " reload_ms=" << reload_ms << " est_vram_gib=" << est.total_per_gpu_gib << "/"
+        << VramBudgetEstimate::kUsableVramCapGiB;
+    impl_->log_diag("ait-profile", oss.str(), true);
+  }
   impl_->publish_telemetry();
   return Status::ok();
 }
@@ -5466,7 +6781,12 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
 
   auto preq = std::make_shared<PendingRequest>();
   preq->req = req;
+  preq->external_cancel = req.cancel_flag;
   preq->enqueue_time = std::chrono::steady_clock::now();
+
+  if (preq->is_cancelled() || (req.cancel_check && req.cancel_check())) {
+    return Status::ok();
+  }
 
   {
     std::lock_guard<std::mutex> lock(impl_->sched_mu);
@@ -5479,24 +6799,60 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
   impl_->sched_cv.notify_all();
   impl_->publish_telemetry();
 
-  // Block ONLY this HTTP worker thread, draining streamed tokens onto `on_token` in parallel
-  // so slow TCP clients NEVER stall the GPU continuous-batching scheduler!
+  auto cancel_and_purge = [&]() {
+    preq->cancelled.store(true);
+    if (preq->external_cancel) preq->external_cancel->store(true);
+    bool purged = false;
+    {
+      std::lock_guard<std::mutex> qlock(impl_->sched_mu);
+      for (auto it = impl_->pending_queue.begin(); it != impl_->pending_queue.end(); ++it) {
+        if (*it == preq) {
+          impl_->pending_queue.erase(it);
+          impl_->queued_requests.store(static_cast<uint32_t>(impl_->pending_queue.size()));
+          purged = true;
+          break;
+        }
+      }
+    }
+    impl_->sched_cv.notify_all();
+    if (purged) {
+      preq->finish(Status::ok());
+      impl_->cancel_drain_cv.notify_all();
+      impl_->publish_telemetry();
+    }
+  };
+
+  auto last_cancel_poll = std::chrono::steady_clock::now();
+
+  // Block ONLY this HTTP worker thread, polling cancel_flag / cancel_check every ~50 ms across
+  // queued wait, long Prefilling, AND Decoding (both stream=true and stream=false!) so client
+  // TCP disconnects immediately free slots & shared 256K KV blocks!
   while (true) {
     std::deque<StreamedToken> batch;
     bool is_done = false;
     Status final_st = Status::ok();
     {
       std::unique_lock<std::mutex> lock(preq->mu);
-      preq->cv.wait(lock, [&]() { return !preq->token_queue.empty() || preq->done; });
+      preq->cv.wait_for(lock, std::chrono::milliseconds(50), [&]() {
+        return !preq->token_queue.empty() || preq->done || preq->is_cancelled();
+      });
       batch.swap(preq->token_queue);
       is_done = preq->done;
       if (is_done) final_st = preq->final_status;
     }
 
+    if (batch.empty() && !is_done) {
+      last_cancel_poll = std::chrono::steady_clock::now();
+      if (preq->is_cancelled() || (req.cancel_check && req.cancel_check())) {
+        cancel_and_purge();
+        return Status::ok();
+      }
+      continue;
+    }
+
     for (const auto& tok : batch) {
       if (on_token && !on_token(tok)) {
-        preq->cancelled.store(true);
-        impl_->sched_cv.notify_all();
+        cancel_and_purge();
         return Status::ok();
       }
     }
@@ -5504,7 +6860,99 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
     if (is_done) {
       return final_st;
     }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_cancel_poll >= std::chrono::milliseconds(50)) {
+      last_cancel_poll = now;
+      if (preq->is_cancelled() || (req.cancel_check && req.cancel_check())) {
+        cancel_and_purge();
+        return Status::ok();
+      }
+    }
   }
+}
+
+CancelAllResult ModelRunner::cancel_all_requests() {
+  CancelAllResult res;
+  if (!impl_) return res;
+
+  std::vector<std::shared_ptr<PendingRequest>> to_finish;
+  {
+    std::lock_guard<std::mutex> lock(impl_->sched_mu);
+    while (!impl_->pending_queue.empty()) {
+      auto r = impl_->pending_queue.front();
+      impl_->pending_queue.pop_front();
+      r->cancelled.store(true);
+      if (r->external_cancel) r->external_cancel->store(true);
+      to_finish.push_back(std::move(r));
+      res.cancelled_queued += 1;
+    }
+    impl_->queued_requests.store(0);
+
+    for (int32_t s = 0; s < impl_->max_slots; ++s) {
+      auto& ar = impl_->active_slot_reqs[static_cast<size_t>(s)];
+      if (ar) {
+        ar->cancelled.store(true);
+        if (ar->external_cancel) ar->external_cancel->store(true);
+        res.cancelled_active += 1;
+      }
+    }
+  }
+  for (auto& r : to_finish) {
+    r->finish(Status::ok());
+  }
+  impl_->sched_cv.notify_all();
+
+  // Wait up to 5s for active GPU step/chunk to finish cleanly and release all slots + KV blocks
+  {
+    std::unique_lock<std::mutex> lock(impl_->sched_mu);
+    impl_->cancel_drain_cv.wait_for(lock, std::chrono::seconds(5), [&]() {
+      return (impl_->active_requests.load() == 0 && impl_->queued_requests.load() == 0) ||
+             impl_->stop_scheduler;
+    });
+  }
+
+  res.active_requests_after = impl_->active_requests.load();
+  res.queued_requests_after = impl_->queued_requests.load();
+  impl_->log_diag("ait-cancel",
+                  "cancel-all active=" + std::to_string(res.cancelled_active) +
+                      " queued=" + std::to_string(res.cancelled_queued) +
+                      " remaining_active=" + std::to_string(res.active_requests_after) +
+                      " remaining_queued=" + std::to_string(res.queued_requests_after),
+                  true);
+  impl_->publish_telemetry();
+  return res;
+}
+
+std::vector<ActiveSlotInfo> ModelRunner::active_slots_snapshot() const {
+  std::vector<ActiveSlotInfo> out;
+  if (!impl_) return out;
+  std::lock_guard<std::mutex> lock(impl_->sched_mu);
+  const auto now = std::chrono::steady_clock::now();
+  for (int32_t s = 0; s < impl_->max_slots; ++s) {
+    const auto& ar = impl_->active_slot_reqs[static_cast<size_t>(s)];
+    if (!ar) continue;
+    auto info = impl_->slot_snapshots[static_cast<size_t>(s)];
+    info.elapsed_ms =
+        std::chrono::duration<double, std::milli>(now - ar->enqueue_time).count();
+    out.push_back(std::move(info));
+  }
+  for (const auto& qr : impl_->pending_queue) {
+    if (!qr) continue;
+    ActiveSlotInfo info;
+    info.slot_id = -1;
+    info.request_id = qr->req.request_id;
+    info.phase = "queued";
+    info.prompt_tokens = static_cast<uint32_t>(qr->req.prompt_tokens.size());
+    info.prefill_pos = 0;
+    info.generated_tokens = 0;
+    info.max_new_tokens = qr->req.max_new_tokens;
+    info.elapsed_ms =
+        std::chrono::duration<double, std::milli>(now - qr->enqueue_time).count();
+    info.stream = qr->req.stream;
+    out.push_back(std::move(info));
+  }
+  return out;
 }
 
 Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& out) {

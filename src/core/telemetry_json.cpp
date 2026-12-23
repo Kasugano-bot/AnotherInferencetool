@@ -46,6 +46,7 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
     jg["pcie_rx_mbps"] = g.pcie_rx_mbps;
     jg["pstate"] = g.pstate;
     jg["pcie_gen"] = g.pcie_gen;
+    jg["pcie_max_gen"] = g.pcie_max_gen;
     jg["pcie_width"] = g.pcie_width;
     JsonValue tr = JsonValue::array();
     for (const auto& r : g.throttle_reasons) tr.push_back(r);

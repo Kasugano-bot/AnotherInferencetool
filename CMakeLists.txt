@@ -84,6 +84,17 @@ if(AIT_ENABLE_FFMPEG AND PkgConfig_FOUND)
   endif()
 endif()
 
+set(AIT_ZLIB_LIBS "")
+set(AIT_HAS_ZLIB 0)
+find_package(ZLIB QUIET)
+if(ZLIB_FOUND)
+  set(AIT_HAS_ZLIB 1)
+  list(APPEND AIT_ZLIB_LIBS ZLIB::ZLIB)
+  message(STATUS "Found ZLIB: ${ZLIB_LIBRARIES}")
+else()
+  message(WARNING "zlib not found; HTTP Content-Encoding gzip/deflate decompression disabled")
+endif()
+
 # Common interface target carrying headers, feature defines, and strict warnings.
 add_library(ait_common INTERFACE)
 target_include_directories(ait_common INTERFACE
@@ -94,6 +105,7 @@ target_compile_definitions(ait_common INTERFACE
   AIT_ENABLE_IO_URING=${AIT_HAS_IO_URING}
   AIT_ENABLE_NVML=${AIT_HAS_NVML}
   AIT_ENABLE_FFMPEG=${AIT_HAS_FFMPEG}
+  AIT_ENABLE_ZLIB=${AIT_HAS_ZLIB}
 )
 target_compile_options(ait_common INTERFACE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra -Wpedantic>
@@ -162,7 +174,7 @@ add_library(ait_host STATIC
   src/host/tokenizer.cpp
   src/host/telemetry_collector.cpp
 )
-target_link_libraries(ait_host PUBLIC ait_core ${CMAKE_DL_LIBS} ${AIT_NVML_LIBS} ${AIT_MEDIA_LIBS})
+target_link_libraries(ait_host PUBLIC ait_core ${CMAKE_DL_LIBS} ${AIT_NVML_LIBS} ${AIT_MEDIA_LIBS} ${AIT_ZLIB_LIBS})
 if(AIT_HAS_NVML)
   target_include_directories(ait_host PRIVATE ${AIT_NVML_INCLUDES})
 endif()
@@ -184,6 +196,7 @@ target_link_libraries(ait_runtime PUBLIC ait_core ait_comm ait_kernels ait_host)
 # Module 6: ait-server executable (owned by @runtime-host)
 # ---------------------------------------------------------------------------
 add_executable(ait-server
+  src/server/web_search.cpp
   src/server/http_server.cpp
   src/server/main.cpp
 )

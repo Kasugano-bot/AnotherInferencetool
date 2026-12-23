@@ -55,7 +55,7 @@ inline cudaStream_t as_stream(void* s) {
 // Per-Device Cached cuBLAS Handle (thread-safe, zero creation inside Graph)
 // ---------------------------------------------------------------------------
 inline cublasHandle_t get_cublas_handle(int device_id) {
-  static std::mutex mu;
+  static std::mutex mu[16];
   static cublasHandle_t handles[16] = {};
   if (device_id < 0 || device_id >= 16) {
     cudaGetDevice(&device_id);
@@ -63,7 +63,7 @@ inline cublasHandle_t get_cublas_handle(int device_id) {
   if (device_id < 0 || device_id >= 16) return nullptr;
   cublasHandle_t h = handles[device_id];
   if (h != nullptr) return h;
-  std::lock_guard<std::mutex> lock(mu);
+  std::lock_guard<std::mutex> lock(mu[device_id]);
   if (handles[device_id] == nullptr) {
     int prev = 0;
     cudaGetDevice(&prev);

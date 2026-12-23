@@ -116,9 +116,9 @@ Status PinnedHostPool::allocate(size_t nbytes,
   void* dev_ptr = nullptr;
 
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
-  unsigned int flags = cudaHostAllocDefault;
+  unsigned int flags = cudaHostAllocPortable;
   if (write_combined) {
-    flags = cudaHostAllocWriteCombined | cudaHostAllocMapped;
+    flags = cudaHostAllocWriteCombined | cudaHostAllocMapped | cudaHostAllocPortable;
   }
   cudaError_t err = cudaHostAlloc(&host_ptr, nbytes, flags);
   if (err != cudaSuccess) {

@@ -136,6 +136,13 @@ bool decode_jpeg_mem(const uint8_t* data, size_t len, RgbImage& out, std::string
   cinfo.out_color_space = JCS_RGB;
   jpeg_start_decompress(&cinfo);
 
+  if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
+      cinfo.output_width > 16384 || cinfo.output_height > 16384) {
+    jpeg_destroy_decompress(&cinfo);
+    err = "JPEG dimensions out of supported range";
+    return false;
+  }
+
   out.width = static_cast<int32_t>(cinfo.output_width);
   out.height = static_cast<int32_t>(cinfo.output_height);
   const size_t row_stride = static_cast<size_t>(out.width) * 3ULL;
@@ -196,24 +203,42 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
 
   const png_uint_32 w = png_get_image_width(png_ptr, info_ptr);
   const png_uint_32 h = png_get_image_height(png_ptr, info_ptr);
+  if (w == 0 || h == 0 || w > 16384 || h > 16384) {
+    png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+    err = "PNG dimensions out of supported range";
+    return false;
+  }
   const int color_type = png_get_color_type(png_ptr, info_ptr);
   const int bit_depth = png_get_bit_depth(png_ptr, info_ptr);
+  const bool has_trns = (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS) != 0);
 
   if (bit_depth == 16) png_set_strip_16(png_ptr);
   if (color_type == PNG_COLOR_TYPE_PALETTE) png_set_palette_to_rgb(png_ptr);
   if (color_type == PNG_COLOR_TYPE_GRAY && bit_depth < 8) png_set_expand_gray_1_2_4_to_8(png_ptr);
-  if (png_get_valid(png_ptr, info_ptr, PNG_INFO_tRNS)) png_set_tRNS_to_alpha(png_ptr);
+  if (has_trns) png_set_tRNS_to_alpha(png_ptr);
   if (color_type == PNG_COLOR_TYPE_GRAY || color_type == PNG_COLOR_TYPE_GRAY_ALPHA) {
     png_set_gray_to_rgb(png_ptr);
   }
-  if (color_type & PNG_COLOR_MASK_ALPHA) {
-    png_set_strip_alpha(png_ptr);
+  // Composite RGBA / tRNS transparency cleanly onto a white background so transparent
+  // overlays (e.g. dark text on alpha=0) remain legible and ALWAYS output 3-channel RGB!
+  if ((color_type & PNG_COLOR_MASK_ALPHA) || has_trns) {
+    png_color_16 white_bg{};
+    white_bg.red = 255;
+    white_bg.green = 255;
+    white_bg.blue = 255;
+    white_bg.gray = 255;
+    png_set_background(png_ptr, &white_bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
   }
   png_read_update_info(png_ptr, info_ptr);
 
   out.width = static_cast<int32_t>(w);
   out.height = static_cast<int32_t>(h);
   const size_t row_bytes = static_cast<size_t>(w) * 3ULL;
+  if (png_get_rowbytes(png_ptr, info_ptr) != row_bytes) {
+    png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
+    err = "Unexpected PNG transformed rowbytes";
+    return false;
+  }
   out.rgb.resize(row_bytes * static_cast<size_t>(h));
   std::vector<png_bytep> rows(h);
   for (png_uint_32 y = 0; y < h; ++y) {
@@ -224,6 +249,13 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
   png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
   return true;
 }
+#endif
+
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+bool decode_video_ffmpeg(const MediaInput& input,
+                         std::vector<RgbImage>& frames_out,
+                         std::vector<double>& frame_ts_out,
+                         std::string& err);
 #endif
 
 bool decode_image_bytes(const std::vector<uint8_t>& bytes, RgbImage& out, std::string& err) {
@@ -256,6 +288,26 @@ bool decode_image_bytes(const std::vector<uint8_t>& bytes, RgbImage& out, std::s
     return false;
 #endif
   }
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+  // Single-frame FFmpeg fallback for WebP, BMP, GIF, TIFF
+  const bool looks_webp = (bytes.size() >= 12 && std::memcmp(bytes.data(), "RIFF", 4) == 0 &&
+                           std::memcmp(bytes.data() + 8, "WEBP", 4) == 0);
+  const bool looks_bmp = (bytes[0] == 'B' && bytes[1] == 'M');
+  const bool looks_gif = (bytes.size() >= 6 && std::memcmp(bytes.data(), "GIF8", 4) == 0);
+  if (looks_webp || looks_bmp || looks_gif) {
+    MediaInput tmp;
+    tmp.kind = MediaInput::Kind::VideoBytes;
+    tmp.raw_bytes = bytes;
+    tmp.max_frames = 1;
+    std::vector<RgbImage> f;
+    std::vector<double> ts_dummy;
+    if (decode_video_ffmpeg(tmp, f, ts_dummy, err) && !f.empty()) {
+      out = std::move(f[0]);
+      return true;
+    }
+    return false;
+  }
+#endif
   err = "Unsupported image format signature";
   return false;
 }
@@ -293,6 +345,7 @@ int64_t av_mem_seek(void* opaque, int64_t offset, int whence) {
 
 bool decode_video_ffmpeg(const MediaInput& input,
                          std::vector<RgbImage>& frames_out,
+                         std::vector<double>& frame_ts_out,
                          std::string& err) {
   AVFormatContext* fmt_ctx = nullptr;
   AVIOContext* avio_ctx = nullptr;
@@ -392,6 +445,25 @@ bool decode_video_ffmpeg(const MediaInput& input,
   double next_sample_sec = 0.0;
   int64_t decoded_count = 0;
   const double time_base = av_q2d(stream->time_base);
+  RgbImage last_skipped_frame;
+  double last_skipped_ts = 0.0;
+  bool has_last_skipped = false;
+
+  auto convert_frame_to_rgb = [&](RgbImage& dst_img) -> bool {
+    const int32_t w = frame->width;
+    const int32_t h = frame->height;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    sws = sws_getCachedContext(sws, w, h, static_cast<AVPixelFormat>(frame->format), w, h,
+                               AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    if (!sws) return false;
+    dst_img.width = w;
+    dst_img.height = h;
+    dst_img.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
+    uint8_t* dst_data[4] = {dst_img.rgb.data(), nullptr, nullptr, nullptr};
+    int dst_linesize[4] = {w * 3, 0, 0, 0};
+    sws_scale(sws, frame->data, frame->linesize, 0, h, dst_data, dst_linesize);
+    return true;
+  };
 
   auto process_decoded_frame = [&]() {
     if (static_cast<int32_t>(frames_out.size()) >= max_frames) return;
@@ -399,25 +471,22 @@ bool decode_video_ffmpeg(const MediaInput& input,
                         ? static_cast<double>(frame->best_effort_timestamp) * time_base
                         : static_cast<double>(decoded_count) / native_fps;
     ++decoded_count;
-    if (!frames_out.empty() && ts_sec + 1e-4 < next_sample_sec) return;
+    if (!frames_out.empty() && ts_sec + 1e-4 < next_sample_sec) {
+      if (frames_out.size() == 1) {
+        if (convert_frame_to_rgb(last_skipped_frame)) {
+          last_skipped_ts = ts_sec;
+          has_last_skipped = true;
+        }
+      }
+      return;
+    }
     next_sample_sec = ts_sec + sample_interval_sec;
 
-    const int32_t w = frame->width;
-    const int32_t h = frame->height;
-    if (w <= 0 || h <= 0) return;
-
-    sws = sws_getCachedContext(sws, w, h, static_cast<AVPixelFormat>(frame->format), w, h,
-                               AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
-    if (!sws) return;
-
     RgbImage img;
-    img.width = w;
-    img.height = h;
-    img.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
-    uint8_t* dst_data[4] = {img.rgb.data(), nullptr, nullptr, nullptr};
-    int dst_linesize[4] = {w * 3, 0, 0, 0};
-    sws_scale(sws, frame->data, frame->linesize, 0, h, dst_data, dst_linesize);
+    if (!convert_frame_to_rgb(img)) return;
+    has_last_skipped = false;
     frames_out.push_back(std::move(img));
+    frame_ts_out.push_back(std::max(0.0, ts_sec));
   };
 
   while (av_read_frame(fmt_ctx, pkt) >= 0 &&
@@ -439,6 +508,11 @@ bool decode_video_ffmpeg(const MediaInput& input,
       process_decoded_frame();
       av_frame_unref(frame);
     }
+  }
+  // Preserve temporal start->end change on very short high-fps clips where only frame 0 hit 2fps grid
+  if (frames_out.size() == 1 && has_last_skipped && max_frames >= 2) {
+    frames_out.push_back(std::move(last_skipped_frame));
+    frame_ts_out.push_back(std::max(0.0, last_skipped_ts));
   }
 
   if (sws) sws_freeContext(sws);
@@ -641,8 +715,11 @@ Status VisionPreprocessor::preprocess(const std::vector<MediaInput>& inputs,
       if (!decode_image_bytes(*payload, img, err)) {
         return Status::error(err);
       }
+      // Cap effective pixels to fit comfortably inside the 512 MiB GPU DeviceArena
+      // (3.1M px preserves full 1920x1080 lossless while auto-scaling 4K/8K safely!).
+      const int64_t eff_img_max_px = std::min<int64_t>(cfg.image_max_pixels, 3145728LL);
       const auto [rh, rw] =
-          qwen4_smart_resize(img.height, img.width, factor, cfg.image_min_pixels, cfg.image_max_pixels);
+          qwen4_smart_resize(img.height, img.width, factor, cfg.image_min_pixels, eff_img_max_px);
       RgbImage resized = resize_rgb_bilinear(img, rw, rh);
       // Duplicate single image frame to temporal_patch_size (2) frames for Conv3d(2, 16, 16).
       frames.push_back(resized);
@@ -650,21 +727,31 @@ Status VisionPreprocessor::preprocess(const std::vector<MediaInput>& inputs,
         frames.push_back(resized);
       }
     } else {
-      // Video input (FFmpeg 7.1 2fps paired frames)
+      // Video input (FFmpeg 7.1 2fps paired frames with true PTS midpoint timestamps)
+      std::vector<double> frame_ts;
 #if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
-      if (!decode_video_ffmpeg(item, frames, err)) {
+      if (!decode_video_ffmpeg(item, frames, frame_ts, err)) {
         return Status::error(err);
       }
 #else
       return Status::error("Video decoding requires FFmpeg (AIT_ENABLE_FFMPEG=ON)");
 #endif
-      // Pad odd frame count to multiple of temporal_patch_size by repeating last frame.
+      // Pad odd frame count to multiple of temporal_patch_size by repeating last frame & timestamp.
       while (static_cast<int32_t>(frames.size()) % cfg.temporal_patch_size != 0) {
         frames.push_back(frames.back());
+        if (!frame_ts.empty()) frame_ts.push_back(frame_ts.back());
       }
+      std::vector<double> pair_ts;
+      const int32_t tp = std::max<int32_t>(1, cfg.temporal_patch_size);
+      for (size_t fi = 0; fi < frame_ts.size(); fi += static_cast<size_t>(tp)) {
+        const size_t fi_end = std::min<size_t>(fi + static_cast<size_t>(tp) - 1, frame_ts.size() - 1);
+        pair_ts.push_back(0.5 * (frame_ts[fi] + frame_ts[fi_end]));
+      }
+      out.video_pair_timestamps.push_back(std::move(pair_ts));
       const int64_t n_frames = static_cast<int64_t>(frames.size());
+      const int64_t eff_vid_max_px = std::min<int64_t>(cfg.video_max_pixels, 4194304LL);
       const int64_t per_frame_max = std::max<int64_t>(
-          static_cast<int64_t>(factor) * factor, cfg.video_max_pixels / std::max<int64_t>(1, n_frames));
+          static_cast<int64_t>(factor) * factor, eff_vid_max_px / std::max<int64_t>(1, n_frames));
       const int64_t per_frame_min = std::max<int64_t>(
           static_cast<int64_t>(factor) * factor, cfg.video_min_pixels / std::max<int64_t>(1, n_frames));
       const auto [rh, rw] =

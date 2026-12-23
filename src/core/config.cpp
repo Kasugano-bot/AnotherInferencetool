@@ -162,6 +162,10 @@ void apply_profile_defaults(RuntimeConfig& cfg) {
   if (!cfg.engram_mode_explicit) {
     cfg.engram_mode = EngramMode::RamFp8;
   }
+  if (!cfg.hot_kv_explicit) {
+    cfg.hot_kv_bytes_per_gpu =
+        (cfg.max_batch_size > 4) ? (384ULL * 1024 * 1024) : (460ULL * 1024 * 1024);
+  }
 }
 
 namespace {
@@ -247,7 +251,7 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
       std::string v;
       uint32_t b = 0;
       if (!need_val(v) || !parse_u32(v, b)) {
-        error_msg = "Invalid --max-batch-size (expected 1..4): " + v;
+        error_msg = "Invalid --max-batch-size (expected 1..16): " + v;
         return false;
       }
       out.max_batch_size = std::clamp<uint32_t>(b, 1u, RuntimeConfig::kMaxSupportedBatchSize);
@@ -279,6 +283,15 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
         return false;
       }
       out.gpu_arena_bytes_per_gpu = mb * 1024ULL * 1024ULL;
+    } else if (arg == "--hot-kv-mb") {
+      std::string v;
+      uint64_t mb = 0;
+      if (!need_val(v) || !parse_u64(v, mb)) {
+        error_msg = "Invalid --hot-kv-mb: " + v;
+        return false;
+      }
+      out.hot_kv_bytes_per_gpu = mb * 1024ULL * 1024ULL;
+      out.hot_kv_explicit = true;
     } else if (arg == "--no-cuda-graph") {
       out.enable_cuda_graph = false;
     } else if (arg == "--no-fp16-prefill-acc") {

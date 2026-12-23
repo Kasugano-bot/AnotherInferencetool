@@ -114,6 +114,8 @@ struct ParsedToolCall {
 struct StreamDelta {
   std::string reasoning_delta;
   std::string content_delta;
+  // Early header announcements when <function=NAME> arrives (before arguments finish buffering).
+  std::vector<ParsedToolCall> tool_call_starts;
   std::vector<ParsedToolCall> tool_calls;
 };
 
@@ -148,6 +150,10 @@ class Qwen4StreamParser {
   State state_ = State::InContent;
   std::string utf8_buf_;
   std::string tool_buf_;
+  bool active_tool_announced_ = false;
+  int32_t active_tool_index_ = -1;
+  std::string active_tool_id_;
+  std::string active_tool_name_;
   std::string full_reasoning_;
   std::string full_content_;
   std::vector<ParsedToolCall> all_tool_calls_;

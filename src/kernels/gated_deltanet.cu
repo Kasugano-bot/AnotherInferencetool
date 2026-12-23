@@ -693,7 +693,7 @@ Status deltanet_decode_step(const TensorView& qkv_proj,
   // Small transient scratch for conv1d output ([B, T, conv_dim]) and pre-norm core_out ([B, T, Hv, Dv]).
   // Note: decode_step signature has no workspace arg; allocate a small per-device static scratch
   // lazily on first call (never freed/reallocated inside CUDA Graph capture!).
-  static std::mutex s_mu;
+  static std::mutex s_mu[16];
   static __nv_bfloat16* s_conv_buf[16] = {};
   static size_t s_conv_cap[16] = {};
   int dev = qkv_proj.device_id;
@@ -702,7 +702,7 @@ Status deltanet_decode_step(const TensorView& qkv_proj,
   const size_t out_elems = static_cast<size_t>(batch) * num_steps * params.num_v_heads_local * params.val_head_dim;
   const size_t need_bytes = (conv_elems + out_elems + 256) * sizeof(__nv_bfloat16);
   if (s_conv_cap[dev] < need_bytes) {
-    std::lock_guard<std::mutex> lk(s_mu);
+    std::lock_guard<std::mutex> lk(s_mu[dev]);
     if (s_conv_cap[dev] < need_bytes) {
       int prev = 0;
       cudaGetDevice(&prev);
