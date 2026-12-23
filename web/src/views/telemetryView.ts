@@ -79,8 +79,8 @@ export class TelemetryView {
 
   // Row 1 — Card 1: Decode TPS
   private decodeTpsEl!: HTMLElement;
-  private perSlotTpsEl!: HTMLElement;
-  private rawTpsEl!: HTMLElement;
+  private heroSubLine1El!: HTMLElement;
+  private heroSubLine2El!: HTMLElement;
   private allreduceEl!: HTMLElement;
   private batchSummaryEl!: HTMLElement;
   private queuedSummaryEl!: HTMLElement;
@@ -184,8 +184,8 @@ export class TelemetryView {
                 <span class="hero-unit">tok/s</span>
               </div>
               <div class="hero-sub-stack">
-                <span class="sub-kv">单槽 <strong class="mono accent-emerald" id="tel-per-slot-tps">—</strong></span>
-                <span class="sub-kv">关闭 MTP <strong class="mono" id="tel-raw-tps">—</strong></span>
+                <span class="sub-kv" id="tel-hero-sub1">待机中 · 等待请求</span>
+                <span class="sub-kv" id="tel-hero-sub2">关闭 MTP —</span>
               </div>
             </div>
 
@@ -433,8 +433,8 @@ export class TelemetryView {
     // Row 1 refs
     this.engineUptimeEl = this.q('#tel-engine-uptime');
     this.decodeTpsEl = this.q('#tel-decode-tps');
-    this.perSlotTpsEl = this.q('#tel-per-slot-tps');
-    this.rawTpsEl = this.q('#tel-raw-tps');
+    this.heroSubLine1El = this.q('#tel-hero-sub1');
+    this.heroSubLine2El = this.q('#tel-hero-sub2');
     this.allreduceEl = this.q('#tel-allreduce');
     this.batchSummaryEl = this.q('#tel-batch-slots');
     this.queuedSummaryEl = this.q('#tel-queued-summary');
@@ -671,17 +671,34 @@ export class TelemetryView {
     this.engineUptimeEl.textContent = `${profileZh} · KV ${engine.kvMode} · ${fmtUptime(engine.uptimeSec)}`;
 
     // Row 1 Card 1: Decode TPS + Slots + Sparkline
-    const aggTps = inference.aggregateDecodeTps || inference.decodeTps;
+    const isIdle = engine.activeRequests === 0 && engine.activeBatchSize === 0;
+    const lastAggTps = inference.aggregateDecodeTps || inference.decodeTps;
     const slotTps =
       inference.perSlotDecodeTps > 0
         ? inference.perSlotDecodeTps
         : engine.activeBatchSize > 0
-          ? aggTps / engine.activeBatchSize
-          : aggTps;
+          ? lastAggTps / engine.activeBatchSize
+          : lastAggTps;
 
-    this.decodeTpsEl.textContent = aggTps.toFixed(1);
-    this.perSlotTpsEl.textContent = `${slotTps.toFixed(1)} tok/s`;
-    this.rawTpsEl.textContent = `${inference.rawTpsNoMtp.toFixed(1)} tok/s`;
+    if (isIdle) {
+      this.decodeTpsEl.textContent = '0.0';
+      this.decodeTpsEl.dataset.idle = 'true';
+      if (lastAggTps > 0.05) {
+        this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机 · 上次 <strong class="mono">${lastAggTps.toFixed(1)} tok/s</strong></span>`;
+        this.heroSubLine2El.innerHTML =
+          inference.rawTpsNoMtp > 0.05
+            ? `上次原始 <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`
+            : '当前无活跃推理请求';
+      } else {
+        this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机中 · 等待请求</span>`;
+        this.heroSubLine2El.textContent = '单槽 0.0 tok/s · 原始 0.0 tok/s';
+      }
+    } else {
+      this.decodeTpsEl.textContent = lastAggTps.toFixed(1);
+      delete this.decodeTpsEl.dataset.idle;
+      this.heroSubLine1El.innerHTML = `单槽 <strong class="mono accent-emerald">${slotTps.toFixed(1)} tok/s</strong>`;
+      this.heroSubLine2El.innerHTML = `关闭 MTP <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`;
+    }
 
     const transportLabel = engine.p2pEnabled ? 'P2P' : 'Pinned-WC';
     this.allreduceEl.textContent = `双卡通信 ${inference.allreduceAvgUs.toFixed(2)} µs (${transportLabel})`;

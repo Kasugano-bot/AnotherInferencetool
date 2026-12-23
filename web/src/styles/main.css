@@ -687,6 +687,27 @@ progress.meter::-moz-progress-bar {
   line-height: 1;
   letter-spacing: -0.03em;
   color: var(--accent-cyan);
+  transition: color 0.16s ease;
+}
+
+.hero-value[data-idle="true"] {
+  color: var(--text-muted);
+}
+
+.idle-last-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  padding: 0.1rem 0.48rem;
+  border-radius: 999px;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.idle-last-pill strong {
+  color: var(--text-secondary);
 }
 
 .hero-unit {

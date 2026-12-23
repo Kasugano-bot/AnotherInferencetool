@@ -307,12 +307,14 @@ class ConsoleApp {
 
     this.updateCancelAllButton(snap.engine.activeRequests, snap.engine.queuedRequests);
 
+    const isIdle = snap.engine.activeRequests === 0 && snap.engine.activeBatchSize === 0;
     const now = snap.timestampMs || Date.now();
     this.tpsHistory.push({
       ts: now,
-      decodeTps: snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
-      rawTps:
-        snap.engine.activeBatchSize > 1
+      decodeTps: isIdle ? 0 : snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
+      rawTps: isIdle
+        ? 0
+        : snap.engine.activeBatchSize > 1
           ? snap.inference.perSlotDecodeTps
           : snap.inference.rawTpsNoMtp,
     });
