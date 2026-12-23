@@ -1,5 +1,6 @@
 #include "ait/kernels.h"
 #include "cuda_helpers.cuh"
+#include "prefill_tc_gemm.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -3961,6 +3962,14 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
     }
   }
 
+  // Fast Prefill HC-4 path (total_T > 4): fused norm+inject + vectorized TC down + fused TC up-mix-reduce!
+  if (total_T > 4 && hc_count == 4 && H == 2048 && hc_dim == 8192 && (lowrank % 32) == 0 &&
+      hc.input_mix_up.bias.empty() && workspace != nullptr) {
+    Status fst = internal::hc_pre_mix_prefill_fast(
+        hc_stream_in, hc, block_input_out, inj_weights_out, eps, workspace, workspace_bytes, cuda_stream);
+    if (fst) return fst;
+  }
+
   // Reserve at least 16 MiB for inner quant_linear_bf16 (e.g. W8A16 strip dequant) when workspace is large,
   // and sub-batch tokens cleanly so T=2048 fits effortlessly inside a 64 MiB workspace!
   const size_t per_tok_bytes = static_cast<size_t>(2 * hc_dim + lowrank) * 2ULL + 1024ULL;
@@ -4334,13 +4343,22 @@ Status quant_linear_bf16(const TensorView& input,
   if (input.empty() || weight.qweight.empty() || output.empty()) {
     return Status::error("ops::quant_linear_bf16: empty tensor");
   }
+  const int32_t M_rows = static_cast<int32_t>(tensor_rows(input));
   switch (weight.scheme) {
     case QuantScheme::MarlinW4A16_G128:
     case QuantScheme::MarlinW4A16_G64:
+      if (M_rows >= 64 && workspace != nullptr && workspace_bytes >= 16ULL * 1024 * 1024) {
+        return internal::prefill_tc_linear_bf16(input, weight, output, use_fp16_acc,
+                                                workspace, workspace_bytes, cuda_stream);
+      }
       return moe::marlin_gemm_w4a16(input, weight, output, use_fp16_acc,
                                     workspace, workspace_bytes, cuda_stream);
     case QuantScheme::W8A16_PerChannel:
     case QuantScheme::W8A16_G128:
+      if (M_rows > 16 && workspace != nullptr && workspace_bytes >= 2ULL * 1024 * 1024) {
+        return internal::prefill_tc_linear_bf16(input, weight, output, use_fp16_acc,
+                                                workspace, workspace_bytes, cuda_stream);
+      }
       return w8a16_linear(input, weight, output, use_fp16_acc,
                           workspace, workspace_bytes, as_stream(cuda_stream));
     case QuantScheme::None: {

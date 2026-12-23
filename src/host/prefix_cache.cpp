@@ -93,10 +93,10 @@ struct SnapshotEntry {
   uint64_t qsa_kv_bytes = 0;
   uint64_t payload_crc64 = 0;
 
-  // Tier-1 RAM payload (empty when evicted to Tier-2 NVMe)
+  // Tier-1 RAM payload (shared with async NVMe flush worker -> zero double-copy!)
   bool in_l1_ram = false;
-  std::vector<uint8_t> deltanet_ram;
-  std::vector<uint8_t> qsa_kv_ram;
+  std::shared_ptr<std::vector<uint8_t>> deltanet_ram;
+  std::shared_ptr<std::vector<uint8_t>> qsa_kv_ram;
 
   // Tier-2 NVMe file metadata
   bool on_nvme = false;
@@ -121,8 +121,8 @@ struct RadixPrefixCache::Impl {
     uint64_t snapshot_id = 0;
     std::string final_path;
     std::vector<int32_t> tokens;
-    std::vector<uint8_t> deltanet;
-    std::vector<uint8_t> qsa_kv;
+    std::shared_ptr<std::vector<uint8_t>> deltanet;
+    std::shared_ptr<std::vector<uint8_t>> qsa_kv;
     uint64_t payload_crc64 = 0;
   };
 
@@ -231,11 +231,10 @@ struct RadixPrefixCache::Impl {
       }
       auto& entry = *it->second;
       if (entry.in_l1_ram) {
-        const uint64_t sz = entry.deltanet_ram.size() + entry.qsa_kv_ram.size();
-        entry.deltanet_ram.clear();
-        entry.deltanet_ram.shrink_to_fit();
-        entry.qsa_kv_ram.clear();
-        entry.qsa_kv_ram.shrink_to_fit();
+        const uint64_t sz = (entry.deltanet_ram ? entry.deltanet_ram->size() : 0ULL) +
+                            (entry.qsa_kv_ram ? entry.qsa_kv_ram->size() : 0ULL);
+        entry.deltanet_ram.reset();
+        entry.qsa_kv_ram.reset();
         entry.in_l1_ram = false;
         l1_ram_bytes = (l1_ram_bytes >= sz) ? (l1_ram_bytes - sz) : 0;
       }
@@ -264,8 +263,19 @@ struct RadixPrefixCache::Impl {
     }
   }
 
-  bool write_snapshot_file(const FlushTask& task, uint64_t& out_file_bytes) {
+  bool write_snapshot_file(FlushTask& task, uint64_t& out_file_bytes) {
     if (nvme_dir.empty()) return false;
+    const size_t dn_size = task.deltanet ? task.deltanet->size() : 0;
+    const size_t qsa_size = task.qsa_kv ? task.qsa_kv->size() : 0;
+
+    // Compute payload CRC64 on the background flush worker thread (never stalls GPU scheduler!)
+    if (task.payload_crc64 == 0 && (dn_size > 0 || qsa_size > 0)) {
+      uint64_t crc = 0;
+      if (dn_size > 0) crc ^= compute_crc64(task.deltanet->data(), dn_size);
+      if (qsa_size > 0) crc ^= compute_crc64(task.qsa_kv->data(), qsa_size);
+      task.payload_crc64 = crc;
+    }
+
     const std::string tmp_path = task.final_path + ".tmp";
     int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) return false;
@@ -273,14 +283,14 @@ struct RadixPrefixCache::Impl {
     const uint64_t tokens_bytes = task.tokens.size() * sizeof(int32_t);
     const uint64_t tokens_off = kPageAlign;
     const uint64_t deltanet_off = tokens_off + align_up_page(tokens_bytes);
-    const uint64_t qsa_off = deltanet_off + align_up_page(task.deltanet.size());
-    const uint64_t total_bytes = qsa_off + align_up_page(task.qsa_kv.size());
+    const uint64_t qsa_off = deltanet_off + align_up_page(dn_size);
+    const uint64_t total_bytes = qsa_off + align_up_page(qsa_size);
 
     RadixFileHeader hdr{};
     hdr.snapshot_id = task.snapshot_id;
     hdr.num_tokens = task.tokens.size();
-    hdr.deltanet_bytes = task.deltanet.size();
-    hdr.qsa_kv_bytes = task.qsa_kv.size();
+    hdr.deltanet_bytes = dn_size;
+    hdr.qsa_kv_bytes = qsa_size;
     hdr.tokens_offset = tokens_off;
     hdr.deltanet_offset = deltanet_off;
     hdr.qsa_kv_offset = qsa_off;
@@ -291,20 +301,20 @@ struct RadixPrefixCache::Impl {
     if (ok && tokens_bytes > 0) ok = write_all_fd(fd, task.tokens.data(), tokens_bytes);
     if (ok) ok = write_zero_pad(fd, static_cast<size_t>(align_up_page(tokens_bytes) - tokens_bytes));
 
-    if (ok && !task.deltanet.empty()) {
-      ok = write_all_fd(fd, task.deltanet.data(), task.deltanet.size());
+    if (ok && dn_size > 0) {
+      ok = write_all_fd(fd, task.deltanet->data(), dn_size);
     }
     if (ok) {
       ok = write_zero_pad(
-          fd, static_cast<size_t>(align_up_page(task.deltanet.size()) - task.deltanet.size()));
+          fd, static_cast<size_t>(align_up_page(dn_size) - dn_size));
     }
 
-    if (ok && !task.qsa_kv.empty()) {
-      ok = write_all_fd(fd, task.qsa_kv.data(), task.qsa_kv.size());
+    if (ok && qsa_size > 0) {
+      ok = write_all_fd(fd, task.qsa_kv->data(), qsa_size);
     }
     if (ok) {
       ok = write_zero_pad(
-          fd, static_cast<size_t>(align_up_page(task.qsa_kv.size()) - task.qsa_kv.size()));
+          fd, static_cast<size_t>(align_up_page(qsa_size) - qsa_size));
     }
 
     ::close(fd);
@@ -336,6 +346,7 @@ struct RadixPrefixCache::Impl {
         auto it = snapshots.find(task.snapshot_id);
         if (it != snapshots.end()) {
           auto& e = *it->second;
+          if (task.payload_crc64 != 0) e.payload_crc64 = task.payload_crc64;
           if (!e.on_nvme) {
             e.on_nvme = true;
             e.nvme_path = task.final_path;
@@ -555,11 +566,11 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
       return Status::error("Destination buffer too small for radix snapshot restore");
     }
     if (e.in_l1_ram) {
-      if (e.deltanet_bytes > 0 && deltanet_states_buf) {
-        std::memcpy(deltanet_states_buf, e.deltanet_ram.data(), static_cast<size_t>(e.deltanet_bytes));
+      if (e.deltanet_bytes > 0 && deltanet_states_buf && e.deltanet_ram) {
+        std::memcpy(deltanet_states_buf, e.deltanet_ram->data(), static_cast<size_t>(e.deltanet_bytes));
       }
-      if (e.qsa_kv_bytes > 0 && qsa_kv_buf) {
-        std::memcpy(qsa_kv_buf, e.qsa_kv_ram.data(), static_cast<size_t>(e.qsa_kv_bytes));
+      if (e.qsa_kv_bytes > 0 && qsa_kv_buf && e.qsa_kv_ram) {
+        std::memcpy(qsa_kv_buf, e.qsa_kv_ram->data(), static_cast<size_t>(e.qsa_kv_bytes));
       }
       impl_->l1_lru.splice(impl_->l1_lru.begin(), impl_->l1_lru, e.l1_lru_it);
       return Status::ok();
@@ -626,19 +637,25 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
 
   // Promote back into Tier-1 L1 RAM cache if budget allows.
   {
+    std::shared_ptr<std::vector<uint8_t>> dn_copy;
+    std::shared_ptr<std::vector<uint8_t>> qsa_copy;
+    if ((expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
+      dn_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_dn));
+      if (expected_dn > 0 && deltanet_states_buf) {
+        std::memcpy(dn_copy->data(), deltanet_states_buf, static_cast<size_t>(expected_dn));
+      }
+      qsa_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_qsa));
+      if (expected_qsa > 0 && qsa_kv_buf) {
+        std::memcpy(qsa_copy->data(), qsa_kv_buf, static_cast<size_t>(expected_qsa));
+      }
+    }
     std::lock_guard<std::mutex> lock(impl_->mu);
     auto it = impl_->snapshots.find(snapshot_id);
     if (it != impl_->snapshots.end() && !it->second->in_l1_ram &&
         (expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
       auto& e = *it->second;
-      e.deltanet_ram.resize(static_cast<size_t>(expected_dn));
-      if (expected_dn > 0 && deltanet_states_buf) {
-        std::memcpy(e.deltanet_ram.data(), deltanet_states_buf, static_cast<size_t>(expected_dn));
-      }
-      e.qsa_kv_ram.resize(static_cast<size_t>(expected_qsa));
-      if (expected_qsa > 0 && qsa_kv_buf) {
-        std::memcpy(e.qsa_kv_ram.data(), qsa_kv_buf, static_cast<size_t>(expected_qsa));
-      }
+      e.deltanet_ram = std::move(dn_copy);
+      e.qsa_kv_ram = std::move(qsa_copy);
       e.in_l1_ram = true;
       impl_->l1_lru.push_front(e.id);
       e.l1_lru_it = impl_->l1_lru.begin();
@@ -658,13 +675,18 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids,
   if (!impl_) return Status::error("RadixPrefixCache not initialized");
   if (!token_ids || len <= 0) return Status::ok();
 
-  uint64_t crc = 0;
+  // Single copy outside mutex + zero synchronous CRC64 on the GPU scheduler thread!
+  // Both L1 RAM and async L2 NVMe flush worker share the exact same immutable shared_ptr buffers,
+  // and CRC64 is computed lazily on the background flusher thread before writing to NVMe.
+  auto dn_buf = std::make_shared<std::vector<uint8_t>>(deltanet_bytes);
   if (deltanet_bytes > 0 && deltanet_states_buf) {
-    crc ^= compute_crc64(deltanet_states_buf, deltanet_bytes);
+    std::memcpy(dn_buf->data(), deltanet_states_buf, deltanet_bytes);
   }
+  auto qsa_buf = std::make_shared<std::vector<uint8_t>>(qsa_kv_bytes);
   if (qsa_kv_bytes > 0 && qsa_kv_buf) {
-    crc ^= compute_crc64(qsa_kv_buf, qsa_kv_bytes);
+    std::memcpy(qsa_buf->data(), qsa_kv_buf, qsa_kv_bytes);
   }
+  std::vector<int32_t> tok_vec(token_ids, token_ids + len);
 
   Impl::FlushTask task;
   {
@@ -672,38 +694,29 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids,
     const uint64_t snap_id = impl_->next_snapshot_id++;
     auto entry = std::make_unique<SnapshotEntry>();
     entry->id = snap_id;
-    entry->tokens.assign(token_ids, token_ids + len);
+    entry->tokens = tok_vec;
     entry->deltanet_bytes = deltanet_bytes;
     entry->qsa_kv_bytes = qsa_kv_bytes;
-    entry->payload_crc64 = crc;
-
-    entry->deltanet_ram.resize(deltanet_bytes);
-    if (deltanet_bytes > 0 && deltanet_states_buf) {
-      std::memcpy(entry->deltanet_ram.data(), deltanet_states_buf, deltanet_bytes);
-    }
-    entry->qsa_kv_ram.resize(qsa_kv_bytes);
-    if (qsa_kv_bytes > 0 && qsa_kv_buf) {
-      std::memcpy(entry->qsa_kv_ram.data(), qsa_kv_buf, qsa_kv_bytes);
-    }
+    entry->payload_crc64 = 0;  // Computed off-thread by background NVMe flusher
 
     if (!impl_->nvme_dir.empty() && impl_->l2_max_bytes > 0) {
       task.snapshot_id = snap_id;
       task.final_path = impl_->nvme_dir + "/snap_" + std::to_string(snap_id) + ".aitrad";
-      task.tokens = entry->tokens;
-      task.deltanet = entry->deltanet_ram;
-      task.qsa_kv = entry->qsa_kv_ram;
-      task.payload_crc64 = crc;
+      task.tokens = std::move(tok_vec);
+      task.deltanet = dn_buf;
+      task.qsa_kv = qsa_buf;
+      task.payload_crc64 = 0;
     }
 
     const uint64_t total_sz = deltanet_bytes + qsa_kv_bytes;
     if (total_sz <= impl_->l1_max_bytes) {
+      entry->deltanet_ram = std::move(dn_buf);
+      entry->qsa_kv_ram = std::move(qsa_buf);
       entry->in_l1_ram = true;
       impl_->l1_lru.push_front(snap_id);
       entry->l1_lru_it = impl_->l1_lru.begin();
       impl_->l1_ram_bytes += total_sz;
     } else {
-      entry->deltanet_ram.clear();
-      entry->qsa_kv_ram.clear();
       entry->in_l1_ram = false;
     }
 
