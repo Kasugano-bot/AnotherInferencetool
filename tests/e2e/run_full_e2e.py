@@ -1340,8 +1340,39 @@ class FullE2ERunner:
             assert c2 == 200, f"Turn 2 HTTP {c2}: {r2}"
             a2 = r2["choices"][0]["message"]["content"]
             vit2 = float((r2.get("ait_metrics") or {}).get("vit_encode_ms", 999.0))
+            u2 = r2.get("usage") or {}
+            cached2 = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            hit2 = int(u2.get("prompt_cache_hit_tokens", 0))
             assert "27" in a2, f"Turn 2 follow-up missed '27': {a2!r}"
-            assert vit2 < 50.0, f"Turn 2 historical image missed Vision LRU Cache! vit2={vit2:.1f}ms"
+            assert vit2 < 5.0, f"Turn 2 historical image missed Vision LRU Cache! vit2={vit2:.2f}ms"
+            assert cached2 > 0 and hit2 == cached2, (
+                f"Turn 2 multimodal chat missed Radix prefix cache or usage.cached_tokens! usage={u2}"
+            )
+
+            # Anti-collision check: same-size different image ("7319" RGBA vs "9427" RGB) must NOT reuse 9427 cache!
+            u_diff = media_gen.to_data_uri(self.png_rgba_7319, "image/png")
+            cd, rd = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "image_url", "image_url": {"url": u_diff}},
+                                {"type": "text", "text": "What code is written in this image?"},
+                            ],
+                        }
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": 64,
+                    "enable_thinking": False,
+                    "stream": False,
+                },
+            )
+            assert cd == 200 and "7319" in rd["choices"][0]["message"]["content"], (
+                f"Multimodal Radix hash collision! Expected 7319, got: {rd}"
+            )
 
             # Verify subsequent pure-text request works cleanly (no Radix/vision corruption!)
             c3, r3 = self.client.post_json(
@@ -1356,7 +1387,10 @@ class FullE2ERunner:
                 },
             )
             assert c3 == 200 and "123" in r3["choices"][0]["message"]["content"]
-            return f"Turn1={a1.strip()[:40]!r} -> Turn2={a2.strip()!r} (vit_cache={vit2:.1f}ms) -> Text=123", {"vit2_ms": vit2}
+            return (
+                f"Turn1={a1.strip()[:30]!r} -> Turn2={a2.strip()!r} (cached={cached2}, vit={vit2:.2f}ms) -> DiffImg=7319 -> Text=123",
+                {"vit2_ms": vit2, "cached_tokens": cached2},
+            )
 
         def c9_corrupted_images_return_400() -> Tuple[str, Dict[str, Any]]:
             # (a) Corrupt base64 alphabet
@@ -2108,16 +2142,150 @@ class FullE2ERunner:
             c2, r2 = self.client.post_json("/v1/chat/completions", payload, timeout=120.0)
             assert c2 == 200, f"Radix run 2 failed: {c2} {r2}"
             m2 = r2.get("ait_metrics") or {}
+            u2 = r2.get("usage") or {}
             ttft2 = float(m2.get("ttft_ms", 0.0))
             hit2 = int(m2.get("prefix_cache_hit_tokens", 0))
+            cached_std = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            ds_hit = int(u2.get("prompt_cache_hit_tokens", 0))
+            ds_miss = int(u2.get("prompt_cache_miss_tokens", -1))
+            pt2 = int(u2.get("prompt_tokens", 0))
             assert hit2 >= 2000, f"Expected Radix prefix cache hit >= 2000 tokens, got {hit2}: {m2}"
+            assert cached_std >= 2000 and ds_hit == cached_std and ds_miss == (pt2 - cached_std), (
+                f"Standard usage cached_tokens fields missing/mismatched! usage={u2}"
+            )
             assert ttft2 < ttft1 * 0.85, f"Expected Radix TTFT speedup: run1={ttft1:.1f}ms vs run2={ttft2:.1f}ms"
             assert r1["choices"][0]["message"]["content"] == r2["choices"][0]["message"]["content"], "Radix output mismatch!"
-            return f"hit={hit2} tok, TTFT {ttft1:.0f}ms -> {ttft2:.0f}ms ({ttft1 / max(1.0, ttft2):.1f}x faster), exact match", {
-                "hit_tokens": hit2,
+            return f"hit={cached_std}/{pt2} tok (usage+ds fields OK), TTFT {ttft1:.0f}ms -> {ttft2:.0f}ms ({ttft1 / max(1.0, ttft2):.1f}x faster)", {
+                "hit_tokens": cached_std,
                 "ttft1_ms": ttft1,
                 "ttft2_ms": ttft2,
             }
+
+        def g5_prompt_cache_system_boundary_and_all_endpoints() -> Tuple[str, Dict[str, Any]]:
+            switch_profile(self.client, "speed")
+            salt = f"SYSBOUND-{int(time.time())}"
+            big_sys = (
+                f"[{salt}] You are an automated production systems architect.\n"
+                + "Policy clause: verify latency, VRAM safety, zero regressions, and deterministic behavior.\n" * 35
+            )
+            tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "inspect_cluster",
+                        "description": "Inspect GPU cluster health and return telemetry summary.",
+                        "parameters": {"type": "object", "properties": {"node": {"type": "string"}}, "required": ["node"]},
+                    },
+                }
+            ]
+
+            # 1. Session A warms System+Tools prefix (>400 tokens)
+            c1, r1 = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": [
+                        {"role": "system", "content": big_sys},
+                        {"role": "user", "content": "Answer in 3 words: what is 2 + 2?"},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "enable_thinking": False,
+                    "stream": False,
+                },
+            )
+            assert c1 == 200, f"G5 Session A failed: {c1} {r1}"
+
+            # 2. Brand-new Session B with SAME System+Tools prefix but COMPLETELY DIFFERENT user question!
+            c2, r2 = self.client.post_json(
+                "/v1/chat/completions",
+                {
+                    "model": self.model_id,
+                    "messages": [
+                        {"role": "system", "content": big_sys},
+                        {"role": "user", "content": "Name one planet in our solar system."},
+                    ],
+                    "tools": tools,
+                    "temperature": 0.0,
+                    "max_tokens": 32,
+                    "enable_thinking": False,
+                    "stream": False,
+                },
+            )
+            assert c2 == 200, f"G5 Session B failed: {c2} {r2}"
+            u2 = r2.get("usage") or {}
+            sys_cached = int((u2.get("prompt_tokens_details") or {}).get("cached_tokens", 0))
+            assert sys_cached >= 300, f"System+Tools boundary checkpoint missed on Turn 1 of new session! usage={u2}"
+
+            # 3. /v1/responses Turn 1 -> Turn 2 usage.input_tokens_details.cached_tokens > 0
+            resp_doc = f"[{salt}-RESP] " + ("Structured response cache verification line.\n" * 40)
+            cr1, rr1 = self.client.post_json(
+                "/v1/responses",
+                {
+                    "model": self.model_id,
+                    "instructions": "Reply briefly.",
+                    "reasoning": {"effort": "disabled"},
+                    "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": resp_doc + "\nReply OK."}]}],
+                    "max_output_tokens": 24,
+                    "stream": False,
+                },
+            )
+            assert cr1 == 200
+            cr2, rr2 = self.client.post_json(
+                "/v1/responses",
+                {
+                    "model": self.model_id,
+                    "instructions": "Reply briefly.",
+                    "reasoning": {"effort": "disabled"},
+                    "input": [
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": resp_doc + "\nReply OK."}]},
+                        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
+                        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Now reply DONE."}]},
+                    ],
+                    "max_output_tokens": 24,
+                    "stream": False,
+                },
+            )
+            assert cr2 == 200
+            resp_cached = int(((rr2.get("usage") or {}).get("input_tokens_details") or {}).get("cached_tokens", 0))
+            assert resp_cached > 100, f"/v1/responses missing input_tokens_details.cached_tokens! usage={rr2.get('usage')}"
+
+            # 4. /v1/messages?beta=true Turn 1 -> Turn 2 usage.cache_read_input_tokens > 0
+            anth_doc = f"[{salt}-ANTH] " + ("Anthropic message cache verification line.\n" * 40)
+            ca1, ra1 = self.client.post_json(
+                "/v1/messages?beta=true",
+                {
+                    "model": self.model_id,
+                    "system": "Reply briefly.",
+                    "max_tokens": 24,
+                    "messages": [{"role": "user", "content": anth_doc + "\nReply OK."}],
+                    "stream": False,
+                },
+            )
+            assert ca1 == 200
+            ca2, ra2 = self.client.post_json(
+                "/v1/messages?beta=true",
+                {
+                    "model": self.model_id,
+                    "system": "Reply briefly.",
+                    "max_tokens": 24,
+                    "messages": [
+                        {"role": "user", "content": anth_doc + "\nReply OK."},
+                        {"role": "assistant", "content": "OK"},
+                        {"role": "user", "content": "Now reply DONE."},
+                    ],
+                    "stream": False,
+                },
+            )
+            assert ca2 == 200
+            anth_cached = int((ra2.get("usage") or {}).get("cache_read_input_tokens", 0))
+            assert anth_cached > 100, f"/v1/messages missing cache_read_input_tokens! usage={ra2.get('usage')}"
+
+            return (
+                f"sys_boundary={sys_cached} tok, /v1/responses cached={resp_cached}, /v1/messages cache_read={anth_cached}",
+                {"sys_cached": sys_cached, "resp_cached": resp_cached, "anth_cached": anth_cached},
+            )
 
         def g3_fidelity_32k_and_96k_tiered_eviction() -> Tuple[str, Dict[str, Any]]:
             switch_profile(self.client, "fidelity")
@@ -2216,6 +2384,7 @@ class FullE2ERunner:
         self.run_case("G", "G2_radix_exact_repeat_speedup", g2_radix_exact_repeat_speedup)
         self.run_case("G", "G3_fidelity_32k_and_96k_tiered_eviction", g3_fidelity_32k_and_96k_tiered_eviction)
         self.run_case("G", "G4_speed_256k_context_check", g4_speed_256k_context_check)
+        self.run_case("G", "G5_prompt_cache_system_boundary_and_all_endpoints", g5_prompt_cache_system_boundary_and_all_endpoints)
 
     def run_all(self, suites: List[str]) -> int:
         dispatch = {
