@@ -1,8 +1,7 @@
 import './styles/main.css';
 
-import { switchProfile, TelemetryStreamClient } from './api';
-import { DemoSimulator } from './demoSim';
-import { normalizeTelemetry } from './normalize';
+import { cancelAllRequests, switchProfile, TelemetryStreamClient } from './api';
+import { ToastManager } from './toast';
 import type {
   ConnectionMode,
   NormalizedTelemetry,
@@ -21,37 +20,41 @@ class ConsoleApp {
   private activeProfile: PrecisionProfile = 'speed';
   private activeModelId = 'Qwen/Qwen4-35B-A3B';
   private switchingProfile = false;
+  private cancellingAll = false;
+  private totalInFlight = 0;
   private latestSnapshot: NormalizedTelemetry | null = null;
   private tpsHistory: TpsHistoryPoint[] = [];
 
-  private demoSim = new DemoSimulator();
-  private demoTimer: number | null = null;
   private streamClient: TelemetryStreamClient;
+  private toast: ToastManager;
 
   private telemetryView: TelemetryView;
-  private playgroundView: PlaygroundView;
   private benchmarkView: BenchmarkView;
 
-  private announcerEl = document.getElementById('live-announcer') as HTMLElement;
   private connPillEl = document.getElementById('conn-status-pill') as HTMLButtonElement;
   private connGlyphEl = document.getElementById('conn-glyph') as HTMLElement;
   private connLabelEl = document.getElementById('conn-label') as HTMLElement;
   private btnSpeed = document.getElementById('btn-profile-speed') as HTMLButtonElement;
   private btnFidelity = document.getElementById('btn-profile-fidelity') as HTMLButtonElement;
+  private btnCancelAll = document.getElementById('btn-cancel-all') as HTMLButtonElement;
+  private btnCancelAllLabel = document.getElementById('btn-cancel-all-label') as HTMLElement;
 
   constructor() {
+    this.toast = new ToastManager(
+      document.getElementById('toast-region') as HTMLElement,
+      document.getElementById('live-announcer') as HTMLElement
+    );
+
     this.telemetryView = new TelemetryView(
       document.getElementById('telemetry-mount') as HTMLElement
     );
 
-    this.playgroundView = new PlaygroundView(
+    new PlaygroundView(
       document.getElementById('playground-chat-mount') as HTMLElement,
       document.getElementById('playground-controls-mount') as HTMLElement,
       {
         getModelId: () => this.activeModelId,
-        getConnectionMode: () => this.connectionMode,
-        getProfile: () => this.activeProfile,
-        announce: (msg) => this.announce(msg),
+        announce: (msg) => this.toast.announce(msg),
       }
     );
 
@@ -59,9 +62,7 @@ class ConsoleApp {
       document.getElementById('playground-bench-mount') as HTMLElement,
       {
         getProfile: () => this.activeProfile,
-        getConnectionMode: () => this.connectionMode,
-        getDemoSim: () => this.demoSim,
-        announce: (msg) => this.announce(msg),
+        notify: (msg, variant) => this.toast.show(msg, variant),
       }
     );
 
@@ -73,42 +74,29 @@ class ConsoleApp {
 
     this.initTabs();
     this.initProfileToggle();
+    this.initCancelAllButton();
     this.initConnectionPill();
 
-    // Support URL hash or query for direct tab deep-linking (?tab=playground)
+    // 支持 URL 参数或 Hash 直达标签页 (?tab=playground / #playground)
     const params = new URLSearchParams(window.location.search);
     if (params.get('tab') === 'playground' || window.location.hash === '#playground') {
       this.selectTab('tab-playground', false);
     }
 
-    if (params.get('demo') === '1') {
-      this.enterDemoMode();
-    } else {
-      this.streamClient.start();
-    }
+    this.streamClient.start();
 
-    // Expose clean test hook for automated visual verification without touching production paths
+    // 供自动化测试检查视图状态（仅真实交互，不含任何假数据模式）
     (window as unknown as Record<string, unknown>).__AIT_CONSOLE__ = {
       selectTab: (id: 'tab-telemetry' | 'tab-playground') => this.selectTab(id, false),
-      loadSampleChat: () => this.playgroundView.loadMultimodalSample(),
-      runQuickSweep: () => this.benchmarkView.runQuickSweep(),
       getConnectionMode: () => this.connectionMode,
+      getActiveCount: () => this.totalInFlight,
     };
-  }
-
-  private announce(message: string): void {
-    this.announcerEl.textContent = '';
-    window.requestAnimationFrame(() => {
-      this.announcerEl.textContent = message;
-    });
   }
 
   private initTabs(): void {
     const tablist = document.getElementById('main-tablist') as HTMLElement;
     const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-    const panels = tabs.map(
-      (t) => document.getElementById(t.dataset.panel || '') as HTMLElement
-    );
+    const panels = tabs.map((t) => document.getElementById(t.dataset.panel || '') as HTMLElement);
 
     for (const tab of tabs) {
       tab.addEventListener('click', () => {
@@ -116,7 +104,6 @@ class ConsoleApp {
       });
     }
 
-    // Keyboard roving support across all browsers (even without native focusgroup)
     tablist.addEventListener('keydown', (e) => {
       const currentIdx = tabs.indexOf(document.activeElement as HTMLButtonElement);
       if (currentIdx === -1) return;
@@ -132,7 +119,6 @@ class ConsoleApp {
       this.selectTab(tabs[nextIdx].id, true);
     });
 
-    // Keep tabs synced when browser find-in-page reveals a hidden="until-found" panel
     for (const panel of panels) {
       panel.addEventListener('beforematch', () => {
         const ownerTab = tabs.find((t) => t.dataset.panel === panel.id);
@@ -167,8 +153,8 @@ class ConsoleApp {
 
     document.title =
       tabId === 'tab-playground'
-        ? 'Playground & Benchmark | Qwen4-35B-A3B Console'
-        : 'Telemetry & Hardware | Qwen4-35B-A3B Console';
+        ? '对话与压测 | Qwen4-35B-A3B 推理控制台'
+        : '实时监控 | Qwen4-35B-A3B 推理控制台';
   }
 
   private initProfileToggle(): void {
@@ -197,28 +183,24 @@ class ConsoleApp {
     const kvMode = target === 'speed' ? 'fp4-vram' : 'fp8-tiered';
     const engramMode = this.latestSnapshot?.engine.engramMode ?? 'ram-fp8';
     const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? 3;
+    const label = target === 'speed' ? '极速 W4' : '高保真 W8';
 
     try {
-      if (this.connectionMode === 'demo') {
-        await new Promise((r) => window.setTimeout(r, 140));
-        this.demoSim.setProfile(target, mtpSteps);
-        this.handleSnapshot(normalizeTelemetry(this.demoSim.nextSnapshot()));
-        this.announce(`Switched Demo Preview to ${target} profile`);
-      } else {
-        const res = await switchProfile({
-          profile: target,
-          kv_mode: kvMode,
-          engram_mode: engramMode,
-          mtp_steps: mtpSteps,
-        });
-        this.activeProfile = res.profile;
-        const reload = res.reload_ms ? ` in ${res.reload_ms.toFixed(0)} ms` : '';
-        this.announce(`Active precision profile switched to ${res.profile}${reload}`);
-      }
+      const res = await switchProfile({
+        profile: target,
+        kv_mode: kvMode,
+        engram_mode: engramMode,
+        mtp_steps: mtpSteps,
+      });
+      this.activeProfile = res.profile;
+      const reload = res.reload_ms ? `（热切换耗时 ${res.reload_ms.toFixed(0)} ms）` : '';
+      this.toast.show(`已切换至 ${label} 档位${reload}`, 'success');
+      void this.streamClient.refreshOnce();
     } catch (err) {
       this.activeProfile = prev;
-      this.announce(
-        `Profile switch failed: ${err instanceof Error ? err.message : String(err)}`
+      this.toast.show(
+        `切换至 ${label} 失败：${err instanceof Error ? err.message : String(err)}`,
+        'danger'
       );
     } finally {
       this.switchingProfile = false;
@@ -226,85 +208,92 @@ class ConsoleApp {
     }
   }
 
+  private initCancelAllButton(): void {
+    this.btnCancelAll.addEventListener('click', () => {
+      if (this.cancellingAll || this.totalInFlight <= 0) return;
+      void this.performCancelAll();
+    });
+  }
+
+  private updateCancelAllButton(activeRequests: number, queuedRequests: number): void {
+    this.totalInFlight = Math.max(0, activeRequests + queuedRequests);
+    const enabled = this.totalInFlight > 0 && !this.cancellingAll;
+    this.btnCancelAll.disabled = !enabled;
+    this.btnCancelAll.classList.toggle('is-active', this.totalInFlight > 0);
+
+    if (this.cancellingAll) {
+      this.btnCancelAllLabel.textContent = '正在中止…';
+      this.btnCancelAll.title = '正在发送中止全部请求指令';
+    } else if (this.totalInFlight > 0) {
+      this.btnCancelAllLabel.textContent = `中止全部 (${this.totalInFlight})`;
+      this.btnCancelAll.title = `立即中止 ${activeRequests} 个运行中与 ${queuedRequests} 个排队请求`;
+    } else {
+      this.btnCancelAllLabel.textContent = '中止全部';
+      this.btnCancelAll.title = '当前无进行中或排队请求';
+    }
+  }
+
+  private async performCancelAll(): Promise<void> {
+    this.cancellingAll = true;
+    const snapshotActive = this.latestSnapshot?.engine.activeRequests ?? 0;
+    const snapshotQueued = this.latestSnapshot?.engine.queuedRequests ?? 0;
+    this.updateCancelAllButton(snapshotActive, snapshotQueued);
+
+    try {
+      const res = await cancelAllRequests();
+      const count =
+        res.cancelled_total ??
+        res.cancelled ??
+        res.cancelled_requests ??
+        ((res.cancelled_active ?? 0) + (res.cancelled_queued ?? 0) || this.totalInFlight);
+      this.toast.show(
+        count > 0 ? `已中止全部请求（共释放 ${count} 个任务）` : '已发送中止全部请求指令',
+        'success'
+      );
+      void this.streamClient.refreshOnce();
+    } catch (err) {
+      this.toast.show(
+        `中止请求失败：${err instanceof Error ? err.message : String(err)}`,
+        'danger'
+      );
+    } finally {
+      this.cancellingAll = false;
+      const curA = this.latestSnapshot?.engine.activeRequests ?? 0;
+      const curQ = this.latestSnapshot?.engine.queuedRequests ?? 0;
+      this.updateCancelAllButton(curA, curQ);
+    }
+  }
+
   private initConnectionPill(): void {
     this.connPillEl.addEventListener('click', () => {
-      if (this.connectionMode === 'demo') {
-        this.stopDemoMode();
-        this.streamClient.start();
-        this.announce('Reconnecting to live telemetry stream');
-      } else {
-        this.streamClient.stop();
-        this.enterDemoMode();
-        this.announce('Switched to Demo Preview telemetry');
-      }
+      this.streamClient.reconnectNow();
+      this.toast.show('正在重新连接后端实时遥测流…', 'info', 2600);
     });
   }
 
   private handleConnectionChange(mode: ConnectionMode, detail?: string): void {
     this.connectionMode = mode;
-    if (mode === 'demo') {
-      this.enterDemoMode();
-      return;
-    }
-
-    this.stopDemoMode();
-    this.updateConnectionPill(mode);
-    if (detail) {
-      this.connPillEl.title = `${detail} (Click to toggle Demo Preview)`;
-    }
+    this.updateConnectionPill(mode, detail);
   }
 
-  private updateConnectionPill(mode: ConnectionMode): void {
-    this.connPillEl.className = `conn-pill mono conn-${mode}`;
+  private updateConnectionPill(mode: ConnectionMode, detail?: string): void {
+    this.connPillEl.className = `conn-pill conn-${mode}`;
     if (mode === 'live-sse') {
       this.connGlyphEl.textContent = '●';
-      this.connLabelEl.textContent = 'LIVE SSE';
-      this.connPillEl.title = 'Connected to /api/telemetry/stream (Click for Demo Preview)';
+      this.connLabelEl.textContent = '实时连接 (SSE)';
+      this.connPillEl.title = detail ? `${detail}（点击可手动重连）` : '实时 SSE 已连接（点击手动重连）';
     } else if (mode === 'polling') {
-      this.connGlyphEl.textContent = '◐';
-      this.connLabelEl.textContent = 'LIVE POLL';
-      this.connPillEl.title = 'Polling /api/telemetry fallback while retrying SSE';
-    } else if (mode === 'reconnecting') {
-      this.connGlyphEl.textContent = '↻';
-      this.connLabelEl.textContent = 'RECONNECTING';
-      this.connPillEl.title = 'Reconnecting to /api/telemetry/stream (Click for Demo Preview)';
+      this.connGlyphEl.textContent = '◌';
+      this.connLabelEl.textContent = '轮询模式';
+      this.connPillEl.title = detail
+        ? `${detail}（点击立即重连 SSE）`
+        : '当前使用 HTTP 轮询拉取数据，后台持续尝试恢复 SSE（点击立即重连）';
     } else {
-      this.connGlyphEl.textContent = '◈';
-      this.connLabelEl.textContent = 'DEMO PREVIEW';
-      this.connPillEl.title = 'Simulated workstation telemetry (Click to reconnect live)';
-    }
-  }
-
-  private enterDemoMode(): void {
-    this.connectionMode = 'demo';
-    this.updateConnectionPill('demo');
-    if (this.demoTimer !== null) return;
-
-    // Seed initial 32-second history window so sparkline renders richly immediately in Demo Preview
-    if (this.tpsHistory.length < 10) {
-      const now = Date.now();
-      for (let i = 40; i >= 1; i -= 1) {
-        const snap = normalizeTelemetry(this.demoSim.nextSnapshot());
-        this.tpsHistory.push({
-          ts: now - i * 1000,
-          decodeTps: snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
-          rawTps: snap.inference.perSlotDecodeTps || snap.inference.rawTpsNoMtp,
-        });
-      }
-    }
-
-    const pushTick = () => {
-      const snap = normalizeTelemetry(this.demoSim.nextSnapshot());
-      this.handleSnapshot(snap);
-    };
-    pushTick();
-    this.demoTimer = window.setInterval(pushTick, 250);
-  }
-
-  private stopDemoMode(): void {
-    if (this.demoTimer !== null) {
-      window.clearInterval(this.demoTimer);
-      this.demoTimer = null;
+      this.connGlyphEl.textContent = '✕';
+      this.connLabelEl.textContent = '断开重连中';
+      this.connPillEl.title = detail
+        ? `${detail}（点击立即手动重连）`
+        : '后端连接中断，正在自动重试（点击立即重连）';
     }
   }
 
@@ -316,12 +305,16 @@ class ConsoleApp {
       this.updateProfileButtons(snap.engine.profile, false);
     }
 
+    this.updateCancelAllButton(snap.engine.activeRequests, snap.engine.queuedRequests);
+
+    const isIdle = snap.engine.activeRequests === 0 && snap.engine.activeBatchSize === 0;
     const now = snap.timestampMs || Date.now();
     this.tpsHistory.push({
       ts: now,
-      decodeTps: snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
-      rawTps:
-        snap.engine.activeBatchSize > 1
+      decodeTps: isIdle ? 0 : snap.inference.aggregateDecodeTps || snap.inference.decodeTps,
+      rawTps: isIdle
+        ? 0
+        : snap.engine.activeBatchSize > 1
           ? snap.inference.perSlotDecodeTps
           : snap.inference.rawTpsNoMtp,
     });

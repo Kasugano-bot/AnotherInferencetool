@@ -1,18 +1,22 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <meta name="color-scheme" content="dark" />
     <meta
       name="description"
-      content="Qwen4-35B-A3B Dual RTX 3060 (sm_86) Real-Time Hardware Telemetry, 3-Tier Memory Monitor & Multimodal Inference Console"
+      content="Qwen4-35B-A3B 双卡 RTX 3060 实时硬件遥测、三级显存缓存监控与原生多模态推理压测控制台"
     />
-    <title>Telemetry &amp; Hardware | Qwen4-35B-A3B Console</title>
-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090c10'/%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M8 21L13 11L18 18L24 9' fill='none' stroke='%2334d399' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <title>实时监控 | Qwen4-35B-A3B 推理控制台</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23090c10'/%3E%3Crect x='2' y='2' width='28' height='28' rx='6' fill='none' stroke='%2338bdf8' stroke-width='2'/%3E%3Cpath d='M8 21L13 11L18 18L24 9' fill='none' stroke='%2334d399' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E"
+    />
   </head>
   <body>
-    <a href="#main-content" class="skip-link visually-hidden">Skip to main content</a>
+    <a href="#main-content" class="skip-link visually-hidden">跳转到主内容</a>
 
     <header class="topbar">
       <div class="topbar-inner">
@@ -24,12 +28,18 @@
           </svg>
           <div class="brand-text">
             <h1 class="brand-title">Qwen4-35B-A3B</h1>
-            <span class="brand-sub mono">Dual RTX 3060 · sm_86 · 256K Native Multimodal</span>
+            <span class="brand-sub">双卡 RTX 3060 · 256K 原生多模态推理台</span>
           </div>
         </div>
 
-        <nav aria-label="Console views" class="tabs-nav">
-          <div role="tablist" focusgroup="tablist nomemory" aria-label="Console panels" class="tablist" id="main-tablist">
+        <nav aria-label="控制台主导航" class="tabs-nav">
+          <div
+            role="tablist"
+            focusgroup="tablist nomemory"
+            aria-label="控制台视图切换"
+            class="tablist"
+            id="main-tablist"
+          >
             <button
               type="button"
               role="tab"
@@ -41,7 +51,7 @@
               class="tab-btn"
             >
               <span class="tab-icon" aria-hidden="true">▤</span>
-              <span>Telemetry &amp; Hardware</span>
+              <span>实时监控</span>
             </button>
             <button
               type="button"
@@ -53,22 +63,22 @@
               class="tab-btn"
             >
               <span class="tab-icon" aria-hidden="true">⌘</span>
-              <span>Playground &amp; Benchmark</span>
+              <span>对话与压测</span>
             </button>
           </div>
         </nav>
 
         <div class="topbar-controls">
-          <div class="profile-switch" role="group" aria-label="Active precision profile">
+          <div class="profile-switch" role="group" aria-label="推理精度档位">
             <button
               type="button"
               id="btn-profile-speed"
               class="profile-btn"
               aria-pressed="true"
               data-profile="speed"
+              title="极速档位：W4 权重量化 + FP4 显存 KV 缓存"
             >
-              <span class="profile-label">SPEED</span>
-              <span class="profile-spec mono">W4 · FP4 KV</span>
+              <span class="profile-label">极速 W4</span>
             </button>
             <button
               type="button"
@@ -76,20 +86,34 @@
               class="profile-btn"
               aria-pressed="false"
               data-profile="fidelity"
+              title="高保真档位：W8 稠密层 + FP8 分级 KV 缓存"
             >
-              <span class="profile-label">FIDELITY</span>
-              <span class="profile-spec mono">W8 · FP8 KV</span>
+              <span class="profile-label">高保真 W8</span>
             </button>
           </div>
 
           <button
             type="button"
-            id="conn-status-pill"
-            class="conn-pill conn-reconnecting mono"
-            aria-label="Telemetry connection status. Activate to reconnect or toggle demo preview."
+            id="btn-cancel-all"
+            data-action="cancel-all"
+            class="btn-cancel-all"
+            disabled
+            title="当前无进行中或排队请求"
+            aria-label="中止全部进行中和排队的推理请求"
           >
-            <span class="conn-glyph" id="conn-glyph" aria-hidden="true">↻</span>
-            <span id="conn-label">RECONNECTING</span>
+            <span class="cancel-dot" aria-hidden="true">■</span>
+            <span id="btn-cancel-all-label">中止全部</span>
+          </button>
+
+          <button
+            type="button"
+            id="conn-status-pill"
+            class="conn-pill conn-reconnecting"
+            title="点击立即重新连接实时遥测服务"
+            aria-label="后端连接状态，点击立即重试连接"
+          >
+            <span class="conn-glyph" id="conn-glyph" aria-hidden="true">✕</span>
+            <span id="conn-label">断开重连中</span>
           </button>
         </div>
       </div>
@@ -116,16 +140,17 @@
           <section
             class="panel playground-chat-card"
             id="playground-chat-mount"
-            aria-label="Multimodal chat console"
+            aria-label="多模态对话面板"
           ></section>
-          <aside class="playground-rail" aria-label="Generation parameters and benchmark runner">
-            <section class="panel controls-card" id="playground-controls-mount" aria-label="Generation controls"></section>
-            <section class="panel bench-card" id="playground-bench-mount" aria-label="Built-in benchmark runner"></section>
+          <aside class="playground-rail" aria-label="生成参数与硬件压测">
+            <section class="panel controls-card" id="playground-controls-mount" aria-label="生成参数设置"></section>
+            <section class="panel bench-card" id="playground-bench-mount" aria-label="内置性能压测"></section>
           </aside>
         </div>
       </div>
     </main>
 
+    <div id="toast-region" class="toast-region" popover="manual" role="region" aria-label="操作反馈通知"></div>
     <div id="live-announcer" role="status" aria-live="polite" aria-atomic="true" class="visually-hidden"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

@@ -2,6 +2,7 @@ import { normalizeTelemetry } from './normalize';
 import type {
   BenchmarkRequest,
   BenchmarkResult,
+  CancelAllResponse,
   ChatResponseMetrics,
   ConnectionMode,
   GenerationSettings,
@@ -11,6 +12,8 @@ import type {
   ProfileSwitchResponse,
   RawTelemetrySnapshot,
   ToolCallItem,
+  WebCitation,
+  WebSearchStatus,
 } from './types';
 
 export interface TelemetryClientCallbacks {
@@ -25,7 +28,7 @@ export class TelemetryStreamClient {
   private retryTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private retryAttempt = 0;
-  private consecutivePollFailures = 0;
+  private pollInFlight = false;
   private lastEventMs = 0;
   private stopped = false;
   private mode: ConnectionMode = 'reconnecting';
@@ -38,8 +41,21 @@ export class TelemetryStreamClient {
   start(): void {
     this.stopped = false;
     this.retryAttempt = 0;
-    this.consecutivePollFailures = 0;
     this.connectSSE();
+  }
+
+  reconnectNow(): void {
+    this.stopped = false;
+    this.retryAttempt = 0;
+    this.closeSSE();
+    this.stopPolling();
+    this.clearTimers();
+    this.connectSSE();
+    void this.pollOnce();
+  }
+
+  async refreshOnce(): Promise<void> {
+    await this.pollOnce();
   }
 
   stop(): void {
@@ -78,7 +94,9 @@ export class TelemetryStreamClient {
     if (this.stopped) return;
     this.closeSSE();
     this.clearTimers();
-    this.setMode('reconnecting', 'Connecting to /api/telemetry/stream');
+    if (this.mode !== 'polling') {
+      this.setMode('reconnecting', '正在连接 /api/telemetry/stream');
+    }
 
     try {
       const es = new EventSource('/api/telemetry/stream');
@@ -89,12 +107,11 @@ export class TelemetryStreamClient {
           const parsed = JSON.parse(rawData) as RawTelemetrySnapshot;
           this.lastEventMs = Date.now();
           this.retryAttempt = 0;
-          this.consecutivePollFailures = 0;
           this.stopPolling();
-          this.setMode('live-sse');
+          this.setMode('live-sse', '已建立 SSE 实时遥测流');
           this.callbacks.onSnapshot(normalizeTelemetry(parsed));
         } catch {
-          // Ignore malformed chunk
+          // 忽略异常分片
         }
       };
 
@@ -108,7 +125,7 @@ export class TelemetryStreamClient {
           this.lastEventMs = Date.now();
           this.callbacks.onBenchmarkEvent(parsed);
         } catch {
-          // Ignore malformed chunk
+          // 忽略异常分片
         }
       });
 
@@ -125,52 +142,61 @@ export class TelemetryStreamClient {
       es.onerror = () => {
         if (this.stopped) return;
         this.closeSSE();
-        this.setMode('reconnecting', 'SSE interrupted — falling back to HTTP polling');
+        if (this.mode !== 'polling') {
+          this.setMode('reconnecting', 'SSE 通道中断，正在自动重连并尝试轮询');
+        }
         this.startPolling();
         this.scheduleReconnect();
       };
 
       this.watchdogTimer = window.setInterval(() => {
         if (this.stopped) return;
-        if (this.mode === 'live-sse' && Date.now() - this.lastEventMs > 5000) {
+        if (this.mode === 'live-sse' && Date.now() - this.lastEventMs > 5500) {
           this.closeSSE();
-          this.setMode('reconnecting', 'SSE stalled — polling fallback');
+          this.setMode('reconnecting', 'SSE 长时间无新数据，切换轮询并重连');
           this.startPolling();
           this.scheduleReconnect();
         }
       }, 2000);
     } catch {
+      this.setMode('reconnecting', '无法创建 SSE 连接，正在轮询重试');
       this.startPolling();
       this.scheduleReconnect();
     }
   }
 
+  private async pollOnce(): Promise<void> {
+    if (this.stopped || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const res = await fetch('/api/telemetry', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as RawTelemetrySnapshot;
+      if (this.stopped) return;
+      if (this.mode !== 'live-sse') {
+        this.setMode('polling', 'HTTP 轮询模式（后台持续重连 SSE）');
+      }
+      this.callbacks.onSnapshot(normalizeTelemetry(json));
+    } catch {
+      if (this.stopped) return;
+      // 永不降级为假数据，也永不停止重连，确保切档位等短暂抖动后自动恢复
+      if (this.mode !== 'live-sse') {
+        this.setMode('reconnecting', '后端暂时无响应，持续自动重试连接中');
+      }
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
   private startPolling(): void {
     if (this.pollTimer !== null || this.stopped) return;
-    const pollOnce = async () => {
-      if (this.stopped) return;
-      try {
-        const res = await fetch('/api/telemetry', {
-          headers: { Accept: 'application/json' },
-          cache: 'no-store',
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as RawTelemetrySnapshot;
-        this.consecutivePollFailures = 0;
-        this.setMode('polling', 'Fallback HTTP polling');
-        this.callbacks.onSnapshot(normalizeTelemetry(json));
-      } catch {
-        this.consecutivePollFailures += 1;
-        if (this.consecutivePollFailures >= 2) {
-          this.stop();
-          this.setMode('demo', 'Backend unreachable — switched to Demo Preview');
-        }
-      }
-    };
-    void pollOnce();
+    void this.pollOnce();
     this.pollTimer = window.setInterval(() => {
-      void pollOnce();
-    }, 1000);
+      void this.pollOnce();
+    }, 1200);
   }
 
   private stopPolling(): void {
@@ -182,7 +208,7 @@ export class TelemetryStreamClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.retryTimer !== null) return;
-    const delayMs = Math.min(8000, 1200 * Math.pow(1.6, this.retryAttempt));
+    const delayMs = Math.min(8000, Math.round(1500 * Math.pow(1.5, Math.min(this.retryAttempt, 5))));
     this.retryAttempt += 1;
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
@@ -199,9 +225,27 @@ export async function switchProfile(req: ProfileSwitchRequest): Promise<ProfileS
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(text || `Profile switch failed (HTTP ${res.status})`);
+    throw new Error(text || `档位切换失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as ProfileSwitchResponse;
+}
+
+export async function cancelAllRequests(): Promise<CancelAllResponse> {
+  const res = await fetch('/api/requests/cancel-all', {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `中止全部请求失败（HTTP ${res.status}）`);
+  }
+  const text = await res.text().catch(() => '');
+  if (!text.trim()) return { status: 'ok' };
+  try {
+    return JSON.parse(text) as CancelAllResponse;
+  } catch {
+    return { status: 'ok', message: text };
+  }
 }
 
 export async function startBenchmark(
@@ -214,18 +258,22 @@ export async function startBenchmark(
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(text || `Benchmark trigger failed (HTTP ${res.status})`);
+    throw new Error(text || `压测启动失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as { run_id: string; status: string };
 }
 
-export async function fetchBenchmarkResult(runId: string): Promise<BenchmarkResult> {
+export async function fetchBenchmarkResult(
+  runId: string,
+  signal?: AbortSignal
+): Promise<BenchmarkResult> {
   const res = await fetch(`/api/benchmark/${encodeURIComponent(runId)}`, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
+    signal,
   });
   if (!res.ok) {
-    throw new Error(`Benchmark status failed (HTTP ${res.status})`);
+    throw new Error(`获取压测状态失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as BenchmarkResult;
 }
@@ -241,47 +289,80 @@ export interface StreamChatCallbacks {
     text: string;
     reasoning: string;
     toolCalls: ToolCallItem[];
+    webSearchStatus: WebSearchStatus | null;
+    citations: WebCitation[];
   }) => void;
   onComplete: (finalState: {
     text: string;
     reasoning: string;
     toolCalls: ToolCallItem[];
+    webSearchStatus: WebSearchStatus | null;
+    citations: WebCitation[];
     metrics: ChatResponseMetrics;
   }) => void;
 }
 
-const DEMO_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'query_gpu_telemetry',
-      description: 'Read live dual-RTX-3060 VRAM, power, and temperature snapshot.',
-      parameters: {
-        type: 'object',
-        properties: {
-          gpu_ids: { type: 'array', items: { type: 'integer' } },
-          include_vram_breakdown: { type: 'boolean' },
-        },
-        required: ['gpu_ids'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'run_context_probe',
-      description: 'Inspect QSA hot KV cache hit rate and Radix prefix cache residency.',
-      parameters: {
-        type: 'object',
-        properties: {
-          context_tokens: { type: 'integer' },
-          tier: { type: 'string', enum: ['hot_vram', 'cold_ram', 'radix_nvme'] },
-        },
-        required: ['context_tokens'],
-      },
-    },
-  },
-];
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function collectCitations(source: unknown, map: Map<string, WebCitation>): boolean {
+  if (!Array.isArray(source)) return false;
+  let added = false;
+  for (const item of source) {
+    if (typeof item === 'string') {
+      const url = item.trim();
+      if (isSafeHttpUrl(url) && !map.has(url)) {
+        map.set(url, { url, title: new URL(url).hostname });
+        added = true;
+      }
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const inner =
+      obj.url_citation && typeof obj.url_citation === 'object'
+        ? (obj.url_citation as Record<string, unknown>)
+        : obj;
+    const url = typeof inner.url === 'string' ? inner.url.trim() : '';
+    if (!isSafeHttpUrl(url)) continue;
+    const title =
+      typeof inner.title === 'string' && inner.title.trim()
+        ? inner.title.trim()
+        : new URL(url).hostname;
+    const snippet =
+      typeof inner.snippet === 'string' && inner.snippet.trim()
+        ? inner.snippet.trim()
+        : typeof inner.content === 'string' && inner.content.trim()
+          ? inner.content.trim()
+          : undefined;
+    const existing = map.get(url);
+    if (!existing || (!existing.snippet && snippet)) {
+      map.set(url, { url, title, snippet });
+      added = true;
+    }
+  }
+  return added;
+}
+
+function parseSearchStatus(raw: unknown): WebSearchStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const status = typeof obj.status === 'string' ? obj.status : '';
+  if (!status) return null;
+  return {
+    status,
+    query: typeof obj.query === 'string' ? obj.query : undefined,
+    count: typeof obj.count === 'number' && Number.isFinite(obj.count) ? obj.count : undefined,
+    provider: typeof obj.provider === 'string' ? obj.provider : undefined,
+    error: typeof obj.error === 'string' ? obj.error : undefined,
+  };
+}
 
 function buildApiMessages(history: ChatTurnInput[], systemPrompt: string) {
   const messages: Array<Record<string, unknown>> = [];
@@ -397,11 +478,13 @@ export async function streamChatCompletion(
     top_p: settings.topP,
     top_k: settings.topK,
     mtp_steps: settings.mtpEnabled ? 3 : 0,
+    reasoning_effort: settings.reasoningEffort,
+    enable_thinking: settings.reasoningEffort !== 'off',
     messages: buildApiMessages(history, settings.systemPrompt),
   };
 
-  if (settings.enableTools) {
-    body.tools = DEMO_TOOLS;
+  if (settings.enableSearch) {
+    body.enable_search = true;
   }
 
   const res = await fetch('/v1/chat/completions', {
@@ -413,11 +496,11 @@ export async function streamChatCompletion(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(errText || `Inference request failed (HTTP ${res.status})`);
+    throw new Error(errText || `推理请求失败（HTTP ${res.status}）`);
   }
 
   if (!res.body) {
-    throw new Error('Streaming response body unavailable');
+    throw new Error('后端未返回流式响应体');
   }
 
   const reader = res.body.getReader();
@@ -427,14 +510,19 @@ export async function streamChatCompletion(
   let reasoning = '';
   const splitter = new InlineThinkSplitter();
   const toolMap = new Map<number, ToolCallItem>();
+  const citationMap = new Map<string, WebCitation>();
+  let webSearchStatus: WebSearchStatus | null = null;
 
   let serverUsage: { prompt_tokens?: number; completion_tokens?: number } | null = null;
   let serverMetrics: Record<string, unknown> | null = null;
+  let streamError: string | null = null;
 
   const getToolList = () =>
     Array.from(toolMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([, item]) => ({ ...item }));
+
+  const getCitationList = () => Array.from(citationMap.values());
 
   const processEventData = (dataStr: string) => {
     const trimmed = dataStr.trim();
@@ -443,6 +531,12 @@ export async function streamChatCompletion(
     try {
       payload = JSON.parse(trimmed) as Record<string, unknown>;
     } catch {
+      return;
+    }
+
+    if (payload.error && typeof payload.error === 'object') {
+      const errObj = payload.error as { message?: unknown };
+      streamError = typeof errObj.message === 'string' ? errObj.message : '流式生成返回异常';
       return;
     }
 
@@ -455,45 +549,69 @@ export async function streamChatCompletion(
       serverMetrics = payload.timings as Record<string, unknown>;
     }
 
-    const choices = payload.choices as Array<Record<string, unknown>> | undefined;
-    const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
-    if (!delta) return;
-
     let changed = false;
 
-    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      reasoning += delta.reasoning_content;
-      tokenChunks += 1;
+    if (collectCitations(payload.annotations, citationMap)) changed = true;
+    if (collectCitations(payload.citations, citationMap)) changed = true;
+
+    const topSearch = parseSearchStatus(payload.web_search_status);
+    if (topSearch) {
+      webSearchStatus = topSearch;
       changed = true;
     }
 
-    if (typeof delta.content === 'string' && delta.content.length > 0) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      const split = splitter.push(delta.content);
-      if (split.reasoning) reasoning += split.reasoning;
-      if (split.content) text += split.content;
-      tokenChunks += 1;
-      changed = true;
+    const choices = payload.choices as Array<Record<string, unknown>> | undefined;
+    const choice0 = choices?.[0];
+    if (choice0) {
+      if (collectCitations(choice0.annotations, citationMap)) changed = true;
+      const msgObj = choice0.message as Record<string, unknown> | undefined;
+      if (msgObj && collectCitations(msgObj.annotations, citationMap)) changed = true;
     }
 
-    if (Array.isArray(delta.tool_calls)) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
-        const index = typeof rawTc.index === 'number' ? rawTc.index : 0;
-        const existing = toolMap.get(index) ?? {
-          id: typeof rawTc.id === 'string' ? rawTc.id : `call_${index}`,
-          name: '',
-          arguments: '',
-        };
-        if (typeof rawTc.id === 'string' && rawTc.id) existing.id = rawTc.id;
-        const fn = rawTc.function as Record<string, unknown> | undefined;
-        if (fn) {
-          if (typeof fn.name === 'string') existing.name += fn.name;
-          if (typeof fn.arguments === 'string') existing.arguments += fn.arguments;
-        }
-        toolMap.set(index, existing);
+    const delta = choice0?.delta as Record<string, unknown> | undefined;
+    if (delta) {
+      const deltaSearch = parseSearchStatus(delta.web_search_status);
+      if (deltaSearch) {
+        webSearchStatus = deltaSearch;
         changed = true;
+      }
+      if (collectCitations(delta.annotations, citationMap)) changed = true;
+      if (collectCitations(delta.citations, citationMap)) changed = true;
+
+      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        reasoning += delta.reasoning_content;
+        tokenChunks += 1;
+        changed = true;
+      }
+
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        const split = splitter.push(delta.content);
+        if (split.reasoning) reasoning += split.reasoning;
+        if (split.content) text += split.content;
+        tokenChunks += 1;
+        changed = true;
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
+          const index = typeof rawTc.index === 'number' ? rawTc.index : 0;
+          const existing = toolMap.get(index) ?? {
+            id: typeof rawTc.id === 'string' ? rawTc.id : `call_${index}`,
+            name: '',
+            arguments: '',
+          };
+          if (typeof rawTc.id === 'string' && rawTc.id) existing.id = rawTc.id;
+          const fn = rawTc.function as Record<string, unknown> | undefined;
+          if (fn) {
+            if (typeof fn.name === 'string') existing.name += fn.name;
+            if (typeof fn.arguments === 'string') existing.arguments += fn.arguments;
+          }
+          toolMap.set(index, existing);
+          changed = true;
+        }
       }
     }
 
@@ -502,6 +620,8 @@ export async function streamChatCompletion(
         text,
         reasoning,
         toolCalls: getToolList(),
+        webSearchStatus,
+        citations: getCitationList(),
       });
     }
   };
@@ -520,6 +640,10 @@ export async function streamChatCompletion(
       }
       newlineIdx = buffer.indexOf('\n');
     }
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
   }
 
   const tail = splitter.flush();
@@ -562,6 +686,8 @@ export async function streamChatCompletion(
     text,
     reasoning,
     toolCalls: getToolList(),
+    webSearchStatus,
+    citations: getCitationList(),
     metrics: {
       profile: typeof m.profile === 'string' ? m.profile : undefined,
       ttftMs,
