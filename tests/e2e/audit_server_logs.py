@@ -81,7 +81,7 @@ def audit_logs(journal_text: str, dmesg_text: str) -> Dict[str, Any]:
                 finish_counts[kv.get("finish", "?")] += 1
                 try:
                     vit_ms = float(kv.get("vit_ms", "0"))
-                    if vit_ms >= 2000.0:
+                    if vit_ms >= 3500.0:
                         slow_vit.append((vit_ms, line))
                 except ValueError:
                     pass

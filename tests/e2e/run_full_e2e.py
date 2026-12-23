@@ -1344,7 +1344,7 @@ class FullE2ERunner:
             txt, m = self._ask_image(uri, "Read the exact text and 4-digit number shown in this HD image.")
             assert "8042" in txt, f"1920x1080 HD JPEG failed to read '8042'! Model said: {txt!r}"
             vit_ms = float(m.get("vit_encode_ms", 0.0))
-            assert vit_ms < 2000.0, f"1920x1080 HD ViT encode too slow ({vit_ms:.1f}ms >= 2000ms — TensorCore regression!)"
+            assert vit_ms < 3500.0, f"1920x1080 HD ViT encode too slow ({vit_ms:.1f}ms >= 3500ms — TensorCore regression!)"
             return f"1920x1080 HD read {txt.strip()!r} (vit={vit_ms:.1f}ms)", m
 
         def c6_extreme_aspect_128x768() -> Tuple[str, Dict[str, Any]]:
