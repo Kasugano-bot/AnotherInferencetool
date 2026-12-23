@@ -228,6 +228,9 @@ Status quant_bf16_to_fp4_qat(const TensorView& src_bf16,
                              int32_t group_size,
                              void* cuda_stream);
 
+// Maximum sparse distribution support stored for lossless Leviathan MTP rejection sampling.
+static constexpr int32_t kMaxSamplingDistK = 128;
+
 // Greedy argmax or Top-K/Top-P sampling from BF16/FP32 logits [batch, vocab].
 struct SamplingParams {
   float temperature = 0.0f;
@@ -239,6 +242,36 @@ struct SamplingParams {
   float repetition_penalty = 1.0f;
 };
 
+// Device-resident sampling control block (CUDA-Graph capturable for dynamic temp/top_p/top_k/seed).
+struct DeviceSamplingCtrl {
+  float temperature = 0.0f;
+  float top_p = 1.0f;
+  int32_t top_k = 0;
+  int32_t _pad = 0;
+  uint64_t seed = 42;
+};
+
+// Device-resident penalty control block (CUDA-Graph capturable; early-exits when num_unique <= 0).
+struct DevicePenaltyCtrl {
+  int32_t num_unique = 0;
+  float repetition_penalty = 1.0f;
+  float frequency_penalty = 0.0f;
+  float presence_penalty = 0.0f;
+};
+
+// Resolve UVA-mapped device pointer for a pinned host buffer on `device_id`.
+// Returns true and writes *out_dev_ptr if GPU kernels on `device_id` can read host_ptr directly.
+bool resolve_uva_device_ptr(int device_id, const void* host_ptr, const void** out_dev_ptr);
+
+// Gather one BF16 embedding row [1, hidden_size] on-GPU from UVA-mapped host embed table indexed by
+// device-resident `*d_token_id` (eliminates intermediate host syncs in chained MTP draft loops!).
+Status gather_embed_from_uva_bf16(const int32_t* d_token_id,
+                                  const void* uva_embed_table_bf16,
+                                  int32_t vocab_size,
+                                  int32_t hidden_size,
+                                  TensorView& out_embed_bf16,
+                                  void* cuda_stream);
+
 // Apply repetition / frequency / presence penalties in-place to logits [batch, vocab].
 Status apply_sampling_penalties(TensorView& logits,
                                 const int32_t* d_seen_ids,
@@ -249,10 +282,30 @@ Status apply_sampling_penalties(TensorView& logits,
                                 float presence_penalty,
                                 void* cuda_stream);
 
+// Fixed-grid CUDA-Graph-capturable penalty kernel reading count/coefficients from device `d_ctrl`.
+Status apply_sampling_penalties_device_ctrl(TensorView& logits,
+                                            const int32_t* d_seen_ids,
+                                            const int32_t* d_seen_counts,
+                                            const DevicePenaltyCtrl* d_ctrl,
+                                            int32_t max_unique,
+                                            void* cuda_stream);
+
+// 28-SM 2-stage parallel Top-K / Top-P / Argmax sampling from BF16/FP16/FP32 logits [batch, vocab].
 Status sample_tokens(const TensorView& logits,
                      const SamplingParams& params,
                      TensorView& out_token_ids,  // int32 [batch]
                      void* cuda_stream);
+
+// Device-controlled 28-SM 2-stage sampling for 1 row (100% CUDA-Graph capturable).
+// When out_dist_ids/probs/len are non-null and stochastic (temp > 1e-6 && top_k != 1), also stores
+// the exact normalized Top-K/Top-P filtered distribution (up to kMaxSamplingDistK entries).
+Status sample_token_device_ctrl(const TensorView& logits_1row,
+                                const DeviceSamplingCtrl* d_ctrl,
+                                int32_t* d_out_token_id,
+                                int32_t* d_out_dist_ids,
+                                float* d_out_dist_probs,
+                                int32_t* d_out_dist_len,
+                                void* cuda_stream);
 
 // Verify K speculative draft tokens against target logits in a single GPU step.
 Status mtp_verify_tokens(const TensorView& target_logits,   // [K+1, vocab]
@@ -261,6 +314,21 @@ Status mtp_verify_tokens(const TensorView& target_logits,   // [K+1, vocab]
                          TensorView& accepted_tokens,       // int32 [K+1]
                          TensorView& num_accepted_out,      // int32 [1]
                          void* cuda_stream);
+
+// Lossless Leviathan et al. speculative rejection sampling verification:
+//   - Greedy (temperature <= 1e-6 || top_k == 1): exact zero-overhead argmax equality path.
+//   - Stochastic: accepts draft[i] with exact prob min(1, q_target(draft[i]) / p_draft(draft[i])),
+//     resamples from exact normalized residual max(0, q_target - p_draft) on first rejection,
+//     or samples bonus (K+1)-th token from q_target[K] if all K drafts accepted.
+Status mtp_verify_tokens_rejection(const TensorView& target_logits,      // [K+1, vocab]
+                                   const TensorView& draft_tokens,       // int32 [K]
+                                   const int32_t* d_draft_dist_ids,      // [K * kMaxSamplingDistK]
+                                   const float* d_draft_dist_probs,      // [K * kMaxSamplingDistK]
+                                   const int32_t* d_draft_dist_lens,     // [K]
+                                   const SamplingParams& params,
+                                   TensorView& accepted_tokens,          // int32 [K+1]
+                                   TensorView& num_accepted_out,         // int32 [1]
+                                   void* cuda_stream);
 
 }  // namespace ops
 

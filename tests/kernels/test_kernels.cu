@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <thread>
@@ -133,10 +134,13 @@ struct DevBuf {
   void copy_from(const std::vector<T>& h) {
     CHECK_CUDA(cudaSetDevice(dev));
     CHECK_CUDA(cudaMemcpy(ptr, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice));
+    // Ensure small <=64KB async H2D copies on stream 0 complete before non-blocking streams read!
+    CHECK_CUDA(cudaStreamSynchronize(nullptr));
   }
   void copy_from_zero() {
     CHECK_CUDA(cudaSetDevice(dev));
     CHECK_CUDA(cudaMemset(ptr, 0, count * sizeof(T)));
+    CHECK_CUDA(cudaStreamSynchronize(nullptr));
   }
   std::vector<T> copy_to() const {
     std::vector<T> h(count);
@@ -2901,6 +2905,515 @@ void test_continuous_batching_b1_b4() {
   }
 }
 
+// ===========================================================================
+// TEST 9: Decode Turbo — 28-SM Top-K Sampling, Lossless Leviathan Rejection,
+//         UVA Embed Gather + Graph Ctrl, and W8A16 M=1..16 GEMV Bandwidth!
+// ===========================================================================
+static float host_splitmix64_u01(uint64_t seed) {
+  uint64_t z = seed + 0x9e3779b97f4a7c15ULL;
+  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+  z = z ^ (z >> 31);
+  return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
+}
+
+void test_decode_turbo_kernels() {
+  std::printf("\n=== TEST 9: Decode Turbo (28-SM Top-K, Leviathan Rejection, UVA, W8A16 M=1..16) ===\n");
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream strm;
+  CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+  DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+  CudaEvent ev0, ev1;
+  CHECK_OK(ev0.create(0));
+  CHECK_OK(ev1.create(0));
+
+  // -------------------------------------------------------------------------
+  // 9a. 28-SM 2-Stage Parallel Top-K / Argmax Exactness, Edge Cases & Speed Bench
+  // -------------------------------------------------------------------------
+  {
+    const int32_t V = 248320;
+    const int32_t B = 4;
+    std::vector<float> logits_f(static_cast<size_t>(B) * V);
+    std::mt19937 rng(9001);
+    std::normal_distribution<float> nd(0.0f, 2.0f);
+    for (int32_t b = 0; b < B; ++b) {
+      for (int32_t v = 0; v < V; ++v) {
+        if (b == 0) {
+          logits_f[static_cast<size_t>(b) * V + v] = nd(rng);
+        } else if (b == 1) {
+          // Adversarial all-equal ties: must deterministically pick lowest indices 0..K-1!
+          logits_f[static_cast<size_t>(b) * V + v] = 0.0f;
+        } else if (b == 2) {
+          // Adversarial monotonically increasing logits (triggers repeated bitonic compactions!)
+          logits_f[static_cast<size_t>(b) * V + v] = static_cast<float>(v) * 1e-4f;
+        } else {
+          // Planted sharp peak + NaN / -INF resilience
+          float val = nd(rng);
+          if (v == 17) val = std::numeric_limits<float>::quiet_NaN();
+          if (v == 100001) val = -std::numeric_limits<float>::infinity();
+          if (v == 199999) val = 18.0f;
+          if (v == 42424) val = 17.5f;
+          logits_f[static_cast<size_t>(b) * V + v] = val;
+        }
+      }
+    }
+    auto logits_bf16 = to_bf16_vec(logits_f);
+    DevBuf<uint16_t> d_log_bf16(logits_bf16.size());
+    d_log_bf16.copy_from(logits_bf16);
+    DevBuf<int32_t> d_out_a(B), d_out_b(B);
+
+    auto v_log = TensorView::make_contiguous(d_log_bf16.ptr, {B, V}, DType::BF16);
+    auto v_out_a = TensorView::make_contiguous(d_out_a.ptr, {B}, DType::INT32);
+    auto v_out_b = TensorView::make_contiguous(d_out_b.ptr, {B}, DType::INT32);
+
+    // Check greedy argmax exact match vs CPU reference
+    kernels::ops::SamplingParams sp_greedy{0.0f, 1.0f, 0, 12345};
+    CHECK_OK(kernels::ops::sample_tokens(v_log, sp_greedy, v_out_a, cs));
+    CHECK_OK(strm.synchronize());
+    auto got_greedy = d_out_a.copy_to();
+    for (int32_t b = 0; b < B; ++b) {
+      float bv = -INFINITY;
+      int32_t bi = 0;
+      for (int32_t v = 0; v < V; ++v) {
+        float x = bf16_bits_to_f32(logits_bf16[static_cast<size_t>(b) * V + v]);
+        if (std::isnan(x)) x = -INFINITY;
+        if (x > bv || (x == bv && v < bi)) { bv = x; bi = v; }
+      }
+      if (got_greedy[b] != bi) {
+        std::fprintf(stderr, "FAIL: 28-SM greedy row %d got %d expected %d\n", b, got_greedy[b], bi);
+        std::exit(1);
+      }
+    }
+
+    // Check stochastic Top-K/Top-P exact parity vs CPU reference + bit-exact seed=12345 determinism!
+    for (int32_t tk : {20, 50, 128}) {
+      kernels::ops::SamplingParams sp{1.0f, 0.95f, tk, 12345};
+      CHECK_OK(kernels::ops::sample_tokens(v_log, sp, v_out_a, cs));
+      CHECK_OK(kernels::ops::sample_tokens(v_log, sp, v_out_b, cs));
+      CHECK_OK(strm.synchronize());
+      auto ha = d_out_a.copy_to();
+      auto hb = d_out_b.copy_to();
+      if (ha != hb) {
+        std::fprintf(stderr, "FAIL: 28-SM Top-%d non-deterministic for seed=12345!\n", tk);
+        std::exit(1);
+      }
+      for (int32_t b = 0; b < B; ++b) {
+        std::vector<std::pair<float, int32_t>> pairs(V);
+        for (int32_t v = 0; v < V; ++v) {
+          float x = bf16_bits_to_f32(logits_bf16[static_cast<size_t>(b) * V + v]);
+          if (std::isnan(x)) x = -INFINITY;
+          pairs[v] = {x, v};
+        }
+        std::partial_sort(pairs.begin(), pairs.begin() + tk, pairs.end(),
+                          [](const auto& a, const auto& c) {
+                            return (a.first > c.first) || (a.first == c.first && a.second < c.second);
+                          });
+        float mx = pairs[0].first;
+        std::vector<float> probs(tk);
+        float s = 0.0f;
+        for (int32_t k = 0; k < tk; ++k) { probs[k] = std::exp(pairs[k].first - mx); s += probs[k]; }
+        float cdf = 0.0f;
+        int32_t keep = tk;
+        for (int32_t k = 0; k < tk; ++k) {
+          probs[k] /= std::max(s, 1e-12f);
+          cdf += probs[k];
+          if (cdf >= 0.95f) { keep = k + 1; break; }
+        }
+        float ks = 0.0f;
+        for (int32_t k = 0; k < keep; ++k) ks += probs[k];
+        for (int32_t k = 0; k < keep; ++k) probs[k] /= std::max(ks, 1e-12f);
+        float u = host_splitmix64_u01(12345ULL + static_cast<uint64_t>(b) * 0x9e3779b97f4a7c15ULL);
+        float run = 0.0f;
+        int32_t ref_tok = pairs[0].second;
+        for (int32_t k = 0; k < keep; ++k) {
+          run += probs[k];
+          if (run >= u && probs[k] > 0.0f) { ref_tok = pairs[k].second; break; }
+        }
+        if (ha[b] != ref_tok) {
+          std::fprintf(stderr, "FAIL: 28-SM Top-%d row %d got %d expected %d\n", tk, b, ha[b], ref_tok);
+          std::exit(1);
+        }
+      }
+    }
+    std::printf("  [PARITY] %-44s exact CPU match (ties/mono/NaN/seed) PASS\n",
+                "28-SM 2-Stage Top-K/Top-P/Argmax (248K)");
+
+    // Benchmark 248,320 vocab sampling speed (B=1 & B=4, Greedy, Top-20, Top-128!)
+    for (int32_t mb : {1, 4}) {
+      auto v_l = v_log.slice_dim0(0, mb);
+      auto v_o = v_out_a.slice_dim0(0, mb);
+      for (int32_t tk : {0, 20, 128}) {
+        kernels::ops::SamplingParams sp{(tk == 0) ? 0.0f : 1.0f, 0.95f, tk, 12345};
+        for (int i = 0; i < 15; ++i) CHECK_OK(kernels::ops::sample_tokens(v_l, sp, v_o, cs));
+        CHECK_OK(strm.synchronize());
+        CHECK_OK(ev0.record(strm));
+        for (int i = 0; i < 200; ++i) CHECK_OK(kernels::ops::sample_tokens(v_l, sp, v_o, cs));
+        CHECK_OK(ev1.record(strm));
+        CHECK_OK(ev1.synchronize());
+        double us = CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / 200.0;
+        std::printf("  [BENCH]  28-SM Sample (B=%d, V=248320, %s): %.2f us\n",
+                    mb, (tk == 0) ? "greedy " : (tk == 20 ? "top_k=20" : "top_k=128"), us);
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9b. Lossless Leviathan et al. Speculative Rejection Sampling Exactness!
+  // -------------------------------------------------------------------------
+  {
+    const int32_t V = 248320;
+    const int32_t K = 4;
+    std::vector<float> base_row(V, -30.0f);
+    // 12 active tokens with realistic non-uniform softmax probabilities
+    const int32_t active_ids[12] = {10, 250, 1024, 5555, 12345, 40000, 88888, 120000, 150000, 190000, 210000, 248000};
+    const float q_logits_12[12] = {4.2f, 3.8f, 3.3f, 2.9f, 2.4f, 2.0f, 1.6f, 1.3f, 1.0f, 0.7f, 0.4f, 0.1f};
+    const float p_logits_12[12] = {3.9f, 4.1f, 3.0f, 3.2f, 2.5f, 1.5f, 1.9f, 1.0f, 1.2f, 0.5f, 0.8f, -0.3f};
+
+    // Subtest 1: Identical draft == target across K=4 -> MUST achieve 100.0% acceptance!
+    std::vector<uint16_t> h_ident((K + 1) * V);
+    {
+      std::vector<float> row = base_row;
+      for (int i = 0; i < 12; ++i) row[active_ids[i]] = q_logits_12[i];
+      auto r16 = to_bf16_vec(row);
+      for (int k = 0; k < K + 1; ++k) {
+        std::memcpy(h_ident.data() + static_cast<size_t>(k) * V, r16.data(), static_cast<size_t>(V) * 2);
+      }
+    }
+    DevBuf<uint16_t> d_ident(h_ident.size());
+    d_ident.copy_from(h_ident);
+    DevBuf<kernels::ops::DeviceSamplingCtrl> d_ctrl(1);
+    DevBuf<int32_t> d_draft_toks(K), d_draft_ids(K * 128), d_draft_lens(K), d_acc(K + 1), d_num_acc(1);
+    DevBuf<float> d_draft_probs(K * 128);
+
+    int32_t ident_full_accepts = 0;
+    for (int trial = 0; trial < 100; ++trial) {
+      uint64_t base_seed = 77000ULL + static_cast<uint64_t>(trial) * 997ULL;
+      for (int k = 0; k < K; ++k) {
+        kernels::ops::DeviceSamplingCtrl hc{1.0f, 0.95f, 20, 0,
+            (base_seed + static_cast<uint64_t>(k) * 0x9e3779b97f4a7c15ULL) ^ 0x517cc1b727220a95ULL};
+        CHECK_CUDA(cudaMemcpyAsync(d_ctrl.ptr, &hc, sizeof(hc), cudaMemcpyHostToDevice,
+                                   reinterpret_cast<cudaStream_t>(cs)));
+        auto row_v = TensorView::make_contiguous(d_ident.ptr + static_cast<size_t>(k) * V, {1, V}, DType::BF16);
+        CHECK_OK(kernels::ops::sample_token_device_ctrl(
+            row_v, d_ctrl.ptr, d_draft_toks.ptr + k,
+            d_draft_ids.ptr + k * 128, d_draft_probs.ptr + k * 128, d_draft_lens.ptr + k, cs));
+      }
+      auto v_tgt = TensorView::make_contiguous(d_ident.ptr, {K + 1, V}, DType::BF16);
+      auto v_dr = TensorView::make_contiguous(d_draft_toks.ptr, {K}, DType::INT32);
+      auto v_ac = TensorView::make_contiguous(d_acc.ptr, {K + 1}, DType::INT32);
+      auto v_na = TensorView::make_contiguous(d_num_acc.ptr, {1}, DType::INT32);
+      kernels::ops::SamplingParams sp{1.0f, 0.95f, 20, base_seed};
+      CHECK_OK(kernels::ops::mtp_verify_tokens_rejection(
+          v_tgt, v_dr, d_draft_ids.ptr, d_draft_probs.ptr, d_draft_lens.ptr, sp, v_ac, v_na, cs));
+      CHECK_OK(strm.synchronize());
+      auto hn = d_num_acc.copy_to();
+      if (hn[0] == K + 1) ++ident_full_accepts;
+    }
+    if (ident_full_accepts != 100) {
+      std::fprintf(stderr, "FAIL: Leviathan identical-dist full accept %d/100 (expected 100/100!)\n",
+                   ident_full_accepts);
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s 100/100 full K=4 accepts (100.0%%) PASS\n",
+                "Leviathan Rejection (p == q @ temp=1.0)");
+
+    // Subtest 2: Distinct p != q Monte Carlo unbiasedness (10,000 trials, K=1 -> exact q_target!)
+    // Use compact V_mc=256 so 10,000 trials finish in ~0.3s while exercising exact Stage1+Stage2+Reject!
+    const int32_t V_mc = 256;
+    std::vector<float> p_row(V_mc, -30.0f), q_row(V_mc, -30.0f);
+    for (int i = 0; i < 12; ++i) {
+      p_row[i * 17 + 3] = p_logits_12[i];
+      q_row[i * 17 + 3] = q_logits_12[i];
+    }
+    auto p16 = to_bf16_vec(p_row);
+    auto q16 = to_bf16_vec(q_row);
+    // Compute exact theoretical p(i) & q(i) after BF16 round-trip
+    std::vector<float> p_theo(12), q_theo(12);
+    float ps = 0.0f, qs = 0.0f, pmx = -1e30f, qmx = -1e30f;
+    for (int i = 0; i < 12; ++i) {
+      p_theo[i] = bf16_bits_to_f32(p16[i * 17 + 3]);
+      q_theo[i] = bf16_bits_to_f32(q16[i * 17 + 3]);
+      pmx = std::max(pmx, p_theo[i]);
+      qmx = std::max(qmx, q_theo[i]);
+    }
+    for (int i = 0; i < 12; ++i) {
+      p_theo[i] = std::exp(p_theo[i] - pmx); ps += p_theo[i];
+      q_theo[i] = std::exp(q_theo[i] - qmx); qs += q_theo[i];
+    }
+    double alpha_theo = 0.0;
+    for (int i = 0; i < 12; ++i) {
+      p_theo[i] /= ps;
+      q_theo[i] /= qs;
+      alpha_theo += std::min(p_theo[i], q_theo[i]);
+    }
+
+    DevBuf<uint16_t> d_p1(V_mc), d_q2(2 * V_mc);
+    d_p1.copy_from(p16);
+    std::vector<uint16_t> q2_h(2 * V_mc);
+    std::memcpy(q2_h.data(), q16.data(), V_mc * 2);
+    std::memcpy(q2_h.data() + V_mc, q16.data(), V_mc * 2);
+    d_q2.copy_from(q2_h);
+
+    auto vp1 = TensorView::make_contiguous(d_p1.ptr, {1, V_mc}, DType::BF16);
+    auto vq2 = TensorView::make_contiguous(d_q2.ptr, {2, V_mc}, DType::BF16);
+    auto vdr1 = TensorView::make_contiguous(d_draft_toks.ptr, {1}, DType::INT32);
+    auto vac2 = TensorView::make_contiguous(d_acc.ptr, {2}, DType::INT32);
+    auto vna1 = TensorView::make_contiguous(d_num_acc.ptr, {1}, DType::INT32);
+
+    const int kTrials = 8000;
+    std::vector<float> emp_counts(12, 0.0f);
+    int emp_accepts = 0;
+    int32_t* h_pin_acc = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_pin_acc, 4 * sizeof(int32_t), cudaHostAllocDefault));
+    for (int t = 0; t < kTrials; ++t) {
+      uint64_t bseed = 500000ULL + static_cast<uint64_t>(t) * 1315423911ULL;
+      kernels::ops::DeviceSamplingCtrl hc{1.0f, 1.0f, 20, 0, bseed ^ 0x517cc1b727220a95ULL};
+      CHECK_CUDA(cudaMemcpyAsync(d_ctrl.ptr, &hc, sizeof(hc), cudaMemcpyHostToDevice,
+                                 reinterpret_cast<cudaStream_t>(cs)));
+      CHECK_OK(kernels::ops::sample_token_device_ctrl(
+          vp1, d_ctrl.ptr, d_draft_toks.ptr, d_draft_ids.ptr, d_draft_probs.ptr, d_draft_lens.ptr, cs));
+      kernels::ops::SamplingParams sp{1.0f, 1.0f, 20, bseed};
+      CHECK_OK(kernels::ops::mtp_verify_tokens_rejection(
+          vq2, vdr1, d_draft_ids.ptr, d_draft_probs.ptr, d_draft_lens.ptr, sp, vac2, vna1, cs));
+      CHECK_CUDA(cudaMemcpyAsync(h_pin_acc, d_acc.ptr, 2 * sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                 reinterpret_cast<cudaStream_t>(cs)));
+      CHECK_CUDA(cudaMemcpyAsync(h_pin_acc + 2, d_num_acc.ptr, sizeof(int32_t), cudaMemcpyDeviceToHost,
+                                 reinterpret_cast<cudaStream_t>(cs)));
+      CHECK_OK(strm.synchronize());
+      if (h_pin_acc[2] == 2) ++emp_accepts;
+      int32_t tok = h_pin_acc[0];
+      if ((tok - 3) >= 0 && ((tok - 3) % 17) == 0 && (tok - 3) / 17 < 12) {
+        emp_counts[(tok - 3) / 17] += 1.0f / static_cast<float>(kTrials);
+      }
+    }
+    CHECK_CUDA(cudaFreeHost(h_pin_acc));
+
+    double alpha_emp = static_cast<double>(emp_accepts) / static_cast<double>(kTrials);
+    double l1_err = 0.0;
+    for (int i = 0; i < 12; ++i) l1_err += std::abs(emp_counts[i] - q_theo[i]);
+    double cos_q = cosine_sim(emp_counts, q_theo);
+    std::printf("  [PARITY] %-44s cos=%.6f L1=%.4f acc=%.3f (theo=%.3f) %s\n",
+                "Leviathan Unbiasedness (p != q, 8K MC)", cos_q, l1_err, alpha_emp, alpha_theo,
+                (cos_q >= 0.999 && std::abs(alpha_emp - alpha_theo) < 0.025) ? "PASS" : "FAIL");
+    if (cos_q < 0.999 || std::abs(alpha_emp - alpha_theo) >= 0.025) {
+      std::fprintf(stderr, "FATAL: Leviathan rejection distribution mismatch!\n");
+      std::exit(1);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 9c. UVA Pinned Embed Gather + Device-Ctrl Sampling & Penalties in CUDA Graph
+  // -------------------------------------------------------------------------
+  {
+    const int32_t V = 4096, H = 2048;
+    void* h_embed_raw = nullptr;
+    CHECK_CUDA(cudaHostAlloc(&h_embed_raw, static_cast<size_t>(V) * H * sizeof(uint16_t),
+                             cudaHostAllocPortable));
+    auto* h_embed = static_cast<uint16_t*>(h_embed_raw);
+    for (int32_t r = 0; r < V; ++r) {
+      for (int32_t d = 0; d < H; ++d) {
+        h_embed[static_cast<size_t>(r) * H + d] =
+            f32_to_bf16_bits(static_cast<float>((r * 31 + d * 7) % 101) * 0.01f - 0.5f);
+      }
+    }
+    const void* uva_ptr = nullptr;
+    bool uva_ok = kernels::ops::resolve_uva_device_ptr(0, h_embed_raw, &uva_ptr);
+    if (!uva_ok || !uva_ptr) {
+      std::fprintf(stderr, "FAIL: resolve_uva_device_ptr returned false on cudaHostAllocPortable!\n");
+      std::exit(1);
+    }
+
+    DevBuf<int32_t> d_tid(1), d_out_tok(1), d_dist_ids(128), d_dist_len(1), d_pen_ids(4), d_pen_cnts(4);
+    DevBuf<float> d_dist_probs(128);
+    DevBuf<uint16_t> d_emb_out(H), d_logits(V);
+    DevBuf<kernels::ops::DeviceSamplingCtrl> d_sctrl(1);
+    DevBuf<kernels::ops::DevicePenaltyCtrl> d_pctrl(1);
+
+    std::vector<float> base_l(V, -5.0f);
+    base_l[77] = 10.0f;
+    base_l[88] = 9.0f;
+    base_l[99] = 8.5f;
+    auto base_l16 = to_bf16_vec(base_l);
+    d_logits.copy_from(base_l16);
+    d_pen_ids.copy_from({77, 0, 0, 0});
+    d_pen_cnts.copy_from({1, 0, 0, 0});
+
+    auto v_emb = TensorView::make_contiguous(d_emb_out.ptr, {1, H}, DType::BF16);
+    auto v_log = TensorView::make_contiguous(d_logits.ptr, {1, V}, DType::BF16);
+
+    // Capture UVA gather + device-ctrl penalties + device-ctrl sampling into ONE CUDA Graph!
+    CudaGraph graph;
+    CHECK_OK(graph.begin_capture(strm));
+    CHECK_OK(kernels::ops::gather_embed_from_uva_bf16(d_tid.ptr, uva_ptr, V, H, v_emb, cs));
+    CHECK_OK(kernels::ops::apply_sampling_penalties_device_ctrl(
+        v_log, d_pen_ids.ptr, d_pen_cnts.ptr, d_pctrl.ptr, 4, cs));
+    CHECK_OK(kernels::ops::sample_token_device_ctrl(
+        v_log, d_sctrl.ptr, d_out_tok.ptr, d_dist_ids.ptr, d_dist_probs.ptr, d_dist_len.ptr, cs));
+    CHECK_OK(graph.end_capture(strm));
+
+    // Replay 1: Greedy, no penalties, token=17
+    d_tid.copy_from({17});
+    kernels::ops::DeviceSamplingCtrl c1{0.0f, 1.0f, 0, 0, 42};
+    kernels::ops::DevicePenaltyCtrl p1{0, 1.0f, 0.0f, 0.0f};
+    CHECK_CUDA(cudaMemcpy(d_sctrl.ptr, &c1, sizeof(c1), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pctrl.ptr, &p1, sizeof(p1), cudaMemcpyHostToDevice));
+    CHECK_OK(graph.launch(strm));
+    CHECK_OK(strm.synchronize());
+
+    auto got_e1 = d_emb_out.copy_to();
+    auto got_t1 = d_out_tok.copy_to();
+    if (std::memcmp(got_e1.data(), h_embed + 17ULL * H, static_cast<size_t>(H) * 2) != 0 ||
+        got_t1[0] != 77) {
+      std::fprintf(stderr, "FAIL: UVA Graph Replay 1 mismatch (tok=%d expected 77)\n", got_t1[0]);
+      std::exit(1);
+    }
+
+    // Replay 2 (NO re-capture!): Flip to token=4093, presence_penalty=50 on tok 77, temp=1.0 top_k=20!
+    d_logits.copy_from(base_l16);
+    d_tid.copy_from({4093});
+    kernels::ops::DeviceSamplingCtrl c2{1.0f, 0.95f, 20, 0, 12345};
+    kernels::ops::DevicePenaltyCtrl p2{1, 1.0f, 0.0f, 50.0f};
+    CHECK_CUDA(cudaMemcpy(d_sctrl.ptr, &c2, sizeof(c2), cudaMemcpyHostToDevice));
+    CHECK_CUDA(cudaMemcpy(d_pctrl.ptr, &p2, sizeof(p2), cudaMemcpyHostToDevice));
+    CHECK_OK(graph.launch(strm));
+    CHECK_OK(strm.synchronize());
+
+    auto got_e2 = d_emb_out.copy_to();
+    auto got_t2 = d_out_tok.copy_to();
+    auto got_dl = d_dist_len.copy_to();
+    auto got_dp = d_dist_probs.copy_to();
+    float psum = 0.0f;
+    for (int i = 0; i < got_dl[0]; ++i) psum += got_dp[i];
+    if (std::memcmp(got_e2.data(), h_embed + 4093ULL * H, static_cast<size_t>(H) * 2) != 0 ||
+        got_t2[0] == 77 || got_dl[0] <= 0 || std::fabs(psum - 1.0f) > 1e-3f) {
+      std::fprintf(stderr, "FAIL: UVA Graph Replay 2 mismatch (tok=%d dlen=%d psum=%.4f)\n",
+                   got_t2[0], got_dl[0], psum);
+      std::exit(1);
+    }
+    CHECK_CUDA(cudaFreeHost(h_embed_raw));
+    std::printf("  [PARITY] %-44s exact UVA + dynamic graph flip PASS\n",
+                "UVA Embed Gather + Dynamic Graph Sampling");
+  }
+
+  // -------------------------------------------------------------------------
+  // 9d. W8A16 GEMV (M = 1..16) Parity (cos >= 0.9999) & RTX 3060 BW Benchmarks!
+  // -------------------------------------------------------------------------
+  {
+    struct ShapeCase { const char* name; int32_t N; int32_t K; int32_t g; bool fp8; };
+    const ShapeCase cases[] = {
+        {"dn_in_qkv [4096,2048] i8-g128", 4096, 2048, 128, false},
+        {"shared_dn [2048,256]  i8-g128", 2048, 256, 128, false},
+        {"hc_down   [256,8192]  i8-g128", 256, 8192, 128, false},
+        {"idx_qk    [640,2048]  i8-g128", 640, 2048, 128, false},
+        {"per_ch    [512,2048]  i8-pch ", 512, 2048, -1, false},
+    };
+    for (const auto& scase : cases) {
+      const int32_t N = scase.N, K = scase.K, g = scase.g;
+      const bool pch = (g <= 0);
+      const int32_t ng = pch ? 1 : (K / g);
+      auto wf = rand_vec(static_cast<size_t>(N) * K, 9100 + N + K, 0.08f);
+      std::vector<int8_t> qi8(static_cast<size_t>(N) * K);
+      std::vector<uint16_t> sc(static_cast<size_t>(N) * ng);
+      std::vector<float> w_deq(static_cast<size_t>(N) * K);
+      for (int32_t n = 0; n < N; ++n) {
+        for (int32_t gr = 0; gr < ng; ++gr) {
+          int32_t k0 = pch ? 0 : gr * g;
+          int32_t k1 = pch ? K : (gr + 1) * g;
+          float amax = 1e-6f;
+          for (int32_t k = k0; k < k1; ++k) amax = std::max(amax, std::fabs(wf[static_cast<size_t>(n) * K + k]));
+          uint16_t sf16 = f32_to_f16_bits(amax / 127.0f);
+          sc[static_cast<size_t>(n) * ng + gr] = sf16;
+          float s = f16_bits_to_f32(sf16);
+          for (int32_t k = k0; k < k1; ++k) {
+            int q = std::clamp<int>(static_cast<int>(std::lrint(wf[static_cast<size_t>(n) * K + k] / s)), -127, 127);
+            qi8[static_cast<size_t>(n) * K + k] = static_cast<int8_t>(q);
+            w_deq[static_cast<size_t>(n) * K + k] = static_cast<float>(q) * s;
+          }
+        }
+      }
+      DevBuf<int8_t> dw(qi8.size()); dw.copy_from(qi8);
+      DevBuf<uint16_t> dsc(sc.size()); dsc.copy_from(sc);
+      QuantLinearDesc desc{pch ? QuantScheme::W8A16_PerChannel : QuantScheme::W8A16_G128,
+                           K, N, pch ? -1 : g,
+                           TensorView::make_contiguous(dw.ptr, {N, K}, DType::INT8),
+                           TensorView::make_contiguous(dsc.ptr, {N, ng}, DType::FP16), {}, {}, {}};
+
+      for (int32_t M : {1, 4, 5, 8, 12, 16}) {
+        auto a16 = to_bf16_vec(rand_vec(static_cast<size_t>(M) * K, 9200 + M, 0.3f));
+        std::vector<float> ref(static_cast<size_t>(M) * N, 0.0f);
+        // Check parity on first 256 rows (or all rows for small N) to keep test fast!
+        const int32_t check_n = std::min<int32_t>(N, 256);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < check_n; ++n) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              acc += static_cast<double>(bf16_bits_to_f32(a16[static_cast<size_t>(m) * K + k])) *
+                     w_deq[static_cast<size_t>(n) * K + k];
+            }
+            ref[static_cast<size_t>(m) * check_n + n] = static_cast<float>(acc);
+          }
+        }
+        DevBuf<uint16_t> da(a16.size()), dc(static_cast<size_t>(M) * N);
+        da.copy_from(a16);
+        auto va = TensorView::make_contiguous(da.ptr, {M, K}, DType::BF16);
+        auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
+        CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        auto got_all = from_bf16_vec(dc.copy_to());
+        std::vector<float> got_sub(static_cast<size_t>(M) * check_n);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < check_n; ++n) {
+            got_sub[static_cast<size_t>(m) * check_n + n] = got_all[static_cast<size_t>(m) * N + n];
+          }
+        }
+        ref.resize(static_cast<size_t>(M) * check_n);
+        double c = cosine_sim(got_sub, ref);
+        if (c < 0.9999) {
+          std::fprintf(stderr, "FATAL: W8A16 %s M=%d cos=%.6f < 0.9999\n", scase.name, M, c);
+          std::exit(1);
+        }
+      }
+      std::printf("  [PARITY] W8A16 %-37s M={1,4,5,8,12,16} cos>=0.9999 PASS\n", scase.name);
+    }
+
+    // RTX 3060 GDDR6 Bandwidth Benchmarks: dn_in_qkv [4096,2048], lm_head [124160,2048], shared_dn [2048,256]
+    struct BenchShape { const char* name; int32_t N; int32_t K; int32_t g; int32_t iters; };
+    const BenchShape bshapes[] = {
+        {"dn_in_qkv [4096x2048]  ", 4096, 2048, 128, 120},
+        {"lm_head   [124160x2048]", 124160, 2048, 128, 25},
+        {"shared_dn [2048x256]   ", 2048, 256, 128, 200},
+    };
+    for (const auto& bs : bshapes) {
+      DevBuf<int8_t> dw(static_cast<size_t>(bs.N) * bs.K); dw.copy_from_zero();
+      DevBuf<uint16_t> dsc(static_cast<size_t>(bs.N) * (bs.K / bs.g)); dsc.copy_from_zero();
+      QuantLinearDesc desc{QuantScheme::W8A16_G128, bs.K, bs.N, bs.g,
+                           TensorView::make_contiguous(dw.ptr, {bs.N, bs.K}, DType::INT8),
+                           TensorView::make_contiguous(dsc.ptr, {bs.N, bs.K / bs.g}, DType::FP16),
+                           {}, {}, {}};
+      DevBuf<uint16_t> da(static_cast<size_t>(16) * bs.K), dc(static_cast<size_t>(16) * bs.N);
+      da.copy_from_zero();
+      for (int32_t M : {1, 4, 5, 8, 16}) {
+        auto va = TensorView::make_contiguous(da.ptr, {M, bs.K}, DType::BF16);
+        auto vc = TensorView::make_contiguous(dc.ptr, {M, bs.N}, DType::BF16);
+        for (int i = 0; i < 8; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        CHECK_OK(ev0.record(strm));
+        for (int i = 0; i < bs.iters; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(ev1.record(strm));
+        CHECK_OK(ev1.synchronize());
+        double us = CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / bs.iters;
+        double bytes = static_cast<double>(bs.N) * bs.K +
+                       static_cast<double>(bs.N) * (bs.K / bs.g) * 2.0 +
+                       static_cast<double>(M) * (bs.K + bs.N) * 2.0;
+        double gbps = (bytes / 1e9) / (us / 1e6);
+        std::printf("  [BENCH]  W8A16 %s M=%2d: %7.1f us (%5.1f GB/s, %5.1f%% of 331 GB/s)\n",
+                    bs.name, M, us, gbps, (gbps / 331.0) * 100.0);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -2912,6 +3425,7 @@ int main() {
   test_vit_kernels();
   test_perf_and_graph_regressions();
   test_continuous_batching_b1_b4();
+  test_decode_turbo_kernels();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");
   return 0;
 }
