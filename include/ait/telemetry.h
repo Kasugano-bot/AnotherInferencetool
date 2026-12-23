@@ -40,6 +40,7 @@ struct GpuTelemetry {
   double pcie_rx_mbps = 0.0;
   std::string pstate = "P0";
   uint32_t pcie_gen = 4;
+  uint32_t pcie_max_gen = 4;
   uint32_t pcie_width = 8;
   std::vector<std::string> throttle_reasons;
   GpuVramBreakdown vram_breakdown;

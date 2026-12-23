@@ -2105,8 +2105,8 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
       const size_t dot_bytes = align256(static_cast<size_t>(max_qb) * 4ULL * static_cast<size_t>(eff_tile) * sizeof(__half));
       float* scores_sub = reinterpret_cast<float*>(ws + k_tile_bytes + q_sub_bytes + dot_bytes);
 
-      const __half alpha_h = __float2half(1.0f);
-      const __half beta_h = __float2half(0.0f);
+      const float alpha_f = 1.0f;
+      const float beta_f = 0.0f;
       const int32_t base_q_abs = cache.seq_len - num_q;
 
       for (int32_t q0 = 0; q0 < num_q; q0 += max_qb) {
@@ -2142,15 +2142,16 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
               k_tile_f16, g0, gn);
 
           // Row-major [4*qb, 128] @ [gn, 128]^T = [4*qb, gn]  <=>  Col-major K^T[128, gn]^T @ Q[128, 4*qb] = [gn, 4*qb]
+          // Use CUBLAS_COMPUTE_32F to prevent FP16 accumulation overflow/NaN at 256K!
           AIT_CUBLAS_CHECK(cublasGemmEx(
               handle, CUBLAS_OP_T, CUBLAS_OP_N,
               gn, qb * 4, 128,
-              &alpha_h,
+              &alpha_f,
               k_tile_f16, CUDA_R_16F, 128,
               q_sub_f16, CUDA_R_16F, 128,
-              &beta_h,
+              &beta_f,
               dot_tile_f16, CUDA_R_16F, gn,
-              CUBLAS_COMPUTE_16F,
+              CUBLAS_COMPUTE_32F,
               CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
           const int64_t out_n = static_cast<int64_t>(qb) * gn;

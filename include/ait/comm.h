@@ -94,6 +94,14 @@ class DualGpuComm {
   // Zero-payload spin-wait barrier between GPU0 and GPU1.
   Status barrier(int gpu_id, void* cuda_stream);
 
+  // Defense-in-depth abort & recovery controls:
+  // signal_abort() writes a UVA mapped pinned host abort flag so any GPU kernel spinning
+  // in spin_wait_epoch() exits cleanly within microseconds (0 overhead on the 3 us fast path).
+  void signal_abort();
+  bool is_aborted_or_timed_out() const;
+  // Synchronize both GPUs and reset all mailbox flags, device epoch counters, and abort/timeout flags.
+  Status reset_state();
+
  private:
   struct Impl;
   Impl* impl_ = nullptr;

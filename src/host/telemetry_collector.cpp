@@ -71,6 +71,7 @@ struct NvmlApi {
   nvmlReturn_t (*device_get_clock)(nvmlDevice_t, int, unsigned int*) = nullptr;
   nvmlReturn_t (*device_get_pstate)(nvmlDevice_t, int*) = nullptr;
   nvmlReturn_t (*device_get_pcie_gen)(nvmlDevice_t, unsigned int*) = nullptr;
+  nvmlReturn_t (*device_get_pcie_max_gen)(nvmlDevice_t, unsigned int*) = nullptr;
   nvmlReturn_t (*device_get_pcie_width)(nvmlDevice_t, unsigned int*) = nullptr;
   nvmlReturn_t (*device_get_pcie_tp)(nvmlDevice_t, int, unsigned int*) = nullptr;
   nvmlReturn_t (*device_get_throttle)(nvmlDevice_t, unsigned long long*) = nullptr;
@@ -112,6 +113,8 @@ struct NvmlApi {
         reinterpret_cast<decltype(device_get_pstate)>(sym("nvmlDeviceGetPerformanceState"));
     device_get_pcie_gen = reinterpret_cast<decltype(device_get_pcie_gen)>(
         sym("nvmlDeviceGetCurrPcieLinkGeneration"));
+    device_get_pcie_max_gen = reinterpret_cast<decltype(device_get_pcie_max_gen)>(
+        sym("nvmlDeviceGetMaxPcieLinkGeneration"));
     device_get_pcie_width = reinterpret_cast<decltype(device_get_pcie_width)>(
         sym("nvmlDeviceGetCurrPcieLinkWidth"));
     device_get_pcie_tp =
@@ -313,6 +316,9 @@ struct TelemetryCollector::Impl : TelemetryState {
       }
       if (nvml.device_get_pcie_gen && nvml.device_get_pcie_gen(dev, &val) == kNvmlSuccess) {
         g.pcie_gen = val;
+      }
+      if (nvml.device_get_pcie_max_gen && nvml.device_get_pcie_max_gen(dev, &val) == kNvmlSuccess) {
+        g.pcie_max_gen = val;
       }
       if (nvml.device_get_pcie_width && nvml.device_get_pcie_width(dev, &val) == kNvmlSuccess) {
         g.pcie_width = val;

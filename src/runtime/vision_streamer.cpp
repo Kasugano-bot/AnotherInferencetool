@@ -270,6 +270,7 @@ struct VisionStreamer::Impl {
 
   Status run_vit_slice_on_gpu(int gpu_idx,
                               const void* h_patches_ptr,
+                              MemorySpace h_patches_space,
                               int32_t num_patches,
                               const std::vector<int32_t>& sub_grid_thw,
                               const std::vector<int32_t>& sub_cu_seqlens,
@@ -297,30 +298,19 @@ struct VisionStreamer::Impl {
     void* cstream = compute_stream.native_handle();
     void* xstream = copy_streams[gpu_idx].valid() ? copy_streams[gpu_idx].native_handle() : cstream;
 
-    // 1. Allocate distinct non-aliasing activation buffers in GPU Arena.
-    TensorView d_patches = arena.alloc_tensor({num_patches, patch_dim}, DType::BF16);
+    // 1. Allocate persistent ViT hidden state + metadata (releases patch & block scratch before merger!).
     TensorView d_hidden = arena.alloc_tensor({num_patches, D}, DType::BF16);
-    TensorView d_norm = arena.alloc_tensor({num_patches, D}, DType::BF16);
-    TensorView d_qkv = arena.alloc_tensor({num_patches, 3 * D}, DType::BF16);
-    TensorView d_q = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
-    TensorView d_k = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
-    TensorView d_v = arena.alloc_tensor({num_patches, H, Dh}, DType::BF16);
-    TensorView d_attn_out = arena.alloc_tensor({num_patches, D}, DType::BF16);
-    TensorView d_mlp_up = arena.alloc_tensor({num_patches, I}, DType::BF16);
-    TensorView d_mlp_out = arena.alloc_tensor({num_patches, D}, DType::BF16);
     TensorView d_grid =
         arena.alloc_tensor({static_cast<int64_t>(sub_grid_thw.size() / 3), 3}, DType::INT32);
     TensorView d_cu =
         arena.alloc_tensor({static_cast<int64_t>(sub_cu_seqlens.size())}, DType::INT32);
     TensorView d_cos_sin = arena.alloc_tensor({num_patches, 2, Dh}, DType::BF16);
 
-    if (d_patches.empty() || d_hidden.empty() || d_q.empty() || d_mlp_up.empty()) {
-      return Status::error("VisionStreamer: GPU DeviceArena exhausted for ViT activations");
+    if (d_hidden.empty() || d_grid.empty() || d_cu.empty() || d_cos_sin.empty()) {
+      return Status::error("VisionStreamer: GPU DeviceArena exhausted for ViT hidden state");
     }
 
     const auto t_h2d0 = std::chrono::steady_clock::now();
-    cuda_memcpy_async(d_patches.data, h_patches_ptr, d_patches.nbytes(),
-                      MemorySpace::Device, MemorySpace::PinnedHost, cstream);
     cuda_memcpy_async(d_grid.data, sub_grid_thw.data(), d_grid.nbytes(),
                       MemorySpace::Device, MemorySpace::Host, cstream);
     cuda_memcpy_async(d_cu.data, sub_cu_seqlens.data(), d_cu.nbytes(),
@@ -332,8 +322,20 @@ struct VisionStreamer::Impl {
                       .count();
 
     // 2. Patch embedding: Conv3d(3 -> 1152, k=[2,16,16]) + bilinear align_corners=True pos_embed.
+    //    `d_patches` and patch weights live strictly inside `pe_scope` and are reclaimed immediately!
     {
       ArenaScope pe_scope(arena);
+      TensorView d_patches = arena.alloc_tensor({num_patches, patch_dim}, DType::BF16);
+      if (d_patches.empty()) {
+        return Status::error("VisionStreamer: GPU DeviceArena exhausted for ViT patches");
+      }
+      const auto tp0 = std::chrono::steady_clock::now();
+      st = cuda_memcpy_async(d_patches.data, h_patches_ptr, d_patches.nbytes(),
+                             MemorySpace::Device, h_patches_space, cstream);
+      if (!st) return st;
+      out_h2d_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp0)
+                        .count();
       TensorView d_pw = copy_entry_to_arena(patch_w, arena, cstream, out_h2d_ms);
       TensorView d_pb = copy_entry_to_arena(patch_b, arena, cstream, out_h2d_ms);
       TensorView d_pe_tbl = copy_entry_to_arena(pos_embed_w, arena, cstream, out_h2d_ms);
@@ -347,136 +349,181 @@ struct VisionStreamer::Impl {
     }
 
     // 3. Double-buffered streaming across all 27 BF16 Vision Transformer blocks.
-    const size_t max_blk_bytes =
-        blocks.empty() ? (32ULL * 1024 * 1024) : (blocks[0].total_bytes() + 4096ULL);
-    uint8_t* stage_buf[2] = {
-        static_cast<uint8_t*>(arena.alloc(max_blk_bytes, 256)),
-        static_cast<uint8_t*>(arena.alloc(max_blk_bytes, 256)),
-    };
-    if (!stage_buf[0] || !stage_buf[1]) {
-      return Status::error("VisionStreamer: GPU Arena too small for double-buffered ViT weights");
-    }
+    //    Scoped so ALL block activations + weight buffers are reclaimed BEFORE Spatial Merger!
+    {
+      ArenaScope blocks_scope(arena);
+      TensorView d_norm = arena.alloc_tensor({num_patches, D}, DType::BF16);
+      TensorView d_attn_out = arena.alloc_tensor({num_patches, D}, DType::BF16);
+      // Attention scratch (qkv + q + k + v) and MLP scratch (mlp_up + mlp_out) never overlap;
+      // share one union slab so 1920x1080 HD images & 12-frame videos fit comfortably in Arena!
+      const auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+      const size_t qkv_b = align256(static_cast<size_t>(num_patches) * 3ULL * D * 2ULL);
+      const size_t q_b = align256(static_cast<size_t>(num_patches) * D * 2ULL);
+      const size_t attn_slab_b = qkv_b + 3ULL * q_b;
+      const size_t mlp_up_b = align256(static_cast<size_t>(num_patches) * I * 2ULL);
+      const size_t mlp_out_b = align256(static_cast<size_t>(num_patches) * D * 2ULL);
+      const size_t branch_slab_b = std::max(attn_slab_b, mlp_up_b + mlp_out_b);
+      uint8_t* branch_slab = static_cast<uint8_t*>(arena.alloc(branch_slab_b, 256));
 
-    struct StagedBlock {
-      TensorView norm1_w, norm1_b, norm2_w, norm2_b;
-      TensorView qkv_w, qkv_b, proj_w, proj_b;
-      TensorView fc1_w, fc1_b, fc2_w, fc2_b;
-    };
-
-    auto stage_block_async = [&](int blk_idx, int slot) -> StagedBlock {
-      StagedBlock sb{};
-      const auto& ref = blocks[static_cast<size_t>(blk_idx)];
-      size_t off = 0;
-      auto copy_one = [&](const PackTensorEntry* e) -> TensorView {
-        if (!e) return TensorView{};
-        const uint8_t* hptr = host_ptr_for(e);
-        if (!hptr) return TensorView{};
-        off = (off + 255ULL) & ~255ULL;
-        void* dptr = stage_buf[slot] + off;
-        off += static_cast<size_t>(e->nbytes);
-        cuda_memcpy_async(dptr, hptr, static_cast<size_t>(e->nbytes),
-                          MemorySpace::Device, MemorySpace::PinnedHost, xstream);
-        TensorView v;
-        v.data = dptr;
-        v.dtype = e->dtype;
-        v.mem_space = MemorySpace::Device;
-        v.device_id = static_cast<int8_t>(arena.device_id());
-        v.ndim = static_cast<uint8_t>(std::min<size_t>(e->shape.size(), 5));
-        for (uint8_t i = 0; i < v.ndim; ++i) v.shape[i] = e->shape[i];
-        int64_t stride = 1;
-        for (int i = static_cast<int>(v.ndim) - 1; i >= 0; --i) {
-          v.strides[i] = stride;
-          stride *= v.shape[i];
-        }
-        return v;
+      const size_t max_blk_bytes =
+          blocks.empty() ? (32ULL * 1024 * 1024) : (blocks[0].total_bytes() + 4096ULL);
+      uint8_t* stage_buf[2] = {
+          static_cast<uint8_t*>(arena.alloc(max_blk_bytes, 256)),
+          static_cast<uint8_t*>(arena.alloc(max_blk_bytes, 256)),
       };
-      sb.norm1_w = copy_one(ref.norm1_w);
-      sb.norm1_b = copy_one(ref.norm1_b);
-      sb.norm2_w = copy_one(ref.norm2_w);
-      sb.norm2_b = copy_one(ref.norm2_b);
-      sb.qkv_w = copy_one(ref.qkv_w);
-      sb.qkv_b = copy_one(ref.qkv_b);
-      sb.proj_w = copy_one(ref.proj_w);
-      sb.proj_b = copy_one(ref.proj_b);
-      sb.fc1_w = copy_one(ref.fc1_w);
-      sb.fc1_b = copy_one(ref.fc1_b);
-      sb.fc2_w = copy_one(ref.fc2_w);
-      sb.fc2_b = copy_one(ref.fc2_b);
-      if (copy_streams[gpu_idx].valid()) h2d_done[gpu_idx][slot].record(copy_streams[gpu_idx]);
-      return sb;
-    };
+      if (d_norm.empty() || d_attn_out.empty() || !branch_slab || !stage_buf[0] || !stage_buf[1]) {
+        return Status::error("VisionStreamer: GPU Arena too small for ViT blocks/activations");
+      }
 
-    const int32_t depth = static_cast<int32_t>(blocks.size());
-    const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
-    void* ws_ptr = arena.alloc(16ULL * 1024 * 1024, 256);
-    const size_t ws_bytes = ws_ptr ? (16ULL * 1024 * 1024) : 0;
-    const int64_t hidden_numel = static_cast<int64_t>(num_patches) * static_cast<int64_t>(D);
+      const int8_t dev_id = static_cast<int8_t>(arena.device_id());
+      TensorView d_qkv = TensorView::make_contiguous(branch_slab, {num_patches, 3 * D}, DType::BF16,
+                                                     MemorySpace::Device, dev_id);
+      TensorView d_q = TensorView::make_contiguous(branch_slab + qkv_b, {num_patches, H, Dh},
+                                                   DType::BF16, MemorySpace::Device, dev_id);
+      TensorView d_k = TensorView::make_contiguous(branch_slab + qkv_b + q_b, {num_patches, H, Dh},
+                                                   DType::BF16, MemorySpace::Device, dev_id);
+      TensorView d_v = TensorView::make_contiguous(
+          branch_slab + qkv_b + 2ULL * q_b, {num_patches, H, Dh}, DType::BF16, MemorySpace::Device,
+          dev_id);
+      TensorView d_mlp_up = TensorView::make_contiguous(branch_slab, {num_patches, I}, DType::BF16,
+                                                        MemorySpace::Device, dev_id);
+      TensorView d_mlp_out = TensorView::make_contiguous(
+          branch_slab + mlp_up_b, {num_patches, D}, DType::BF16, MemorySpace::Device, dev_id);
 
-    StagedBlock staged[2];
-    if (depth > 0) {
-      staged[0] = stage_block_async(0, 0);
-    }
+      struct StagedBlock {
+        TensorView norm1_w, norm1_b, norm2_w, norm2_b;
+        TensorView qkv_w, qkv_b, proj_w, proj_b;
+        TensorView fc1_w, fc1_b, fc2_w, fc2_b;
+      };
 
-    for (int32_t l = 0; l < depth; ++l) {
-      const int cur = l & 1;
-      const int nxt = cur ^ 1;
-      if (l + 1 < depth) {
-        if (l >= 1 && copy_streams[gpu_idx].valid()) {
-          compute_done[gpu_idx][nxt].wait_on(copy_streams[gpu_idx]);
+      auto stage_block_async = [&](int blk_idx, int slot) -> StagedBlock {
+        StagedBlock sb{};
+        const auto& ref = blocks[static_cast<size_t>(blk_idx)];
+        size_t off = 0;
+        auto copy_one = [&](const PackTensorEntry* e) -> TensorView {
+          if (!e) return TensorView{};
+          const uint8_t* hptr = host_ptr_for(e);
+          if (!hptr) return TensorView{};
+          off = (off + 255ULL) & ~255ULL;
+          void* dptr = stage_buf[slot] + off;
+          off += static_cast<size_t>(e->nbytes);
+          cuda_memcpy_async(dptr, hptr, static_cast<size_t>(e->nbytes),
+                            MemorySpace::Device, MemorySpace::PinnedHost, xstream);
+          TensorView v;
+          v.data = dptr;
+          v.dtype = e->dtype;
+          v.mem_space = MemorySpace::Device;
+          v.device_id = dev_id;
+          v.ndim = static_cast<uint8_t>(std::min<size_t>(e->shape.size(), 5));
+          for (uint8_t i = 0; i < v.ndim; ++i) v.shape[i] = e->shape[i];
+          int64_t stride = 1;
+          for (int i = static_cast<int>(v.ndim) - 1; i >= 0; --i) {
+            v.strides[i] = stride;
+            stride *= v.shape[i];
+          }
+          return v;
+        };
+        sb.norm1_w = copy_one(ref.norm1_w);
+        sb.norm1_b = copy_one(ref.norm1_b);
+        sb.norm2_w = copy_one(ref.norm2_w);
+        sb.norm2_b = copy_one(ref.norm2_b);
+        sb.qkv_w = copy_one(ref.qkv_w);
+        sb.qkv_b = copy_one(ref.qkv_b);
+        sb.proj_w = copy_one(ref.proj_w);
+        sb.proj_b = copy_one(ref.proj_b);
+        sb.fc1_w = copy_one(ref.fc1_w);
+        sb.fc1_b = copy_one(ref.fc1_b);
+        sb.fc2_w = copy_one(ref.fc2_w);
+        sb.fc2_b = copy_one(ref.fc2_b);
+        if (copy_streams[gpu_idx].valid()) h2d_done[gpu_idx][slot].record(copy_streams[gpu_idx]);
+        return sb;
+      };
+
+      const int32_t depth = static_cast<int32_t>(blocks.size());
+      const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
+      const int64_t hidden_numel = static_cast<int64_t>(num_patches) * static_cast<int64_t>(D);
+
+      StagedBlock staged[2];
+      if (depth > 0) {
+        staged[0] = stage_block_async(0, 0);
+      }
+
+      for (int32_t l = 0; l < depth; ++l) {
+        const int cur = l & 1;
+        const int nxt = cur ^ 1;
+        if (l + 1 < depth) {
+          if (l >= 1 && copy_streams[gpu_idx].valid()) {
+            compute_done[gpu_idx][nxt].wait_on(copy_streams[gpu_idx]);
+          }
+          staged[nxt] = stage_block_async(l + 1, nxt);
         }
-        staged[nxt] = stage_block_async(l + 1, nxt);
+        if (copy_streams[gpu_idx].valid()) {
+          h2d_done[gpu_idx][cur].wait_on(compute_stream);
+        }
+
+        const auto& blk = staged[cur];
+
+        // 3a. Attention branch: hidden = hidden + proj(attn(rope2d(deinterleave(qkv(norm1(hidden))))))
+        st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm1_w, blk.norm1_b, d_norm,
+                                              vcfg.rms_norm_eps, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_linear_bf16(d_norm, blk.qkv_w, blk.qkv_b, d_qkv, true, cstream);
+        if (!st) return st;
+        st = deinterleave_qkv_device_async(d_qkv.data, d_q.data, d_k.data, d_v.data, num_patches, D,
+                                           arena.device_id(), cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_rotary_2d_bf16(d_q, d_k, d_grid, d_cos_sin, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_varlen_flash_attn_bf16(d_q, d_k, d_v, d_cu, sub_max_seqlen,
+                                                      d_attn_out, softmax_scale, true, nullptr,
+                                                      0, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_linear_bf16(d_attn_out, blk.proj_w, blk.proj_b, d_norm, true,
+                                           cstream);
+        if (!st) return st;
+        // Residual add 1: d_hidden += attn_proj_out
+        st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_norm.data,
+                                    hidden_numel, arena.device_id(), cstream);
+        if (!st) return st;
+
+        // 3b. MLP branch: hidden = hidden + fc2(gelu_tanh(fc1(norm2(hidden))))
+        st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm2_w, blk.norm2_b, d_norm,
+                                              vcfg.rms_norm_eps, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_linear_bf16(d_norm, blk.fc1_w, blk.fc1_b, d_mlp_up, true, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_gelu_tanh_bf16(d_mlp_up, d_mlp_up, cstream);
+        if (!st) return st;
+        st = kernels::vit::vit_linear_bf16(d_mlp_up, blk.fc2_w, blk.fc2_b, d_mlp_out, true,
+                                           cstream);
+        if (!st) return st;
+        // Residual add 2: d_hidden += mlp_fc2_out
+        st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_mlp_out.data,
+                                    hidden_numel, arena.device_id(), cstream);
+        if (!st) return st;
+
+        if (copy_streams[gpu_idx].valid()) {
+          compute_done[gpu_idx][cur].record(compute_stream);
+        }
       }
+      // Ensure copy_stream finished before reclaiming stage_buf[0..1] for merger workspace
       if (copy_streams[gpu_idx].valid()) {
-        h2d_done[gpu_idx][cur].wait_on(compute_stream);
-      }
-
-      const auto& blk = staged[cur];
-
-      // 3a. Attention branch: hidden = hidden + proj(attn(rope2d(deinterleave(qkv(norm1(hidden))))))
-      st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm1_w, blk.norm1_b, d_norm,
-                                            vcfg.rms_norm_eps, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_linear_bf16(d_norm, blk.qkv_w, blk.qkv_b, d_qkv, true, cstream);
-      if (!st) return st;
-      st = deinterleave_qkv_device_async(d_qkv.data, d_q.data, d_k.data, d_v.data, num_patches, D,
-                                         arena.device_id(), cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_rotary_2d_bf16(d_q, d_k, d_grid, d_cos_sin, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_varlen_flash_attn_bf16(d_q, d_k, d_v, d_cu, sub_max_seqlen,
-                                                    d_attn_out, softmax_scale, true, ws_ptr,
-                                                    ws_bytes, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_linear_bf16(d_attn_out, blk.proj_w, blk.proj_b, d_norm, true, cstream);
-      if (!st) return st;
-      // Residual add 1: d_hidden += attn_proj_out
-      st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_norm.data, hidden_numel,
-                                  arena.device_id(), cstream);
-      if (!st) return st;
-
-      // 3b. MLP branch: hidden = hidden + fc2(gelu_tanh(fc1(norm2(hidden))))
-      st = kernels::vit::vit_layernorm_bf16(d_hidden, blk.norm2_w, blk.norm2_b, d_norm,
-                                            vcfg.rms_norm_eps, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_linear_bf16(d_norm, blk.fc1_w, blk.fc1_b, d_mlp_up, true, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_gelu_tanh_bf16(d_mlp_up, d_mlp_up, cstream);
-      if (!st) return st;
-      st = kernels::vit::vit_linear_bf16(d_mlp_up, blk.fc2_w, blk.fc2_b, d_mlp_out, true, cstream);
-      if (!st) return st;
-      // Residual add 2: d_hidden += mlp_fc2_out
-      st = add_bf16_inplace_async(cublas_handles[gpu_idx], d_hidden.data, d_mlp_out.data,
-                                  hidden_numel, arena.device_id(), cstream);
-      if (!st) return st;
-
-      if (copy_streams[gpu_idx].valid()) {
-        compute_done[gpu_idx][cur].record(compute_stream);
+        st = copy_streams[gpu_idx].synchronize();
+        if (!st) return st;
       }
     }
 
     // 4. Spatial 2x2 Merger (pre-shuffle LayerNorm -> [-1, 4608] -> fc1+GELU -> fc2 -> [N/4, 2048]).
+    //    Dynamically size workspace >= 2 * num_patches * D * 2B so 1080p & multi-frame videos succeed!
     {
       ArenaScope m_scope(arena);
+      const size_t merger_buf =
+          ((static_cast<size_t>(num_patches) * static_cast<size_t>(D) * 2ULL) + 255ULL) & ~255ULL;
+      const size_t ws_bytes = std::max<size_t>(16ULL * 1024 * 1024, 2ULL * merger_buf + 4096ULL);
+      void* ws_ptr = arena.alloc(ws_bytes, 256);
+      if (!ws_ptr) {
+        return Status::error("VisionStreamer: GPU Arena exhausted for Spatial Merger workspace");
+      }
       TensorView mnw = copy_entry_to_arena(merger_norm_w, arena, cstream, out_h2d_ms);
       TensorView mnb = copy_entry_to_arena(merger_norm_b, arena, cstream, out_h2d_ms);
       TensorView mf1w = copy_entry_to_arena(merger_fc1_w, arena, cstream, out_h2d_ms);
@@ -685,16 +732,20 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     void* dst1 = static_cast<uint8_t*>(out_llm_embeddings_gpu1.data) +
                  static_cast<size_t>(n_vis_toks[0]) * static_cast<size_t>(vcfg.out_hidden_size) * 2;
 
+    const MemorySpace patch_space =
+        (batch.patches_bf16.mem_space == MemorySpace::PinnedHost) ? MemorySpace::PinnedHost
+                                                                  : MemorySpace::Host;
     std::thread t0_worker([&]() {
-      st_gpu[0] = impl_->run_vit_slice_on_gpu(0, base_patches, n_patches[0], grid_part[0],
-                                              cu_part[0], batch.max_seqlen, cs_part[0],
-                                              *gpu_arenas[0], *streams[0], dst0, h2d_gpu[0]);
+      st_gpu[0] = impl_->run_vit_slice_on_gpu(0, base_patches, patch_space, n_patches[0],
+                                              grid_part[0], cu_part[0], batch.max_seqlen,
+                                              cs_part[0], *gpu_arenas[0], *streams[0], dst0,
+                                              h2d_gpu[0]);
     });
     std::thread t1_worker([&]() {
       st_gpu[1] = impl_->run_vit_slice_on_gpu(
-          1, base_patches + static_cast<size_t>(n_patches[0]) * patch_stride_bytes, n_patches[1],
-          grid_part[1], cu_part[1], batch.max_seqlen, cs_part[1], *gpu_arenas[1], *streams[1], dst1,
-          h2d_gpu[1]);
+          1, base_patches + static_cast<size_t>(n_patches[0]) * patch_stride_bytes, patch_space,
+          n_patches[1], grid_part[1], cu_part[1], batch.max_seqlen, cs_part[1], *gpu_arenas[1],
+          *streams[1], dst1, h2d_gpu[1]);
     });
     t0_worker.join();
     t1_worker.join();
@@ -706,34 +757,63 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     const size_t bytes1 =
         static_cast<size_t>(n_vis_toks[1]) * static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
     std::vector<uint8_t> bounce(bytes0 + bytes1);
-    cuda_memcpy_async(bounce.data(), dst0, bytes0, MemorySpace::Host, MemorySpace::Device,
-                      streams[0]->native_handle());
-    cuda_memcpy_async(bounce.data() + bytes0, dst1, bytes1, MemorySpace::Host, MemorySpace::Device,
-                      streams[1]->native_handle());
-    streams[0]->synchronize();
-    streams[1]->synchronize();
-    cuda_memcpy_async(static_cast<uint8_t*>(out_llm_embeddings_gpu0.data) + bytes0,
-                      bounce.data() + bytes0, bytes1, MemorySpace::Device, MemorySpace::Host,
-                      streams[0]->native_handle());
-    cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bytes0, MemorySpace::Device,
-                      MemorySpace::Host, streams[1]->native_handle());
-    streams[0]->synchronize();
-    streams[1]->synchronize();
+    cuda_set_device(streams[0]->device_id());
+    Status mst = cuda_memcpy_async(bounce.data(), dst0, bytes0, MemorySpace::Host,
+                                   MemorySpace::Device, streams[0]->native_handle());
+    if (!mst) return mst;
+    mst = streams[0]->synchronize();
+    if (!mst) return mst;
+
+    cuda_set_device(streams[1]->device_id());
+    mst = cuda_memcpy_async(bounce.data() + bytes0, dst1, bytes1, MemorySpace::Host,
+                            MemorySpace::Device, streams[1]->native_handle());
+    if (!mst) return mst;
+    mst = streams[1]->synchronize();
+    if (!mst) return mst;
+
+    cuda_set_device(streams[0]->device_id());
+    mst = cuda_memcpy_async(static_cast<uint8_t*>(out_llm_embeddings_gpu0.data) + bytes0,
+                            bounce.data() + bytes0, bytes1, MemorySpace::Device, MemorySpace::Host,
+                            streams[0]->native_handle());
+    if (!mst) return mst;
+    mst = streams[0]->synchronize();
+    if (!mst) return mst;
+
+    cuda_set_device(streams[1]->device_id());
+    mst = cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bytes0,
+                            MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
+    if (!mst) return mst;
+    mst = streams[1]->synchronize();
+    if (!mst) return mst;
+
+    cuda_set_device(streams[0]->device_id());
     out_stream_h2d_ms = std::max(h2d_gpu[0], h2d_gpu[1]);
   } else {
+    const MemorySpace patch_space =
+        (batch.patches_bf16.mem_space == MemorySpace::PinnedHost) ? MemorySpace::PinnedHost
+                                                                  : MemorySpace::Host;
     Status st = impl_->run_vit_slice_on_gpu(
-        0, batch.patches_bf16.data, total_patches, batch.grid_thw, batch.cu_seqlens,
+        0, batch.patches_bf16.data, patch_space, total_patches, batch.grid_thw, batch.cu_seqlens,
         batch.max_seqlen, cos_sin_all, *gpu_arenas[0], *streams[0], out_llm_embeddings_gpu0.data,
         out_stream_h2d_ms);
     if (!st) return st;
 
     std::vector<uint8_t> bounce(out_llm_embeddings_gpu0.nbytes());
-    cuda_memcpy_async(bounce.data(), out_llm_embeddings_gpu0.data, bounce.size(),
-                      MemorySpace::Host, MemorySpace::Device, streams[0]->native_handle());
-    streams[0]->synchronize();
-    cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bounce.size(),
-                      MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
-    streams[1]->synchronize();
+    cuda_set_device(streams[0]->device_id());
+    st = cuda_memcpy_async(bounce.data(), out_llm_embeddings_gpu0.data, bounce.size(),
+                           MemorySpace::Host, MemorySpace::Device, streams[0]->native_handle());
+    if (!st) return st;
+    st = streams[0]->synchronize();
+    if (!st) return st;
+
+    cuda_set_device(streams[1]->device_id());
+    st = cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bounce.size(),
+                           MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
+    if (!st) return st;
+    st = streams[1]->synchronize();
+    if (!st) return st;
+
+    cuda_set_device(streams[0]->device_id());
   }
 
   out_encode_ms =

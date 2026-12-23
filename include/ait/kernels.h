@@ -234,7 +234,20 @@ struct SamplingParams {
   float top_p = 1.0f;
   int32_t top_k = 0;
   uint64_t seed = 42;
+  float presence_penalty = 0.0f;
+  float frequency_penalty = 0.0f;
+  float repetition_penalty = 1.0f;
 };
+
+// Apply repetition / frequency / presence penalties in-place to logits [batch, vocab].
+Status apply_sampling_penalties(TensorView& logits,
+                                const int32_t* d_seen_ids,
+                                const int32_t* d_seen_counts,
+                                int32_t num_unique,
+                                float repetition_penalty,
+                                float frequency_penalty,
+                                float presence_penalty,
+                                void* cuda_stream);
 
 Status sample_tokens(const TensorView& logits,
                      const SamplingParams& params,

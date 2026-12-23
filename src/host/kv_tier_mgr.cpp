@@ -3,10 +3,14 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -119,12 +123,10 @@ struct LayerHotLru {
     return slot;
   }
 
-  // Bind an exact (logical_block -> slot) pair (used when restoring a Radix snapshot).
   void bind_exact(int32_t logical_block, int32_t slot) {
     if (logical_block < 0 || logical_block >= max_blocks || slot < 0 || slot >= num_hot_slots) {
       return;
     }
-    // Remove slot from free_slots if present
     auto it = std::find(free_slots.begin(), free_slots.end(), slot);
     if (it != free_slots.end()) {
       free_slots.erase(it);
@@ -153,6 +155,125 @@ struct LayerHotLru {
   }
 };
 
+struct BlockTransfer {
+  int32_t phys_blk = 0;
+  int32_t hot_slot = 0;
+};
+
+struct BlockTablePatch {
+  int32_t slot_id = 0;
+  int32_t logical_blk = 0;
+  int32_t hot_slot = -1;  // -1 for eviction
+};
+
+struct ColdLayerPtrs {
+  uint8_t* cold_k = nullptr;
+  uint8_t* cold_v = nullptr;
+  uint8_t* cold_ks = nullptr;
+  uint8_t* cold_vs = nullptr;
+  int32_t* h_bt = nullptr;
+};
+
+// Coalesce contiguous (phys_blk + r, hot_slot + r) runs and issue async H2D or D2H copies
+// OUTSIDE any mutex! Eliminates the cross-GPU AB-BA deadlock permanently and slashes PCIe
+// launch overhead during >84K tiered prefill/decode.
+Status issue_coalesced_kv_copies(const ColdLayerPtrs& cp,
+                                 std::vector<BlockTransfer>& transfers,
+                                 bool cold_to_hot,
+                                 size_t block_bytes,
+                                 size_t scale_bytes,
+                                 void* d_hot_k_pool,
+                                 void* d_hot_v_pool,
+                                 void* d_hot_k_scales,
+                                 void* d_hot_v_scales,
+                                 void* stream) {
+  if (transfers.empty()) return Status::ok();
+  if (transfers.size() > 1) {
+    bool sorted = true;
+    for (size_t i = 1; i < transfers.size(); ++i) {
+      if (transfers[i].phys_blk < transfers[i - 1].phys_blk) {
+        sorted = false;
+        break;
+      }
+    }
+    if (!sorted) {
+      std::sort(transfers.begin(), transfers.end(),
+                [](const BlockTransfer& a, const BlockTransfer& b) {
+                  return (a.phys_blk != b.phys_blk) ? (a.phys_blk < b.phys_blk)
+                                                    : (a.hot_slot < b.hot_slot);
+                });
+    }
+  }
+
+  const MemorySpace dst_space = cold_to_hot ? MemorySpace::Device : MemorySpace::PinnedHost;
+  const MemorySpace src_space = cold_to_hot ? MemorySpace::PinnedHost : MemorySpace::Device;
+
+  size_t i = 0;
+  const size_t n = transfers.size();
+  while (i < n) {
+    const int32_t p0 = transfers[i].phys_blk;
+    const int32_t h0 = transfers[i].hot_slot;
+    size_t run = 1;
+    while (i + run < n && transfers[i + run].phys_blk == p0 + static_cast<int32_t>(run) &&
+           transfers[i + run].hot_slot == h0 + static_cast<int32_t>(run)) {
+      ++run;
+    }
+
+    const size_t cold_off = static_cast<size_t>(p0) * block_bytes;
+    const size_t hot_off = static_cast<size_t>(h0) * block_bytes;
+    const size_t nbytes = run * block_bytes;
+    Status st;
+
+    if (d_hot_k_pool && cp.cold_k) {
+      void* dst = cold_to_hot ? static_cast<void*>(static_cast<uint8_t*>(d_hot_k_pool) + hot_off)
+                              : static_cast<void*>(cp.cold_k + cold_off);
+      const void* src =
+          cold_to_hot ? static_cast<const void*>(cp.cold_k + cold_off)
+                      : static_cast<const void*>(static_cast<const uint8_t*>(d_hot_k_pool) + hot_off);
+      st = cuda_memcpy_async(dst, src, nbytes, dst_space, src_space, stream);
+      if (!st) return st;
+    }
+    if (d_hot_v_pool && cp.cold_v) {
+      void* dst = cold_to_hot ? static_cast<void*>(static_cast<uint8_t*>(d_hot_v_pool) + hot_off)
+                              : static_cast<void*>(cp.cold_v + cold_off);
+      const void* src =
+          cold_to_hot ? static_cast<const void*>(cp.cold_v + cold_off)
+                      : static_cast<const void*>(static_cast<const uint8_t*>(d_hot_v_pool) + hot_off);
+      st = cuda_memcpy_async(dst, src, nbytes, dst_space, src_space, stream);
+      if (!st) return st;
+    }
+    if (scale_bytes > 0) {
+      const size_t sc_cold_off = static_cast<size_t>(p0) * scale_bytes;
+      const size_t sc_hot_off = static_cast<size_t>(h0) * scale_bytes;
+      const size_t sc_bytes = run * scale_bytes;
+      if (d_hot_k_scales && cp.cold_ks) {
+        void* dst =
+            cold_to_hot ? static_cast<void*>(static_cast<uint8_t*>(d_hot_k_scales) + sc_hot_off)
+                        : static_cast<void*>(cp.cold_ks + sc_cold_off);
+        const void* src =
+            cold_to_hot
+                ? static_cast<const void*>(cp.cold_ks + sc_cold_off)
+                : static_cast<const void*>(static_cast<const uint8_t*>(d_hot_k_scales) + sc_hot_off);
+        st = cuda_memcpy_async(dst, src, sc_bytes, dst_space, src_space, stream);
+        if (!st) return st;
+      }
+      if (d_hot_v_scales && cp.cold_vs) {
+        void* dst =
+            cold_to_hot ? static_cast<void*>(static_cast<uint8_t*>(d_hot_v_scales) + sc_hot_off)
+                        : static_cast<void*>(cp.cold_vs + sc_cold_off);
+        const void* src =
+            cold_to_hot
+                ? static_cast<const void*>(cp.cold_vs + sc_cold_off)
+                : static_cast<const void*>(static_cast<const uint8_t*>(d_hot_v_scales) + sc_hot_off);
+        st = cuda_memcpy_async(dst, src, sc_bytes, dst_space, src_space, stream);
+        if (!st) return st;
+      }
+    }
+    i += run;
+  }
+  return Status::ok();
+}
+
 struct KvTierState {
   ModelConfig model_cfg;
   RuntimeConfig rt_cfg;
@@ -179,19 +300,31 @@ struct KvTierState {
     PinnedHostPool::Allocation h_block_table;  // Pinned shadow copy [max_slots * max_blocks] int32_t
     std::vector<int32_t> phys_owner_slot;      // [max_blocks] -> owning slot_id (or -1)
     std::vector<int32_t> phys_owner_logical;   // [max_blocks] -> owning logical_blk (or -1)
-    uint64_t evictions_this_seq = 0;
+    std::atomic<uint64_t> evictions_this_seq{0};
+
+    ColdLayerPtrs cold_ptrs() const {
+      return ColdLayerPtrs{
+          static_cast<uint8_t*>(cold_k.host_ptr),
+          static_cast<uint8_t*>(cold_v.host_ptr),
+          static_cast<uint8_t*>(cold_k_scales.host_ptr),
+          static_cast<uint8_t*>(cold_v_scales.host_ptr),
+          static_cast<int32_t*>(h_block_table.host_ptr),
+      };
+    }
   };
 
-  // [gpu_idx 0..1][qsa_layer_idx 0..num_qsa_layers-1]
-  std::array<std::vector<PerLayerState>, 2> layers;
-  uint64_t cold_ram_allocated = 0;
+  // Strictly isolated per-GPU mutexes (GPU 0 & GPU 1 NEVER share a mutex!)
+  // and NEVER held across any cuda_memcpy_async call.
+  std::array<std::mutex, 2> gpu_mu;
+  std::mutex alloc_mu;
+  std::array<std::vector<std::unique_ptr<PerLayerState>>, 2> layers;
 
-  mutable std::mutex mu;
-  uint64_t total_block_lookups = 0;
-  uint64_t hot_hits = 0;
-  uint64_t cold_fetches = 0;
-  uint64_t evictions = 0;
-  double total_miss_fetch_us = 0.0;
+  std::atomic<uint64_t> cold_ram_allocated{0};
+  std::atomic<uint64_t> total_block_lookups{0};
+  std::atomic<uint64_t> hot_hits{0};
+  std::atomic<uint64_t> cold_fetches{0};
+  std::atomic<uint64_t> evictions{0};
+  std::atomic<uint64_t> total_miss_fetch_ns{0};
 
   size_t compute_block_bytes() const {
     const int32_t kv_heads_local = std::max<int32_t>(1, model_cfg.qsa_num_key_value_heads / 2);
@@ -230,6 +363,7 @@ struct KvTierState {
   }
 
   Status ensure_constants_allocated() {
+    std::lock_guard<std::mutex> alock(alloc_mu);
     if (k_neg_one.host_ptr != nullptr) return Status::ok();
     if (!pinned_pool) return Status::error("KvTierManager has no PinnedHostPool");
     Status s = pinned_pool->allocate(sizeof(int32_t), false, "kv_bt_neg_one", k_neg_one);
@@ -245,12 +379,13 @@ struct KvTierState {
     }
     auto* ids = static_cast<int32_t*>(k_slot_ids.host_ptr);
     for (int32_t i = 0; i < hot_slots_per_layer; ++i) ids[i] = i;
-    cold_ram_allocated += sizeof(int32_t) + ids_bytes;
+    cold_ram_allocated.fetch_add(sizeof(int32_t) + ids_bytes, std::memory_order_relaxed);
     return Status::ok();
   }
 
-  Status ensure_cold_allocated(int gpu_idx, int layer_idx) {
-    auto& st = layers[static_cast<size_t>(gpu_idx)][static_cast<size_t>(layer_idx)];
+  // Must be called with gpu_mu[gpu_idx] held (or during single-threaded init()).
+  Status ensure_cold_allocated_locked(int gpu_idx, int layer_idx) {
+    auto& st = *layers[static_cast<size_t>(gpu_idx)][static_cast<size_t>(layer_idx)];
     if (st.cold_k.host_ptr != nullptr) return Status::ok();
     if (!pinned_pool) return Status::error("KvTierManager has no PinnedHostPool");
 
@@ -261,7 +396,8 @@ struct KvTierState {
     const size_t scale_bytes = static_cast<size_t>(max_blocks) * scale_bytes_per_block;
     const size_t bt_bytes =
         static_cast<size_t>(max_slots) * static_cast<size_t>(max_blocks) * sizeof(int32_t);
-    const std::string prefix = "kv_cold_g" + std::to_string(gpu_idx) + "_l" + std::to_string(layer_idx);
+    const std::string prefix =
+        "kv_cold_g" + std::to_string(gpu_idx) + "_l" + std::to_string(layer_idx);
 
     auto cleanup = [&]() {
       if (st.cold_k.host_ptr) { pinned_pool->free(st.cold_k.host_ptr); st.cold_k = {}; }
@@ -283,64 +419,52 @@ struct KvTierState {
     }
     s = pinned_pool->allocate(bt_bytes, false, prefix + "_bt", st.h_block_table);
     if (!s) { cleanup(); return s; }
-    std::memset(st.h_block_table.host_ptr, 0xFF, bt_bytes);  // Initialize all entries to -1
+    std::memset(st.h_block_table.host_ptr, 0xFF, bt_bytes);
 
-    cold_ram_allocated += 2ULL * tensor_bytes + 2ULL * scale_bytes + bt_bytes;
+    cold_ram_allocated.fetch_add(2ULL * tensor_bytes + 2ULL * scale_bytes + bt_bytes,
+                                 std::memory_order_relaxed);
     return Status::ok();
   }
 
-  Status copy_cold_block_to_hot(const PerLayerState& layer,
-                                int32_t logical_id,
-                                int32_t slot,
-                                void* d_hot_k_pool,
-                                void* d_hot_v_pool,
-                                void* d_hot_k_scales,
-                                void* d_hot_v_scales,
-                                void* stream) const {
-    const size_t cold_off = static_cast<size_t>(logical_id) * block_bytes_per_tensor;
-    const size_t hot_off = static_cast<size_t>(slot) * block_bytes_per_tensor;
-    Status st;
-    if (d_hot_k_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(d_hot_k_pool) + hot_off,
-                             static_cast<const uint8_t*>(layer.cold_k.host_ptr) + cold_off,
-                             block_bytes_per_tensor,
-                             MemorySpace::Device, MemorySpace::PinnedHost, stream);
-      if (!st) return st;
-    }
-    if (d_hot_v_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(d_hot_v_pool) + hot_off,
-                             static_cast<const uint8_t*>(layer.cold_v.host_ptr) + cold_off,
-                             block_bytes_per_tensor,
-                             MemorySpace::Device, MemorySpace::PinnedHost, stream);
-      if (!st) return st;
-    }
-    if (scale_bytes_per_block > 0) {
-      const size_t sc_cold_off = static_cast<size_t>(logical_id) * scale_bytes_per_block;
-      const size_t sc_hot_off = static_cast<size_t>(slot) * scale_bytes_per_block;
-      if (d_hot_k_scales && layer.cold_k_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(d_hot_k_scales) + sc_hot_off,
-                               static_cast<const uint8_t*>(layer.cold_k_scales.host_ptr) + sc_cold_off,
-                               scale_bytes_per_block,
-                               MemorySpace::Device, MemorySpace::PinnedHost, stream);
+  Status issue_block_table_patches(int32_t* d_all_block_tables,
+                                   int32_t stride,
+                                   const int32_t* h_bt,
+                                   const std::vector<BlockTablePatch>& patches,
+                                   const std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize>& dirty_min,
+                                   const std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize>& dirty_max,
+                                   void* stream) const {
+    if (!d_all_block_tables || patches.empty()) return Status::ok();
+    const auto* slot_ids = static_cast<const int32_t*>(k_slot_ids.host_ptr);
+    if (patches.size() <= 16) {
+      for (const auto& p : patches) {
+        const int64_t off = static_cast<int64_t>(p.slot_id) * stride + p.logical_blk;
+        const void* src_val = (p.hot_slot < 0) ? k_neg_one.host_ptr : (slot_ids + p.hot_slot);
+        Status st = cuda_memcpy_async(d_all_block_tables + off, src_val, sizeof(int32_t),
+                                      MemorySpace::Device, MemorySpace::PinnedHost, stream);
         if (!st) return st;
       }
-      if (d_hot_v_scales && layer.cold_v_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(d_hot_v_scales) + sc_hot_off,
-                               static_cast<const uint8_t*>(layer.cold_v_scales.host_ptr) + sc_cold_off,
-                               scale_bytes_per_block,
-                               MemorySpace::Device, MemorySpace::PinnedHost, stream);
-        if (!st) return st;
-      }
+      return Status::ok();
+    }
+    // Bulk dirty-slice DMA per dirty slot (1 single DMA instead of hundreds/thousands of 4B copies!)
+    for (int32_t sl = 0; sl < max_slots; ++sl) {
+      const int32_t dmin = dirty_min[static_cast<size_t>(sl)];
+      const int32_t dmax = dirty_max[static_cast<size_t>(sl)];
+      if (dmax < dmin || dmin < 0 || dmax >= stride) continue;
+      const int64_t off = static_cast<int64_t>(sl) * stride + dmin;
+      const size_t nbytes = static_cast<size_t>(dmax - dmin + 1) * sizeof(int32_t);
+      Status st = cuda_memcpy_async(d_all_block_tables + off, h_bt + off, nbytes,
+                                    MemorySpace::Device, MemorySpace::PinnedHost, stream);
+      if (!st) return st;
     }
     return Status::ok();
   }
 };
 
-std::mutex g_kv_reg_mu;
+std::shared_mutex g_kv_reg_mu;
 std::unordered_map<const KvTierManager*, KvTierState*> g_kv_reg;
 
 KvTierState* lookup_state(const KvTierManager& mgr) {
-  std::lock_guard<std::mutex> lock(g_kv_reg_mu);
+  std::shared_lock<std::shared_mutex> lock(g_kv_reg_mu);
   auto it = g_kv_reg.find(&mgr);
   return (it != g_kv_reg.end()) ? it->second : nullptr;
 }
@@ -362,7 +486,7 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   impl_->rt_cfg = rt_cfg;
   impl_->pinned_pool = &pinned_pool;
 
-  // Allocate 10 main QSA layers + 1 MTP QSA layer (11 total when MTP is enabled, per #15).
+  // Allocate 10 main QSA layers + 1 MTP QSA layer (11 total when MTP is enabled).
   const int32_t base_qsa = std::max<int32_t>(1, impl_->model_cfg.num_qsa_layers());
   const int32_t mtp_qsa = (impl_->model_cfg.num_nextn_predict_layers > 0) ? 1 : 0;
   impl_->num_qsa_layers = base_qsa + mtp_qsa;
@@ -376,8 +500,6 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   impl_->is_tiered = (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
 
   if (impl_->is_tiered) {
-    // Strictly cap per-GPU Hot KV pool to rt_cfg.hot_kv_bytes_per_gpu (<= 0.50 GiB/GPU),
-    // accounting for BOTH K/V data AND K/V scales!
     const uint64_t capped_hot_bytes =
         std::min<uint64_t>(rt_cfg.hot_kv_bytes_per_gpu, 512ULL * 1024ULL * 1024ULL);
     const uint64_t per_layer_bytes = capped_hot_bytes / static_cast<uint64_t>(impl_->num_qsa_layers);
@@ -391,21 +513,21 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   }
 
   for (int g = 0; g < 2; ++g) {
-    impl_->layers[static_cast<size_t>(g)].resize(static_cast<size_t>(impl_->num_qsa_layers));
+    impl_->layers[static_cast<size_t>(g)].clear();
+    impl_->layers[static_cast<size_t>(g)].reserve(static_cast<size_t>(impl_->num_qsa_layers));
     for (int l = 0; l < impl_->num_qsa_layers; ++l) {
-      auto& layer = impl_->layers[static_cast<size_t>(g)][static_cast<size_t>(l)];
-      layer.lru.init(impl_->max_blocks, impl_->hot_slots_per_layer);
-      layer.phys_owner_slot.assign(static_cast<size_t>(impl_->max_blocks), -1);
-      layer.phys_owner_logical.assign(static_cast<size_t>(impl_->max_blocks), -1);
+      auto layer = std::make_unique<KvTierState::PerLayerState>();
+      layer->lru.init(impl_->max_blocks, impl_->hot_slots_per_layer);
+      layer->phys_owner_slot.assign(static_cast<size_t>(impl_->max_blocks), -1);
+      layer->phys_owner_logical.assign(static_cast<size_t>(impl_->max_blocks), -1);
+      impl_->layers[static_cast<size_t>(g)].push_back(std::move(layer));
     }
   }
 
-  // Pre-allocate ALL Tier-1 Pinned RAM cold pools (K, V, K_scales, V_scales, h_block_table)
-  // upfront during init() when tiered mode is active, eliminating any first-request TTFT spike!
   if (impl_->is_tiered) {
     for (int g = 0; g < 2; ++g) {
       for (int l = 0; l < impl_->num_qsa_layers; ++l) {
-        Status st = impl_->ensure_cold_allocated(g, l);
+        Status st = impl_->ensure_cold_allocated_locked(g, l);
         if (!st) {
           shutdown();
           return st;
@@ -415,7 +537,7 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
   }
 
   {
-    std::lock_guard<std::mutex> lock(g_kv_reg_mu);
+    std::unique_lock<std::shared_mutex> lock(g_kv_reg_mu);
     g_kv_reg[this] = impl_.get();
   }
   return Status::ok();
@@ -423,13 +545,15 @@ Status KvTierManager::init(const ModelConfig& model_cfg,
 
 void KvTierManager::shutdown() {
   {
-    std::lock_guard<std::mutex> lock(g_kv_reg_mu);
+    std::unique_lock<std::shared_mutex> lock(g_kv_reg_mu);
     g_kv_reg.erase(this);
   }
   if (!impl_) return;
   if (impl_->pinned_pool) {
     for (int g = 0; g < 2; ++g) {
-      for (auto& st : impl_->layers[static_cast<size_t>(g)]) {
+      for (auto& st_ptr : impl_->layers[static_cast<size_t>(g)]) {
+        if (!st_ptr) continue;
+        auto& st = *st_ptr;
         if (st.cold_k.host_ptr) impl_->pinned_pool->free(st.cold_k.host_ptr);
         if (st.cold_v.host_ptr) impl_->pinned_pool->free(st.cold_v.host_ptr);
         if (st.cold_k_scales.host_ptr) impl_->pinned_pool->free(st.cold_k_scales.host_ptr);
@@ -459,51 +583,52 @@ Status KvTierManager::archive_blocks_async(int32_t gpu_id,
     return Status::error("KvTierManager::archive_blocks_async block range out of bounds");
   }
 
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  if (!impl_->is_tiered) {
-    auto& lru = impl_->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)].lru;
-    for (int32_t b = first_block_id; b < first_block_id + num_blocks; ++b) {
-      lru.block_to_slot[static_cast<size_t>(b)] = b;
-      lru.slot_to_block[static_cast<size_t>(b)] = b;
+  ColdLayerPtrs cp{};
+  {
+    std::lock_guard<std::mutex> lock(impl_->gpu_mu[static_cast<size_t>(gpu_id)]);
+    auto& layer = *impl_->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    if (!impl_->is_tiered) {
+      for (int32_t b = first_block_id; b < first_block_id + num_blocks; ++b) {
+        layer.lru.block_to_slot[static_cast<size_t>(b)] = b;
+        layer.lru.slot_to_block[static_cast<size_t>(b)] = b;
+      }
+      return Status::ok();
     }
-    return Status::ok();
-  }
 
-  Status st = impl_->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
-  auto& layer = impl_->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  const size_t offset = static_cast<size_t>(first_block_id) * impl_->block_bytes_per_tensor;
-  const size_t nbytes = static_cast<size_t>(num_blocks) * impl_->block_bytes_per_tensor;
-
-  if (d_k_src) {
-    st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k.host_ptr) + offset,
-                           d_k_src, nbytes,
-                           MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+    Status st = impl_->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
     if (!st) return st;
-  }
-  if (d_v_src) {
-    st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v.host_ptr) + offset,
-                           d_v_src, nbytes,
-                           MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-    if (!st) return st;
-  }
+    cp = layer.cold_ptrs();
 
-  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
-  for (int32_t b = first_block_id; b < first_block_id + num_blocks; ++b) {
-    int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(b)];
-    if (existing >= 0) {
-      layer.lru.touch(existing);
-    } else {
-      int32_t evicted = -1;
-      int32_t slot = layer.lru.acquire_slot(b, evicted);
-      if (h_bt) h_bt[b] = slot;
-      if (evicted >= 0) {
-        if (h_bt) h_bt[evicted] = -1;
-        ++impl_->evictions;
-        ++layer.evictions_this_seq;
+    auto* h_bt = cp.h_bt;
+    for (int32_t b = first_block_id; b < first_block_id + num_blocks; ++b) {
+      int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(b)];
+      if (existing >= 0) {
+        layer.lru.touch(existing);
+      } else {
+        int32_t evicted = -1;
+        int32_t slot = layer.lru.acquire_slot(b, evicted);
+        if (h_bt) h_bt[b] = slot;
+        if (evicted >= 0) {
+          if (h_bt) h_bt[evicted] = -1;
+          impl_->evictions.fetch_add(1, std::memory_order_relaxed);
+          layer.evictions_this_seq.fetch_add(1, std::memory_order_relaxed);
+        }
       }
     }
+  }
+
+  // Issue D2H DMA strictly OUTSIDE gpu_mu!
+  const size_t offset = static_cast<size_t>(first_block_id) * impl_->block_bytes_per_tensor;
+  const size_t nbytes = static_cast<size_t>(num_blocks) * impl_->block_bytes_per_tensor;
+  if (d_k_src && cp.cold_k) {
+    Status st = cuda_memcpy_async(cp.cold_k + offset, d_k_src, nbytes,
+                                  MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+    if (!st) return st;
+  }
+  if (d_v_src && cp.cold_v) {
+    Status st = cuda_memcpy_async(cp.cold_v + offset, d_v_src, nbytes,
+                                  MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
+    if (!st) return st;
   }
   return Status::ok();
 }
@@ -523,13 +648,14 @@ Status KvTierManager::resolve_and_fetch_misses(int32_t gpu_id,
 
 void KvTierManager::reset_sequence(int32_t) {
   if (!impl_) return;
-  std::lock_guard<std::mutex> lock(impl_->mu);
+  std::scoped_lock lock(impl_->gpu_mu[0], impl_->gpu_mu[1]);
   for (int g = 0; g < 2; ++g) {
-    for (auto& layer : impl_->layers[static_cast<size_t>(g)]) {
+    for (auto& layer_ptr : impl_->layers[static_cast<size_t>(g)]) {
+      auto& layer = *layer_ptr;
       layer.lru.reset();
       std::fill(layer.phys_owner_slot.begin(), layer.phys_owner_slot.end(), -1);
       std::fill(layer.phys_owner_logical.begin(), layer.phys_owner_logical.end(), -1);
-      layer.evictions_this_seq = 0;
+      layer.evictions_this_seq.store(0, std::memory_order_relaxed);
       if (layer.h_block_table.host_ptr) {
         std::memset(layer.h_block_table.host_ptr, 0xFF,
                     static_cast<size_t>(impl_->max_slots) *
@@ -542,27 +668,27 @@ void KvTierManager::reset_sequence(int32_t) {
 KvTierStats KvTierManager::stats() const {
   KvTierStats st;
   if (!impl_) return st;
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  st.total_block_lookups = impl_->total_block_lookups;
-  st.hot_hits = impl_->hot_hits;
-  st.cold_fetches = impl_->cold_fetches;
-  st.evictions = impl_->evictions;
-  if (impl_->total_block_lookups > 0) {
-    st.hot_hit_rate = static_cast<double>(impl_->hot_hits) /
-                      static_cast<double>(impl_->total_block_lookups);
+  st.total_block_lookups = impl_->total_block_lookups.load(std::memory_order_relaxed);
+  st.hot_hits = impl_->hot_hits.load(std::memory_order_relaxed);
+  st.cold_fetches = impl_->cold_fetches.load(std::memory_order_relaxed);
+  st.evictions = impl_->evictions.load(std::memory_order_relaxed);
+  if (st.total_block_lookups > 0) {
+    st.hot_hit_rate = static_cast<double>(st.hot_hits) /
+                      static_cast<double>(st.total_block_lookups);
   } else {
     st.hot_hit_rate = 1.0;
   }
-  if (impl_->cold_fetches > 0) {
-    st.avg_miss_fetch_us = impl_->total_miss_fetch_us / static_cast<double>(impl_->cold_fetches);
+  if (st.cold_fetches > 0) {
+    const double total_us =
+        static_cast<double>(impl_->total_miss_fetch_ns.load(std::memory_order_relaxed)) / 1000.0;
+    st.avg_miss_fetch_us = total_us / static_cast<double>(st.cold_fetches);
   }
   return st;
 }
 
 uint64_t KvTierManager::cold_ram_bytes() const {
   if (!impl_) return 0;
-  std::lock_guard<std::mutex> lock(impl_->mu);
-  return impl_->cold_ram_allocated;
+  return impl_->cold_ram_allocated.load(std::memory_order_relaxed);
 }
 
 // ===========================================================================
@@ -604,69 +730,63 @@ Status kv_tier_prepare_write_slots(KvTierManager& mgr,
     return Status::ok();
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
+  ColdLayerPtrs cp{};
+  std::vector<BlockTransfer> partial_restores;
+  std::vector<BlockTablePatch> patches;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_min;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_max;
+  dirty_min.fill(INT_MAX);
+  dirty_max.fill(-1);
 
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
-
-  bool any_new = false;
-  std::vector<int32_t> evicted_list;
-  for (int32_t i = 0; i < num_blocks; ++i) {
-    const int32_t b = first_block_id + i;
-    const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(b)];
-    if (existing >= 0) {
-      layer.lru.touch(existing);
-      out_slots[static_cast<size_t>(i)] = existing;
-      continue;
-    }
-
-    int32_t evicted = -1;
-    const int32_t slot = layer.lru.acquire_slot(b, evicted);
-    out_slots[static_cast<size_t>(i)] = slot;
-    h_bt[b] = slot;
-    any_new = true;
-    if (evicted >= 0) {
-      h_bt[evicted] = -1;
-      evicted_list.push_back(evicted);
-      ++s->evictions;
-      ++layer.evictions_this_seq;
-      out_any_evicted = true;
-    }
-
-    // If appending into an already-started partial block that was previously evicted to cold RAM,
-    // restore its earlier tokens & scales into the newly acquired slot BEFORE qsa_kv_append writes!
-    if (i == 0 && first_block_partial && layer.evictions_this_seq > 0) {
-      st = s->copy_cold_block_to_hot(layer, b, slot, d_hot_k_pool, d_hot_v_pool, d_hot_k_scales,
-                                     d_hot_v_scales, compute_stream);
-      if (!st) return st;
-    }
-  }
-
-  if (!any_new || !d_block_table) return Status::ok();
-
-  if (evicted_list.size() > 32) {
-    return cuda_memcpy_async(d_block_table, h_bt,
-                             static_cast<size_t>(s->max_blocks) * sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
-  }
-
-  for (int32_t ev : evicted_list) {
-    st = cuda_memcpy_async(d_block_table + ev, s->k_neg_one.host_ptr, sizeof(int32_t),
-                           MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
     if (!st) return st;
+
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    cp = layer.cold_ptrs();
+    auto* h_bt = cp.h_bt;
+
+    for (int32_t i = 0; i < num_blocks; ++i) {
+      const int32_t b = first_block_id + i;
+      const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(b)];
+      if (existing >= 0) {
+        layer.lru.touch(existing);
+        out_slots[static_cast<size_t>(i)] = existing;
+        continue;
+      }
+
+      int32_t evicted = -1;
+      const int32_t slot = layer.lru.acquire_slot(b, evicted);
+      out_slots[static_cast<size_t>(i)] = slot;
+      h_bt[b] = slot;
+      patches.push_back({0, b, slot});
+      dirty_min[0] = std::min(dirty_min[0], b);
+      dirty_max[0] = std::max(dirty_max[0], b);
+      if (evicted >= 0) {
+        h_bt[evicted] = -1;
+        patches.push_back({0, evicted, -1});
+        dirty_min[0] = std::min(dirty_min[0], evicted);
+        dirty_max[0] = std::max(dirty_max[0], evicted);
+        s->evictions.fetch_add(1, std::memory_order_relaxed);
+        layer.evictions_this_seq.fetch_add(1, std::memory_order_relaxed);
+        out_any_evicted = true;
+      }
+
+      if (i == 0 && first_block_partial &&
+          layer.evictions_this_seq.load(std::memory_order_relaxed) > 0) {
+        partial_restores.push_back({b, slot});
+      }
+    }
   }
 
-  if (num_blocks == 1) {
-    const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
-    return cuda_memcpy_async(d_block_table + first_block_id, slot_ids + out_slots[0],
-                             sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
-                             compute_stream);
-  }
-  return cuda_memcpy_async(d_block_table + first_block_id, h_bt + first_block_id,
-                           static_cast<size_t>(num_blocks) * sizeof(int32_t),
-                           MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
+  Status st = issue_coalesced_kv_copies(cp, partial_restores, /*cold_to_hot=*/true,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
+                                        compute_stream);
+  if (!st) return st;
+  return s->issue_block_table_patches(d_block_table, s->max_blocks, cp.h_bt, patches, dirty_min,
+                                      dirty_max, compute_stream);
 }
 
 Status kv_tier_archive_blocks_with_scales(KvTierManager& mgr,
@@ -687,60 +807,28 @@ Status kv_tier_archive_blocks_with_scales(KvTierManager& mgr,
     return Status::error("kv_tier_archive_blocks_with_scales: invalid gpu_id or qsa_layer_idx");
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  const size_t n = assigned_slots.size();
-  size_t i = 0;
-  while (i < n) {
-    const int32_t slot0 = assigned_slots[i];
-    if (slot0 < 0) {
-      ++i;
-      continue;
-    }
-    size_t run = 1;
-    while (i + run < n && assigned_slots[i + run] == slot0 + static_cast<int32_t>(run)) {
-      ++run;
-    }
-    const int32_t blk0 = first_block_id + static_cast<int32_t>(i);
-    const size_t cold_off = static_cast<size_t>(blk0) * s->block_bytes_per_tensor;
-    const size_t hot_off = static_cast<size_t>(slot0) * s->block_bytes_per_tensor;
-    const size_t nbytes = run * s->block_bytes_per_tensor;
-
-    if (d_hot_k_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k.host_ptr) + cold_off,
-                             static_cast<const uint8_t*>(d_hot_k_pool) + hot_off,
-                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-      if (!st) return st;
-    }
-    if (d_hot_v_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v.host_ptr) + cold_off,
-                             static_cast<const uint8_t*>(d_hot_v_pool) + hot_off,
-                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-      if (!st) return st;
-    }
-    if (s->scale_bytes_per_block > 0) {
-      const size_t sc_cold_off = static_cast<size_t>(blk0) * s->scale_bytes_per_block;
-      const size_t sc_hot_off = static_cast<size_t>(slot0) * s->scale_bytes_per_block;
-      const size_t sc_bytes = run * s->scale_bytes_per_block;
-      if (d_hot_k_scales && layer.cold_k_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k_scales.host_ptr) + sc_cold_off,
-                               static_cast<const uint8_t*>(d_hot_k_scales) + sc_hot_off,
-                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-        if (!st) return st;
-      }
-      if (d_hot_v_scales && layer.cold_v_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v_scales.host_ptr) + sc_cold_off,
-                               static_cast<const uint8_t*>(d_hot_v_scales) + sc_hot_off,
-                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-        if (!st) return st;
-      }
-    }
-    i += run;
+  ColdLayerPtrs cp{};
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
+    if (!st) return st;
+    cp = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]->cold_ptrs();
   }
-  return Status::ok();
+
+  std::vector<BlockTransfer> transfers;
+  transfers.reserve(assigned_slots.size());
+  for (size_t i = 0; i < assigned_slots.size(); ++i) {
+    const int32_t slot0 = assigned_slots[i];
+    const int32_t blk0 = first_block_id + static_cast<int32_t>(i);
+    if (blk0 >= 0 && blk0 < s->max_blocks && slot0 >= 0 && slot0 < s->hot_slots_per_layer) {
+      transfers.push_back({blk0, slot0});
+    }
+  }
+  return issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false, s->block_bytes_per_tensor,
+                                   s->scale_bytes_per_block, const_cast<void*>(d_hot_k_pool),
+                                   const_cast<void*>(d_hot_v_pool),
+                                   const_cast<void*>(d_hot_k_scales),
+                                   const_cast<void*>(d_hot_v_scales), copy_stream);
 }
 
 bool kv_tier_has_evictions(const KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx) {
@@ -749,9 +837,17 @@ bool kv_tier_has_evictions(const KvTierManager& mgr, int32_t gpu_id, int32_t qsa
   if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(s->mu);
   return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]
-             .evictions_this_seq > 0;
+             ->evictions_this_seq.load(std::memory_order_relaxed) > 0;
+}
+
+void kv_tier_record_hot_hit(KvTierManager& mgr, int32_t num_queries) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s) return;
+  const uint64_t q = static_cast<uint64_t>(std::max<int32_t>(1, num_queries));
+  const uint64_t lookups = q * static_cast<uint64_t>(s->model_cfg.qsa_top_k_blocks);
+  s->total_block_lookups.fetch_add(lookups, std::memory_order_relaxed);
+  s->hot_hits.fetch_add(lookups, std::memory_order_relaxed);
 }
 
 Status kv_tier_resolve_misses_with_scales(KvTierManager& mgr,
@@ -773,82 +869,92 @@ Status kv_tier_resolve_misses_with_scales(KvTierManager& mgr,
     return Status::error("KvTierManager::resolve_and_fetch_misses invalid gpu_id or qsa_layer_idx");
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
   const int32_t budget_blocks = s->model_cfg.qsa_top_k_blocks;
   if (num_misses <= 0 || !h_miss_block_ids || !s->is_tiered) {
-    s->total_block_lookups += static_cast<uint64_t>(budget_blocks);
-    s->hot_hits += static_cast<uint64_t>(budget_blocks);
+    s->total_block_lookups.fetch_add(static_cast<uint64_t>(budget_blocks),
+                                     std::memory_order_relaxed);
+    s->hot_hits.fetch_add(static_cast<uint64_t>(budget_blocks), std::memory_order_relaxed);
     return Status::ok();
   }
 
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
   const auto t0 = std::chrono::steady_clock::now();
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
-  const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
+  ColdLayerPtrs cp{};
+  std::vector<BlockTransfer> transfers;
+  std::vector<BlockTablePatch> patches;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_min;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_max;
+  dirty_min.fill(INT_MAX);
+  dirty_max.fill(-1);
+  transfers.reserve(static_cast<size_t>(num_misses));
+  patches.reserve(static_cast<size_t>(num_misses) * 2ULL);
 
-  // Touch all hot blocks selected by the current query FIRST so acquiring miss slots
-  // never displaces a hot block that qsa_sparse_decode_attn is about to attend to!
-  if (h_protected_blocks && num_protected > 0) {
-    for (int32_t i = 0; i < num_protected; ++i) {
-      const int32_t pb = h_protected_blocks[i];
-      if (pb >= 0 && pb < s->max_blocks) {
-        const int32_t pslot = layer.lru.block_to_slot[static_cast<size_t>(pb)];
-        if (pslot >= 0) layer.lru.touch(pslot);
-      }
-    }
-  }
-
-  uint64_t fetched_now = 0;
-  for (int32_t i = 0; i < num_misses; ++i) {
-    const int32_t logical_id = h_miss_block_ids[i];
-    if (logical_id < 0 || logical_id >= s->max_blocks) continue;
-
-    int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(logical_id)];
-    if (existing >= 0) {
-      layer.lru.touch(existing);
-      continue;
-    }
-
-    int32_t evicted_logical = -1;
-    const int32_t slot = layer.lru.acquire_slot(logical_id, evicted_logical);
-    h_bt[logical_id] = slot;
-    if (evicted_logical >= 0) {
-      h_bt[evicted_logical] = -1;
-      ++s->evictions;
-      ++layer.evictions_this_seq;
-      if (d_block_table) {
-        st = cuda_memcpy_async(d_block_table + evicted_logical, s->k_neg_one.host_ptr,
-                               sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
-                               copy_stream);
-        if (!st) return st;
-      }
-    }
-
-    st = s->copy_cold_block_to_hot(layer, logical_id, slot, d_hot_k_pool, d_hot_v_pool,
-                                   d_hot_k_scales, d_hot_v_scales, copy_stream);
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
     if (!st) return st;
 
-    if (d_block_table) {
-      st = cuda_memcpy_async(d_block_table + logical_id, slot_ids + slot, sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::PinnedHost, copy_stream);
-      if (!st) return st;
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    cp = layer.cold_ptrs();
+    auto* h_bt = cp.h_bt;
+
+    if (h_protected_blocks && num_protected > 0) {
+      for (int32_t i = 0; i < num_protected; ++i) {
+        const int32_t pb = h_protected_blocks[i];
+        if (pb >= 0 && pb < s->max_blocks) {
+          const int32_t pslot = layer.lru.block_to_slot[static_cast<size_t>(pb)];
+          if (pslot >= 0) layer.lru.touch(pslot);
+        }
+      }
     }
-    ++fetched_now;
+
+    for (int32_t i = 0; i < num_misses; ++i) {
+      const int32_t logical_id = h_miss_block_ids[i];
+      if (logical_id < 0 || logical_id >= s->max_blocks) continue;
+
+      int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(logical_id)];
+      if (existing >= 0) {
+        layer.lru.touch(existing);
+        continue;
+      }
+
+      int32_t evicted_logical = -1;
+      const int32_t slot = layer.lru.acquire_slot(logical_id, evicted_logical);
+      h_bt[logical_id] = slot;
+      patches.push_back({0, logical_id, slot});
+      dirty_min[0] = std::min(dirty_min[0], logical_id);
+      dirty_max[0] = std::max(dirty_max[0], logical_id);
+      if (evicted_logical >= 0) {
+        h_bt[evicted_logical] = -1;
+        patches.push_back({0, evicted_logical, -1});
+        dirty_min[0] = std::min(dirty_min[0], evicted_logical);
+        dirty_max[0] = std::max(dirty_max[0], evicted_logical);
+        s->evictions.fetch_add(1, std::memory_order_relaxed);
+        layer.evictions_this_seq.fetch_add(1, std::memory_order_relaxed);
+      }
+      transfers.push_back({logical_id, slot});
+    }
   }
 
-  const auto t1 = std::chrono::steady_clock::now();
-  const double fetch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+  Status st = issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/true,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
+                                        copy_stream);
+  if (!st) return st;
+  st = s->issue_block_table_patches(d_block_table, s->max_blocks, cp.h_bt, patches, dirty_min,
+                                    dirty_max, copy_stream);
+  if (!st) return st;
 
+  const auto t1 = std::chrono::steady_clock::now();
+  const uint64_t fetch_ns =
+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  const uint64_t fetched_now = static_cast<uint64_t>(transfers.size());
   const uint64_t step_total =
       std::max<uint64_t>(static_cast<uint64_t>(budget_blocks), fetched_now);
-  s->total_block_lookups += step_total;
-  s->hot_hits += (step_total - fetched_now);
-  s->cold_fetches += fetched_now;
+  s->total_block_lookups.fetch_add(step_total, std::memory_order_relaxed);
+  s->hot_hits.fetch_add(step_total - fetched_now, std::memory_order_relaxed);
+  s->cold_fetches.fetch_add(fetched_now, std::memory_order_relaxed);
   if (fetched_now > 0) {
-    s->total_miss_fetch_us += fetch_us;
+    s->total_miss_fetch_ns.fetch_add(fetch_ns, std::memory_order_relaxed);
   }
   return Status::ok();
 }
@@ -871,12 +977,12 @@ Status kv_tier_restore_from_block_table(KvTierManager& mgr,
 
   std::vector<int32_t> slots(static_cast<size_t>(num_blocks), -1);
   {
-    std::lock_guard<std::mutex> lock(s->mu);
-    Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
     if (!st) return st;
-    auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
     layer.lru.reset();
-    layer.evictions_this_seq = 0;
+    layer.evictions_this_seq.store(0, std::memory_order_relaxed);
     auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
     std::memset(h_bt, 0xFF, static_cast<size_t>(s->max_blocks) * sizeof(int32_t));
     for (int32_t b = 0; b < num_blocks && b < s->max_blocks; ++b) {
@@ -929,103 +1035,95 @@ Status kv_tier_prepare_write_slots_paged(KvTierManager& mgr,
     return Status::ok();
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
-  const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
   const int32_t stride = (max_blocks_per_slot > 0) ? max_blocks_per_slot : s->max_blocks;
-
-  struct PatchEntry {
-    int32_t slot_id;
-    int32_t logical_blk;
-    int32_t hot_slot;  // -1 for eviction
-  };
-  std::vector<PatchEntry> patches;
+  ColdLayerPtrs cp{};
+  std::vector<BlockTransfer> partial_restores;
+  std::vector<BlockTablePatch> patches;
   patches.reserve(static_cast<size_t>(num_refs) * 2ULL);
-  std::array<bool, RuntimeConfig::kMaxSupportedBatchSize> dirty_slots = {false, false, false, false};
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_min;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_max;
+  dirty_min.fill(INT_MAX);
+  dirty_max.fill(-1);
 
-  for (int32_t i = 0; i < num_refs; ++i) {
-    const auto& r = refs[i];
-    if (r.slot_id < 0 || r.slot_id >= s->max_slots || r.logical_blk < 0 ||
-        r.logical_blk >= stride || r.idx_phys_blk < 0 || r.idx_phys_blk >= s->max_blocks) {
-      return Status::error("kv_tier_prepare_write_slots_paged: block ref out of bounds");
-    }
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
+    if (!st) return st;
 
-    const int64_t flat_idx = static_cast<int64_t>(r.slot_id) * stride + r.logical_blk;
-    const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(r.idx_phys_blk)];
-    if (existing >= 0) {
-      layer.lru.touch(existing);
-      out_hot_slots[static_cast<size_t>(i)] = existing;
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    cp = layer.cold_ptrs();
+    auto* h_bt = cp.h_bt;
+
+    for (int32_t i = 0; i < num_refs; ++i) {
+      const auto& r = refs[i];
+      if (r.slot_id < 0 || r.slot_id >= s->max_slots || r.logical_blk < 0 ||
+          r.logical_blk >= stride || r.idx_phys_blk < 0 || r.idx_phys_blk >= s->max_blocks) {
+        return Status::error("kv_tier_prepare_write_slots_paged: block ref out of bounds");
+      }
+
+      const int64_t flat_idx = static_cast<int64_t>(r.slot_id) * stride + r.logical_blk;
+      const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(r.idx_phys_blk)];
+      if (existing >= 0) {
+        layer.lru.touch(existing);
+        out_hot_slots[static_cast<size_t>(i)] = existing;
+        layer.phys_owner_slot[static_cast<size_t>(r.idx_phys_blk)] = r.slot_id;
+        layer.phys_owner_logical[static_cast<size_t>(r.idx_phys_blk)] = r.logical_blk;
+        if (h_bt[flat_idx] != existing) {
+          h_bt[flat_idx] = existing;
+          patches.push_back({r.slot_id, r.logical_blk, existing});
+          dirty_min[static_cast<size_t>(r.slot_id)] =
+              std::min(dirty_min[static_cast<size_t>(r.slot_id)], r.logical_blk);
+          dirty_max[static_cast<size_t>(r.slot_id)] =
+              std::max(dirty_max[static_cast<size_t>(r.slot_id)], r.logical_blk);
+        }
+        continue;
+      }
+
+      int32_t evicted_phys = -1;
+      const int32_t hot_slot = layer.lru.acquire_slot(r.idx_phys_blk, evicted_phys);
+      out_hot_slots[static_cast<size_t>(i)] = hot_slot;
+      if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
+        const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
+        const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
+        if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
+          const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
+          h_bt[ev_flat] = -1;
+          patches.push_back({ev_s, ev_lb, -1});
+          dirty_min[static_cast<size_t>(ev_s)] =
+              std::min(dirty_min[static_cast<size_t>(ev_s)], ev_lb);
+          dirty_max[static_cast<size_t>(ev_s)] =
+              std::max(dirty_max[static_cast<size_t>(ev_s)], ev_lb);
+        }
+        layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
+        layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
+        s->evictions.fetch_add(1, std::memory_order_relaxed);
+        layer.evictions_this_seq.fetch_add(1, std::memory_order_relaxed);
+        out_any_evicted = true;
+      }
+
       layer.phys_owner_slot[static_cast<size_t>(r.idx_phys_blk)] = r.slot_id;
       layer.phys_owner_logical[static_cast<size_t>(r.idx_phys_blk)] = r.logical_blk;
-      if (h_bt[flat_idx] != existing) {
-        h_bt[flat_idx] = existing;
-        dirty_slots[static_cast<size_t>(r.slot_id)] = true;
-        patches.push_back({r.slot_id, r.logical_blk, existing});
+      h_bt[flat_idx] = hot_slot;
+      patches.push_back({r.slot_id, r.logical_blk, hot_slot});
+      dirty_min[static_cast<size_t>(r.slot_id)] =
+          std::min(dirty_min[static_cast<size_t>(r.slot_id)], r.logical_blk);
+      dirty_max[static_cast<size_t>(r.slot_id)] =
+          std::max(dirty_max[static_cast<size_t>(r.slot_id)], r.logical_blk);
+
+      if (r.is_partial && layer.evictions_this_seq.load(std::memory_order_relaxed) > 0) {
+        partial_restores.push_back({r.idx_phys_blk, hot_slot});
       }
-      continue;
-    }
-
-    int32_t evicted_phys = -1;
-    const int32_t hot_slot = layer.lru.acquire_slot(r.idx_phys_blk, evicted_phys);
-    out_hot_slots[static_cast<size_t>(i)] = hot_slot;
-    if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
-      const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
-      const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
-      if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
-        const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
-        h_bt[ev_flat] = -1;
-        dirty_slots[static_cast<size_t>(ev_s)] = true;
-        patches.push_back({ev_s, ev_lb, -1});
-      }
-      layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
-      layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
-      ++s->evictions;
-      ++layer.evictions_this_seq;
-      out_any_evicted = true;
-    }
-
-    layer.phys_owner_slot[static_cast<size_t>(r.idx_phys_blk)] = r.slot_id;
-    layer.phys_owner_logical[static_cast<size_t>(r.idx_phys_blk)] = r.logical_blk;
-    h_bt[flat_idx] = hot_slot;
-    dirty_slots[static_cast<size_t>(r.slot_id)] = true;
-    patches.push_back({r.slot_id, r.logical_blk, hot_slot});
-
-    // If appending into an already-started partial block previously evicted to cold RAM,
-    // restore its earlier tokens & scales before qsa_kv_append writes the new token!
-    if (r.is_partial && layer.evictions_this_seq > 0) {
-      st = s->copy_cold_block_to_hot(layer, r.idx_phys_blk, hot_slot, d_hot_k_pool, d_hot_v_pool,
-                                     d_hot_k_scales, d_hot_v_scales, compute_stream);
-      if (!st) return st;
     }
   }
 
-  if (patches.empty() || !d_all_block_tables) return Status::ok();
-
-  if (patches.size() <= 48) {
-    for (const auto& p : patches) {
-      const int64_t off = static_cast<int64_t>(p.slot_id) * stride + p.logical_blk;
-      const void* src_val = (p.hot_slot < 0) ? s->k_neg_one.host_ptr : (slot_ids + p.hot_slot);
-      st = cuda_memcpy_async(d_all_block_tables + off, src_val, sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
-      if (!st) return st;
-    }
-    return Status::ok();
-  }
-
-  // Bulk path (e.g. large chunked prefill): sync full shadow row for each dirty slot (race-free pinned h_bt!).
-  for (int32_t sl = 0; sl < s->max_slots; ++sl) {
-    if (!dirty_slots[static_cast<size_t>(sl)]) continue;
-    const int64_t row_off = static_cast<int64_t>(sl) * stride;
-    st = cuda_memcpy_async(d_all_block_tables + row_off, h_bt + row_off,
-                           static_cast<size_t>(stride) * sizeof(int32_t),
-                           MemorySpace::Device, MemorySpace::PinnedHost, compute_stream);
-    if (!st) return st;
-  }
-  return Status::ok();
+  // Issue ALL CUDA copies strictly OUTSIDE gpu_mu!
+  Status st = issue_coalesced_kv_copies(cp, partial_restores, /*cold_to_hot=*/true,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
+                                        compute_stream);
+  if (!st) return st;
+  return s->issue_block_table_patches(d_all_block_tables, stride, cp.h_bt, patches, dirty_min,
+                                      dirty_max, compute_stream);
 }
 
 Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
@@ -1047,60 +1145,28 @@ Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
     return Status::error("kv_tier_archive_blocks_paged: invalid gpu_id or qsa_layer_idx");
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  int32_t i = 0;
-  while (i < num_blocks) {
-    const int32_t phys0 = idx_phys_blks[i];
-    const int32_t slot0 = hot_slots[i];
-    if (phys0 < 0 || phys0 >= s->max_blocks || slot0 < 0 || slot0 >= s->hot_slots_per_layer) {
-      ++i;
-      continue;
-    }
-    int32_t run = 1;
-    while (i + run < num_blocks && idx_phys_blks[i + run] == phys0 + run &&
-           hot_slots[i + run] == slot0 + run) {
-      ++run;
-    }
-    const size_t cold_off = static_cast<size_t>(phys0) * s->block_bytes_per_tensor;
-    const size_t hot_off = static_cast<size_t>(slot0) * s->block_bytes_per_tensor;
-    const size_t nbytes = static_cast<size_t>(run) * s->block_bytes_per_tensor;
-
-    if (d_hot_k_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k.host_ptr) + cold_off,
-                             static_cast<const uint8_t*>(d_hot_k_pool) + hot_off,
-                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-      if (!st) return st;
-    }
-    if (d_hot_v_pool) {
-      st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v.host_ptr) + cold_off,
-                             static_cast<const uint8_t*>(d_hot_v_pool) + hot_off,
-                             nbytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-      if (!st) return st;
-    }
-    if (s->scale_bytes_per_block > 0) {
-      const size_t sc_cold_off = static_cast<size_t>(phys0) * s->scale_bytes_per_block;
-      const size_t sc_hot_off = static_cast<size_t>(slot0) * s->scale_bytes_per_block;
-      const size_t sc_bytes = static_cast<size_t>(run) * s->scale_bytes_per_block;
-      if (d_hot_k_scales && layer.cold_k_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_k_scales.host_ptr) + sc_cold_off,
-                               static_cast<const uint8_t*>(d_hot_k_scales) + sc_hot_off,
-                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-        if (!st) return st;
-      }
-      if (d_hot_v_scales && layer.cold_v_scales.host_ptr) {
-        st = cuda_memcpy_async(static_cast<uint8_t*>(layer.cold_v_scales.host_ptr) + sc_cold_off,
-                               static_cast<const uint8_t*>(d_hot_v_scales) + sc_hot_off,
-                               sc_bytes, MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
-        if (!st) return st;
-      }
-    }
-    i += run;
+  ColdLayerPtrs cp{};
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
+    if (!st) return st;
+    cp = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]->cold_ptrs();
   }
-  return Status::ok();
+
+  std::vector<BlockTransfer> transfers;
+  transfers.reserve(static_cast<size_t>(num_blocks));
+  for (int32_t i = 0; i < num_blocks; ++i) {
+    const int32_t p = idx_phys_blks[i];
+    const int32_t h = hot_slots[i];
+    if (p >= 0 && p < s->max_blocks && h >= 0 && h < s->hot_slots_per_layer) {
+      transfers.push_back({p, h});
+    }
+  }
+  return issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false, s->block_bytes_per_tensor,
+                                   s->scale_bytes_per_block, const_cast<void*>(d_hot_k_pool),
+                                   const_cast<void*>(d_hot_v_pool),
+                                   const_cast<void*>(d_hot_k_scales),
+                                   const_cast<void*>(d_hot_v_scales), copy_stream);
 }
 
 Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
@@ -1116,112 +1182,132 @@ Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
                                     void* d_hot_v_pool,
                                     void* d_hot_k_scales,
                                     void* d_hot_v_scales,
-                                    void* copy_stream) {
+                                    void* copy_stream,
+                                    int32_t num_queries) {
   KvTierState* s = lookup_state(mgr);
   if (!s) return Status::error("kv_tier_resolve_misses_paged: KvTierManager not initialized");
   if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
     return Status::error("kv_tier_resolve_misses_paged: invalid gpu_id or qsa_layer_idx");
   }
 
-  std::lock_guard<std::mutex> lock(s->mu);
   const int32_t budget_blocks = s->model_cfg.qsa_top_k_blocks;
+  const uint64_t q_cnt = static_cast<uint64_t>(std::max<int32_t>(1, num_queries));
   if (num_misses <= 0 || !misses || !s->is_tiered) {
-    s->total_block_lookups += static_cast<uint64_t>(budget_blocks);
-    s->hot_hits += static_cast<uint64_t>(budget_blocks);
+    const uint64_t lookups = q_cnt * static_cast<uint64_t>(budget_blocks);
+    s->total_block_lookups.fetch_add(lookups, std::memory_order_relaxed);
+    s->hot_hits.fetch_add(lookups, std::memory_order_relaxed);
     return Status::ok();
   }
 
-  Status st = s->ensure_cold_allocated(gpu_id, qsa_layer_idx);
-  if (!st) return st;
-
   const auto t0 = std::chrono::steady_clock::now();
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
-  auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
-  const auto* slot_ids = static_cast<const int32_t*>(s->k_slot_ids.host_ptr);
   const int32_t stride = (max_blocks_per_slot > 0) ? max_blocks_per_slot : s->max_blocks;
+  ColdLayerPtrs cp{};
+  std::vector<BlockTransfer> transfers;
+  std::vector<BlockTablePatch> patches;
+  transfers.reserve(static_cast<size_t>(num_misses));
+  patches.reserve(static_cast<size_t>(num_misses) * 2ULL);
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_min;
+  std::array<int32_t, RuntimeConfig::kMaxSupportedBatchSize> dirty_max;
+  dirty_min.fill(INT_MAX);
+  dirty_max.fill(-1);
 
-  // Pin/touch ALL active slots' protected blocks FIRST so resolving one slot's cold miss
-  // NEVER evicts any active slot's hot blocks needed in the same attention step!
-  if (h_protected_idx_phys && num_protected > 0) {
-    for (int32_t i = 0; i < num_protected; ++i) {
-      const int32_t pid = h_protected_idx_phys[i];
-      if (pid >= 0 && pid < s->max_blocks) {
-        const int32_t pslot = layer.lru.block_to_slot[static_cast<size_t>(pid)];
-        if (pslot >= 0) layer.lru.touch(pslot);
-      }
-    }
-  }
-
-  uint64_t fetched_now = 0;
-  for (int32_t i = 0; i < num_misses; ++i) {
-    const auto& m = misses[i];
-    if (m.slot_id < 0 || m.slot_id >= s->max_slots || m.logical_blk < 0 ||
-        m.logical_blk >= stride || m.idx_phys_blk < 0 || m.idx_phys_blk >= s->max_blocks) {
-      continue;
-    }
-
-    const int64_t flat_idx = static_cast<int64_t>(m.slot_id) * stride + m.logical_blk;
-    const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(m.idx_phys_blk)];
-    if (existing >= 0) {
-      layer.lru.touch(existing);
-      if (h_bt[flat_idx] != existing) {
-        h_bt[flat_idx] = existing;
-        if (d_all_block_tables) {
-          st = cuda_memcpy_async(d_all_block_tables + flat_idx, slot_ids + existing,
-                                 sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
-                                 copy_stream);
-          if (!st) return st;
-        }
-      }
-      continue;
-    }
-
-    int32_t evicted_phys = -1;
-    const int32_t hot_slot = layer.lru.acquire_slot(m.idx_phys_blk, evicted_phys);
-    if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
-      const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
-      const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
-      if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
-        const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
-        h_bt[ev_flat] = -1;
-        if (d_all_block_tables) {
-          st = cuda_memcpy_async(d_all_block_tables + ev_flat, s->k_neg_one.host_ptr,
-                                 sizeof(int32_t), MemorySpace::Device, MemorySpace::PinnedHost,
-                                 copy_stream);
-          if (!st) return st;
-        }
-      }
-      layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
-      layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
-      ++s->evictions;
-      ++layer.evictions_this_seq;
-    }
-
-    layer.phys_owner_slot[static_cast<size_t>(m.idx_phys_blk)] = m.slot_id;
-    layer.phys_owner_logical[static_cast<size_t>(m.idx_phys_blk)] = m.logical_blk;
-    h_bt[flat_idx] = hot_slot;
-
-    st = s->copy_cold_block_to_hot(layer, m.idx_phys_blk, hot_slot, d_hot_k_pool, d_hot_v_pool,
-                                   d_hot_k_scales, d_hot_v_scales, copy_stream);
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    Status st = s->ensure_cold_allocated_locked(gpu_id, qsa_layer_idx);
     if (!st) return st;
 
-    if (d_all_block_tables) {
-      st = cuda_memcpy_async(d_all_block_tables + flat_idx, slot_ids + hot_slot, sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::PinnedHost, copy_stream);
-      if (!st) return st;
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    cp = layer.cold_ptrs();
+    auto* h_bt = cp.h_bt;
+
+    // Pin/touch ALL active slots' protected blocks FIRST so resolving one slot's cold miss
+    // NEVER evicts any active slot's hot blocks needed in the same attention step!
+    if (h_protected_idx_phys && num_protected > 0) {
+      for (int32_t i = 0; i < num_protected; ++i) {
+        const int32_t pid = h_protected_idx_phys[i];
+        if (pid >= 0 && pid < s->max_blocks) {
+          const int32_t pslot = layer.lru.block_to_slot[static_cast<size_t>(pid)];
+          if (pslot >= 0) layer.lru.touch(pslot);
+        }
+      }
     }
-    ++fetched_now;
+
+    for (int32_t i = 0; i < num_misses; ++i) {
+      const auto& m = misses[i];
+      if (m.slot_id < 0 || m.slot_id >= s->max_slots || m.logical_blk < 0 ||
+          m.logical_blk >= stride || m.idx_phys_blk < 0 || m.idx_phys_blk >= s->max_blocks) {
+        continue;
+      }
+
+      const int64_t flat_idx = static_cast<int64_t>(m.slot_id) * stride + m.logical_blk;
+      const int32_t existing = layer.lru.block_to_slot[static_cast<size_t>(m.idx_phys_blk)];
+      if (existing >= 0) {
+        layer.lru.touch(existing);
+        if (h_bt[flat_idx] != existing) {
+          h_bt[flat_idx] = existing;
+          patches.push_back({m.slot_id, m.logical_blk, existing});
+          dirty_min[static_cast<size_t>(m.slot_id)] =
+              std::min(dirty_min[static_cast<size_t>(m.slot_id)], m.logical_blk);
+          dirty_max[static_cast<size_t>(m.slot_id)] =
+              std::max(dirty_max[static_cast<size_t>(m.slot_id)], m.logical_blk);
+        }
+        continue;
+      }
+
+      int32_t evicted_phys = -1;
+      const int32_t hot_slot = layer.lru.acquire_slot(m.idx_phys_blk, evicted_phys);
+      if (evicted_phys >= 0 && evicted_phys < s->max_blocks) {
+        const int32_t ev_s = layer.phys_owner_slot[static_cast<size_t>(evicted_phys)];
+        const int32_t ev_lb = layer.phys_owner_logical[static_cast<size_t>(evicted_phys)];
+        if (ev_s >= 0 && ev_s < s->max_slots && ev_lb >= 0 && ev_lb < stride) {
+          const int64_t ev_flat = static_cast<int64_t>(ev_s) * stride + ev_lb;
+          h_bt[ev_flat] = -1;
+          patches.push_back({ev_s, ev_lb, -1});
+          dirty_min[static_cast<size_t>(ev_s)] =
+              std::min(dirty_min[static_cast<size_t>(ev_s)], ev_lb);
+          dirty_max[static_cast<size_t>(ev_s)] =
+              std::max(dirty_max[static_cast<size_t>(ev_s)], ev_lb);
+        }
+        layer.phys_owner_slot[static_cast<size_t>(evicted_phys)] = -1;
+        layer.phys_owner_logical[static_cast<size_t>(evicted_phys)] = -1;
+        s->evictions.fetch_add(1, std::memory_order_relaxed);
+        layer.evictions_this_seq.fetch_add(1, std::memory_order_relaxed);
+      }
+
+      layer.phys_owner_slot[static_cast<size_t>(m.idx_phys_blk)] = m.slot_id;
+      layer.phys_owner_logical[static_cast<size_t>(m.idx_phys_blk)] = m.logical_blk;
+      h_bt[flat_idx] = hot_slot;
+      patches.push_back({m.slot_id, m.logical_blk, hot_slot});
+      dirty_min[static_cast<size_t>(m.slot_id)] =
+          std::min(dirty_min[static_cast<size_t>(m.slot_id)], m.logical_blk);
+      dirty_max[static_cast<size_t>(m.slot_id)] =
+          std::max(dirty_max[static_cast<size_t>(m.slot_id)], m.logical_blk);
+
+      transfers.push_back({m.idx_phys_blk, hot_slot});
+    }
   }
 
+  // Issue ALL coalesced K/V/scale H2D + bulk dirty-slice block-table DMA strictly OUTSIDE gpu_mu!
+  Status st = issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/true,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
+                                        copy_stream);
+  if (!st) return st;
+  st = s->issue_block_table_patches(d_all_block_tables, stride, cp.h_bt, patches, dirty_min,
+                                    dirty_max, copy_stream);
+  if (!st) return st;
+
   const auto t1 = std::chrono::steady_clock::now();
-  const double fetch_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+  const uint64_t fetch_ns =
+      static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+  const uint64_t fetched_now = static_cast<uint64_t>(transfers.size());
   const uint64_t step_total =
-      std::max<uint64_t>(static_cast<uint64_t>(budget_blocks), fetched_now);
-  s->total_block_lookups += step_total;
-  s->hot_hits += (step_total - fetched_now);
-  s->cold_fetches += fetched_now;
+      std::max<uint64_t>(q_cnt * static_cast<uint64_t>(budget_blocks), fetched_now);
+  s->total_block_lookups.fetch_add(step_total, std::memory_order_relaxed);
+  s->hot_hits.fetch_add(step_total - fetched_now, std::memory_order_relaxed);
+  s->cold_fetches.fetch_add(fetched_now, std::memory_order_relaxed);
   if (fetched_now > 0) {
-    s->total_miss_fetch_us += fetch_us;
+    s->total_miss_fetch_ns.fetch_add(fetch_ns, std::memory_order_relaxed);
   }
   return Status::ok();
 }
@@ -1235,8 +1321,8 @@ void kv_tier_release_phys_blocks(KvTierManager& mgr,
   if (!s || !s->is_tiered || !idx_phys_blks || num_blocks <= 0) return;
   if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) return;
 
-  std::lock_guard<std::mutex> lock(s->mu);
-  auto& layer = s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+  auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
   auto* h_bt = static_cast<int32_t*>(layer.h_block_table.host_ptr);
 
   for (int32_t i = 0; i < num_blocks; ++i) {
@@ -1252,7 +1338,7 @@ void kv_tier_release_phys_blocks(KvTierManager& mgr,
     layer.lru.release_block(pid);
   }
   if (layer.lru.is_empty()) {
-    layer.evictions_this_seq = 0;
+    layer.evictions_this_seq.store(0, std::memory_order_relaxed);
   }
 }
 
@@ -1266,9 +1352,9 @@ int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
   }
   if (idx_phys_blk < 0 || idx_phys_blk >= s->max_blocks) return -1;
   if (!s->is_tiered) return idx_phys_blk;
-  std::lock_guard<std::mutex> lock(s->mu);
+  std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
   return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]
-      .lru.block_to_slot[static_cast<size_t>(idx_phys_blk)];
+      ->lru.block_to_slot[static_cast<size_t>(idx_phys_blk)];
 }
 
 }  // namespace ait::host

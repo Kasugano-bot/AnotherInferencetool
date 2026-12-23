@@ -74,6 +74,10 @@ Status quant_bf16_to_fp8_e4m3(const TensorView&, TensorView&, TensorView&, int32
 Status quant_bf16_to_fp4_qat(const TensorView&, TensorView&, TensorView&, int32_t, void*) {
   return Status::error("CUDA disabled");
 }
+Status apply_sampling_penalties(TensorView&, const int32_t*, const int32_t*, int32_t,
+                                float, float, float, void*) {
+  return Status::error("CUDA disabled");
+}
 Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }

@@ -140,7 +140,11 @@ Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
                                     void* d_hot_v_pool,
                                     void* d_hot_k_scales,
                                     void* d_hot_v_scales,
-                                    void* copy_stream);
+                                    void* copy_stream,
+                                    int32_t num_queries = 1);
+
+// Lock-free fast-path stats update when num_misses == 0 (avoids any mutex acquisition!).
+void kv_tier_record_hot_hit(KvTierManager& mgr, int32_t num_queries = 1);
 
 // Reclaim hot GPU slots owned by a completed/cancelled conversation's `idx_phys_blks`.
 // Resets `evictions_this_seq = 0` automatically when all hot slots become free.

@@ -720,10 +720,81 @@ void test_kv_tier_manager_multislot() {
   }
   CHECK(!ait::host::kv_tier_has_evictions(mgr, 0, 0));
 
+  // Verify bulk dirty-slice block-table DMA (>16 patches) + coalesced H2D + dual-GPU lock-free concurrency!
+  {
+    ait::DeviceArena gpu1_arena;
+    ait::CudaStream stream1;
+    int dev_cnt = 0;
+    const bool has_gpu1 =
+        (ait::cuda_get_device_count(dev_cnt).is_ok() && dev_cnt >= 2 &&
+         gpu1_arena.init(1, 4ULL * 1024 * 1024).is_ok() && stream1.create(1, false).is_ok());
+
+    auto run_gpu_stress = [&](int gpu_id, void* bt_dev, void* hk, void* hv, void* hks, void* hvs,
+                              void* strm) {
+      std::vector<ait::host::KvPagedBlockRef> wrefs;
+      std::vector<int32_t> phys_ids;
+      for (int32_t lb = 0; lb < 48; ++lb) {
+        wrefs.push_back({0, lb, lb, false});
+        phys_ids.push_back(lb);
+      }
+      std::vector<int32_t> hslots;
+      bool ev = false;
+      CHECK(ait::host::kv_tier_prepare_write_slots_paged(
+                mgr, gpu_id, 2, wrefs.data(), static_cast<int32_t>(wrefs.size()),
+                static_cast<int32_t*>(bt_dev), kMaxBlocks, hk, hv, hks, hvs, strm, hslots, ev)
+                .is_ok());
+      CHECK(ev);
+      CHECK(ait::host::kv_tier_archive_blocks_paged(
+                mgr, gpu_id, 2, phys_ids.data(), hslots.data(),
+                static_cast<int32_t>(phys_ids.size()), hk, hv, hks, hvs, strm)
+                .is_ok());
+      // Trigger >16 cold misses in one call (exercises bulk dirty-slice DMA + coalesced copy!)
+      std::vector<ait::host::KvPagedBlockRef> mrefs;
+      for (int32_t lb = 0; lb < 20; ++lb) {
+        if (ait::host::kv_tier_get_hot_slot(mgr, gpu_id, 2, lb) < 0) {
+          mrefs.push_back({0, lb, lb, false});
+        }
+      }
+      if (!mrefs.empty()) {
+        CHECK(ait::host::kv_tier_resolve_misses_paged(
+                  mgr, gpu_id, 2, mrefs.data(), static_cast<int32_t>(mrefs.size()), nullptr, 0,
+                  static_cast<int32_t*>(bt_dev), kMaxBlocks, hk, hv, hks, hvs, strm, 4)
+                  .is_ok());
+      }
+      ait::host::kv_tier_record_hot_hit(mgr, 4);
+    };
+
+    if (has_gpu1) {
+      void* d_bt1 = gpu1_arena.alloc(static_cast<size_t>(kMaxSlots * kMaxBlocks) * sizeof(int32_t), 256);
+      void* d_k1 = gpu1_arena.alloc(static_cast<size_t>(kHotSlots) * 1024, 256);
+      void* d_v1 = gpu1_arena.alloc(static_cast<size_t>(kHotSlots) * 1024, 256);
+      void* d_ks1 = gpu1_arena.alloc(static_cast<size_t>(kHotSlots) * 8, 256);
+      void* d_vs1 = gpu1_arena.alloc(static_cast<size_t>(kHotSlots) * 8, 256);
+      std::thread t0([&]() {
+        ait::cuda_set_device(0);
+        run_gpu_stress(0, d_all_bt, d_hot_k, d_hot_v, d_hot_ks, d_hot_vs, stream.native_handle());
+        CHECK(stream.synchronize().is_ok());
+      });
+      std::thread t1([&]() {
+        ait::cuda_set_device(1);
+        run_gpu_stress(1, d_bt1, d_k1, d_v1, d_ks1, d_vs1, stream1.native_handle());
+        CHECK(stream1.synchronize().is_ok());
+      });
+      t0.join();
+      t1.join();
+      ait::cuda_set_device(0);
+      stream1.destroy();
+      gpu1_arena.release();
+    } else {
+      run_gpu_stress(0, d_all_bt, d_hot_k, d_hot_v, d_hot_ks, d_hot_vs, stream.native_handle());
+      CHECK(stream.synchronize().is_ok());
+    }
+  }
+
   mgr.shutdown();
   stream.destroy();
   gpu_arena.release();
-  std::cout << "[PASS] KvTierManager multi-slot paged (4 slots + cross-slot protection + release)\n";
+  std::cout << "[PASS] KvTierManager multi-slot paged (4 slots + cross-slot protection + dual-GPU lock-free bulk DMA)\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -975,7 +1046,103 @@ void test_tokenizer_and_stream_parser() {
   CHECK(ait::parse_json(streamed_tcs[0].arguments_json, parsed_args, err));
   CHECK(parsed_args.find("city")->as_string() == "Tokyo");
   CHECK(parsed_args.find("days")->as_int() == 3);
-  std::cout << "[PASS] Qwen4Tokenizer (anti-injection + ChatEncoder) & Qwen4StreamParser\n";
+
+  // Regression: all 10 Codex/DSH reasoning_effort aliases encode cleanly
+  for (const char* eff : {"off", "none", "disabled", "minimal", "low", "medium", "high", "xhigh",
+                          "max", "ultra", "persistent"}) {
+    ait::host::ChatEncodingOptions eopt;
+    eopt.add_generation_prompt = true;
+    eopt.reasoning_effort = eff;
+    std::vector<int32_t> eids;
+    bool epre = false;
+    CHECK(tok.encode_chat(msgs, nullptr, eopt, nullptr, eids, epre).is_ok());
+    const bool expect_off =
+        (std::string(eff) == "off" || std::string(eff) == "none" || std::string(eff) == "disabled");
+    CHECK(epre == !expect_off);
+  }
+
+  // Regression (Strata #9245): <|endoftext|> (248044) inside <think> MUST NOT terminate turn early!
+  {
+    ait::host::Qwen4StreamParser p2(tok, true, nullptr);
+    std::vector<int32_t> s2;
+    auto push_seg = [&](const std::string& t, bool sp) {
+      auto v = tok.tokenize_segment(t, sp);
+      s2.insert(s2.end(), v.begin(), v.end());
+    };
+    push_seg("part1 ", false);
+    s2.push_back(ait::host::Qwen4Tokenizer::kEosEndoftext);
+    push_seg("part2", false);
+    push_seg("</think>", true);
+    push_seg("final answer", false);
+    push_seg("<|im_end|>", true);
+    std::string r2, c2;
+    for (int32_t id : s2) {
+      auto d = p2.push_token(id);
+      r2 += d.reasoning_delta;
+      c2 += d.content_delta;
+    }
+    CHECK(r2 == "part1 part2");
+    CHECK(c2 == "final answer");
+  }
+
+  // Regression (Strata #8057 / #7132 / encoding_qwen4.py):
+  //   - early tool_call_starts announcement, JSON fallback, truncated finish() recovery,
+  //   - unique call_q4_* IDs across calls, and _reorder_tool_results() by tool_call_id!
+  {
+    ait::JsonValue schema_tools = ait::JsonValue::array();
+    ait::JsonValue st_obj;
+    std::string serr;
+    CHECK(ait::parse_json(
+        R"({"type":"function","function":{"name":"edit","parameters":{"type":"object","properties":{"code":{"anyOf":[{"type":"string"},{"type":"null"}]},"line":{"type":"integer"}}}}})",
+        st_obj, serr));
+    schema_tools.push_back(std::move(st_obj));
+
+    ait::host::Qwen4StreamParser p3(tok, false, &schema_tools);
+    auto v_open = tok.tokenize_segment("<tool_call>\n", true);
+    auto v_body = tok.tokenize_segment(
+        "<function=edit>\n<parameter=code>\n12345\n</parameter>\n<parameter=line>\n7", false);
+    bool saw_early_start = false;
+    std::string early_id;
+    for (int32_t id : v_open) p3.push_token(id);
+    for (int32_t id : v_body) {
+      auto d = p3.push_token(id);
+      if (!d.tool_call_starts.empty()) {
+        saw_early_start = true;
+        early_id = d.tool_call_starts[0].id;
+        CHECK(d.tool_call_starts[0].name == "edit");
+      }
+    }
+    CHECK(saw_early_start);
+    // Truncated mid-tool-call (no </parameter>, no </function>, no </tool_call>) -> finish() recovers it!
+    auto fin = p3.finish();
+    CHECK(fin.tool_calls.size() == 1);
+    CHECK(fin.tool_calls[0].id == early_id);
+    CHECK(fin.tool_calls[0].id != streamed_tcs[0].id);
+    ait::JsonValue fa;
+    CHECK(ait::parse_json(fin.tool_calls[0].arguments_json, fa, serr));
+    CHECK(fa.find("code")->is_string() && fa.find("code")->as_string() == "12345");
+    CHECK(fa.find("line")->is_number() && fa.find("line")->as_int() == 7);
+
+    // Out-of-order parallel tool results reordered to match assistant.tool_calls[] + arg key order preserved!
+    ait::JsonValue reorder_msgs;
+    CHECK(ait::parse_json(
+        R"([{"role":"user","content":"run"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"z\":\"first\",\"a\":\"second\"}"}},{"id":"c2","type":"function","function":{"name":"g","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c2","content":"RES_TWO"},{"role":"tool","tool_call_id":"c1","content":"RES_ONE"}])",
+        reorder_msgs, serr));
+    ait::host::ChatEncodingOptions ropt;
+    ropt.add_generation_prompt = false;
+    ropt.reasoning_effort = "off";
+    std::vector<int32_t> rids;
+    bool rpre = false;
+    CHECK(tok.encode_chat(reorder_msgs, nullptr, ropt, nullptr, rids, rpre).is_ok());
+    const std::string rendered = tok.decode(rids, false);
+    const size_t pos_one = rendered.find("RES_ONE");
+    const size_t pos_two = rendered.find("RES_TWO");
+    CHECK(pos_one != std::string::npos && pos_two != std::string::npos && pos_one < pos_two);
+    const size_t pos_z = rendered.find("<parameter=z>");
+    const size_t pos_a = rendered.find("<parameter=a>");
+    CHECK(pos_z != std::string::npos && pos_a != std::string::npos && pos_z < pos_a);
+  }
+  std::cout << "[PASS] Qwen4Tokenizer (anti-injection + 10 efforts + 248044 guard + tool reorder + recovery)\n";
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,7 +1191,7 @@ void test_telemetry_and_http_server() {
   ait::RuntimeConfig cfg;
   cfg.host = "127.0.0.1";
   cfg.port = static_cast<uint16_t>(18080 + (::getpid() % 1000));
-  cfg.max_context = 64;
+  cfg.max_context = 256;
   cfg.telemetry_interval_ms = 100;
   const std::string static_dir = "/tmp/ait_test_webui_" + std::to_string(::getpid());
   std::filesystem::remove_all(static_dir);
@@ -1085,6 +1252,7 @@ void test_telemetry_and_http_server() {
     CHECK(inf && inf->contains("aggregate_decode_tps") && inf->contains("per_slot_decode_tps"));
     CHECK(j.find("gpus")->as_array().size() == 2);
     CHECK(j.find("gpus")->as_array()[0].contains("pstate"));
+    CHECK(j.find("gpus")->as_array()[0].contains("pcie_max_gen"));
     CHECK(j.find("host")->contains("cpu_threads_util_pct"));
     CHECK(j.find("host")->contains("nvme_temp_c"));
   }
@@ -1144,7 +1312,7 @@ void test_telemetry_and_http_server() {
   // 8. POST /v1/chat/completions context length guard (`prompt_tokens >= max_context`) -> HTTP 400!
   {
     std::string long_msg;
-    for (int i = 0; i < 120; ++i) long_msg += "overflowword" + std::to_string(i) + " ";
+    for (int i = 0; i < 320; ++i) long_msg += "overflowword" + std::to_string(i) + " ";
     for (bool stream_flag : {false, true}) {
       ait::JsonValue body = ait::JsonValue::object();
       body["model"] = "Qwen/Qwen4-35B-A3B";
@@ -1285,6 +1453,62 @@ void test_telemetry_and_http_server() {
     CHECK(chat_concurrent_ok.load() == 4);
     CHECK(json_ok.load() == 4);
     CHECK(sse_ok.load() == kNumSse);
+  }
+
+  // 11. Emergency /api/requests + /api/requests/cancel-all + Protocol Hardening
+  //     (chunked transfer-encoding, Expect: 100-continue, max_completion_tokens, bad model/base64,
+  //      /v1/responses Codex API, and /v1/messages?beta=true Anthropic API!)
+  {
+    // GET /api/requests & POST /api/requests/cancel-all
+    std::string r_reqs =
+        http_get_local(cfg.port, "GET /api/requests HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(r_reqs.find("200 OK") != std::string::npos);
+    CHECK(r_reqs.find("\"active_requests\":0") != std::string::npos);
+
+    std::string r_cancel = http_get_local(
+        cfg.port, "POST /api/requests/cancel-all HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+    CHECK(r_cancel.find("200 OK") != std::string::npos);
+    CHECK(r_cancel.find("\"cancelled_total\":0") != std::string::npos);
+
+    // Transfer-Encoding: chunked + Expect: 100-continue + max_completion_tokens
+    const std::string cbody = R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":16,"reasoning_effort":"medium"})";
+    std::ostringstream hex_ss;
+    hex_ss << std::hex << cbody.size();
+    const std::string chunked_req =
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+        "Content-Type: application/json\r\nExpect: 100-continue\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n" +
+        hex_ss.str() + "\r\n" + cbody + "\r\n0\r\n\r\n";
+    std::string r_ch = http_get_local(cfg.port, chunked_req);
+    CHECK(r_ch.find("100 Continue") != std::string::npos);
+    CHECK(r_ch.find("503 Service Unavailable") != std::string::npos);
+
+    // Validation errors: empty messages -> 400, max_tokens <= 0 -> 400, bogus model -> 404,
+    // corrupted base64 image -> 400, local file image_url -> 400
+    auto post_json = [&](const std::string& path, const std::string& b) {
+      return http_get_local(
+          cfg.port, "POST " + path + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                    "Content-Length: " + std::to_string(b.size()) + "\r\n\r\n" + b);
+    };
+    CHECK(post_json("/v1/chat/completions", R"({"messages":[]})").find("400 Bad Request") != std::string::npos);
+    CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}],"max_tokens":0})").find("400 Bad Request") != std::string::npos);
+    CHECK(post_json("/v1/chat/completions", R"({"model":"nonexistent-model-xyz","messages":[{"role":"user","content":"hi"}]})").find("404 Not Found") != std::string::npos);
+    CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,!!!NOT_BASE64!!!"}}]}]})").find("400 Bad Request") != std::string::npos);
+    CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/etc/passwd"}}]}]})").find("400 Bad Request") != std::string::npos);
+
+    // POST /v1/responses (Codex 0.178.0 wire format: instructions + input + namespace/web_search + persistent effort)
+    const std::string codex_body =
+        R"({"model":"Qwen/Qwen4-35B-A3B","instructions":"Be concise","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}],"tools":[{"type":"web_search"},{"type":"namespace","name":"shell","tools":[{"type":"function","name":"exec_command","parameters":{"type":"object","properties":{"cmd":{"type":"string"}}}}]}],"reasoning":{"effort":"persistent"},"stream":true})";
+    CHECK(post_json("/v1/responses", codex_body).find("503 Service Unavailable") != std::string::npos);
+
+    // POST /v1/messages?beta=true (Claude Code wire format + HTTP 413 on context overflow!)
+    const std::string anth_ok =
+        R"({"model":"Qwen/Qwen4-35B-A3B","system":"sys","messages":[{"role":"user","content":[{"type":"text","text":"hi"}]}],"max_tokens":16})";
+    CHECK(post_json("/v1/messages?beta=true", anth_ok).find("503 Service Unavailable") != std::string::npos);
+    std::string long_anth = R"({"model":"Qwen/Qwen4-35B-A3B","messages":[{"role":"user","content":")";
+    for (int i = 0; i < 320; ++i) long_anth += "overflow" + std::to_string(i) + " ";
+    long_anth += R"("}],"max_tokens":8})";
+    CHECK(post_json("/v1/messages?beta=true", long_anth).find("413 Payload Too Large") != std::string::npos);
   }
 
   // Stop server cleanly via SIGINT

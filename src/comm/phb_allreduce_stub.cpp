@@ -44,4 +44,10 @@ Status DualGpuComm::barrier(int, void*) {
   return Status::error("Host stub: CUDA disabled");
 }
 
+void DualGpuComm::signal_abort() {}
+
+bool DualGpuComm::is_aborted_or_timed_out() const { return false; }
+
+Status DualGpuComm::reset_state() { return Status::ok(); }
+
 }  // namespace ait::comm

@@ -3,6 +3,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -64,10 +65,31 @@ __device__ __forceinline__ uint4 add_bf16x8_u4(uint4 a, uint4 b) {
   return out;
 }
 
-__device__ __forceinline__ void spin_wait_epoch(const uint32_t* peer_flag, uint32_t epoch) {
+// Fast-path spin wait with zero overhead on the ~3 us happy path:
+// checks UVA mapped pinned abort flag & clock64() safety cap (~10s) only every 256 iterations.
+__device__ __forceinline__ bool spin_wait_epoch(const uint32_t* peer_flag,
+                                                uint32_t epoch,
+                                                const uint32_t* d_abort_flag,
+                                                uint32_t* d_timed_out,
+                                                uint64_t max_spin_cycles) {
+  uint32_t iter = 0u;
+  uint64_t t0 = 0ULL;
   while (static_cast<int32_t>(ld_acquire_sys_u32(peer_flag) - epoch) < 0) {
-    // Tight acquire spin minimizes PHB mailbox latency (~3.1 us on dual RTX 3060)
+    ++iter;
+    if ((iter & 255u) == 0u) {
+      if (ld_acquire_sys_u32(d_abort_flag) != 0u) {
+        return false;
+      }
+      const uint64_t now = clock64();
+      if (t0 == 0ULL) {
+        t0 = now;
+      } else if ((now - t0) >= max_spin_cycles) {
+        st_release_sys_u32(d_timed_out, 1u);
+        return false;
+      }
+    }
   }
+  return true;
 }
 
 __device__ __forceinline__ float warp_sum_f32(float v) {
@@ -93,12 +115,17 @@ __global__ void allreduce_small_bf16_kernel(
     uint32_t* __restrict__ my_flag1,
     const uint32_t* __restrict__ peer_flag0,
     const uint32_t* __restrict__ peer_flag1,
-    uint32_t* __restrict__ d_epoch) {
+    uint32_t* __restrict__ d_epoch,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = (*d_epoch) + 1u;
     *d_epoch = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -126,9 +153,12 @@ __global__ void allreduce_small_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   // Phase 2: Read peer's mailbox bypassing L1/L2 stale cache lines & sum in FP32
   for (size_t i = threadIdx.x; i < vec_n; i += blockDim.x) {
@@ -158,13 +188,18 @@ __global__ void allreduce_large_bf16_kernel(
     uint32_t* __restrict__ my_flags1,
     const uint32_t* __restrict__ peer_flags0,
     const uint32_t* __restrict__ peer_flags1,
-    uint32_t* __restrict__ d_block_epochs) {
+    uint32_t* __restrict__ d_block_epochs,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   const int bid = blockIdx.x;
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = d_block_epochs[bid] + 1u;
     d_block_epochs[bid] = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -198,9 +233,12 @@ __global__ void allreduce_large_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   #pragma unroll 4
   for (size_t i = v_start + threadIdx.x; i < v_end; i += blockDim.x) {
@@ -236,13 +274,18 @@ __global__ void allreduce_rmsnorm_small_bf16_kernel(
     uint32_t* __restrict__ my_flag1,
     const uint32_t* __restrict__ peer_flag0,
     const uint32_t* __restrict__ peer_flag1,
-    uint32_t* __restrict__ d_epoch) {
+    uint32_t* __restrict__ d_epoch,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   __shared__ float s_warp_sums[16];
   if (threadIdx.x == 0) {
     uint32_t ep = (*d_epoch) + 1u;
     *d_epoch = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -270,9 +313,12 @@ __global__ void allreduce_rmsnorm_small_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   // Phase 2: Per-token residual add + RMSNorm
   const int lane = threadIdx.x & 31;
@@ -372,12 +418,17 @@ __global__ void allreduce_hc_inject_small_bf16_kernel(
     uint32_t* __restrict__ my_flag1,
     const uint32_t* __restrict__ peer_flag0,
     const uint32_t* __restrict__ peer_flag1,
-    uint32_t* __restrict__ d_epoch) {
+    uint32_t* __restrict__ d_epoch,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = (*d_epoch) + 1u;
     *d_epoch = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -407,9 +458,12 @@ __global__ void allreduce_hc_inject_small_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   // Phase 2: Vectorized read of peer partial + immediate 4-stream HC residual inject in registers!
   if ((hidden_size & 7) == 0) {
@@ -484,13 +538,18 @@ __global__ void allreduce_hc_inject_large_bf16_kernel(
     uint32_t* __restrict__ my_flags1,
     const uint32_t* __restrict__ peer_flags0,
     const uint32_t* __restrict__ peer_flags1,
-    uint32_t* __restrict__ d_block_epochs) {
+    uint32_t* __restrict__ d_block_epochs,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   const int bid = blockIdx.x;
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = d_block_epochs[bid] + 1u;
     d_block_epochs[bid] = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -525,9 +584,12 @@ __global__ void allreduce_hc_inject_large_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   if ((hidden_size & 7) == 0) {
     const int32_t vec_h = hidden_size >> 3;
@@ -604,12 +666,17 @@ __global__ void allgather_small_bf16_kernel(
     uint32_t* __restrict__ my_flag1,
     const uint32_t* __restrict__ peer_flag0,
     const uint32_t* __restrict__ peer_flag1,
-    uint32_t* __restrict__ d_epoch) {
+    uint32_t* __restrict__ d_epoch,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = (*d_epoch) + 1u;
     *d_epoch = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -643,9 +710,12 @@ __global__ void allgather_small_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   const uint4* peer_mb_vec = reinterpret_cast<const uint4*>(peer_mb);
   uint4* peer_dst_vec = reinterpret_cast<uint4*>(peer_dst);
@@ -671,13 +741,18 @@ __global__ void allgather_large_bf16_kernel(
     uint32_t* __restrict__ my_flags1,
     const uint32_t* __restrict__ peer_flags0,
     const uint32_t* __restrict__ peer_flags1,
-    uint32_t* __restrict__ d_block_epochs) {
+    uint32_t* __restrict__ d_block_epochs,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   const int bid = blockIdx.x;
   __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
   if (threadIdx.x == 0) {
     uint32_t ep = d_block_epochs[bid] + 1u;
     d_block_epochs[bid] = ep;
     s_epoch = ep;
+    s_aborted = 0;
   }
   __syncthreads();
   const uint32_t epoch = s_epoch;
@@ -717,9 +792,12 @@ __global__ void allgather_large_bf16_kernel(
   if (threadIdx.x == 0) {
     __threadfence_system();
     st_release_sys_u32(my_flag, epoch);
-    spin_wait_epoch(peer_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
   }
   __syncthreads();
+  if (s_aborted) return;
 
   const uint4* peer_mb_vec = reinterpret_cast<const uint4*>(peer_mb);
   uint4* peer_dst_vec = reinterpret_cast<uint4*>(peer_dst);
@@ -742,7 +820,10 @@ __global__ void barrier_spin_kernel(
     uint32_t* __restrict__ my_flag1,
     const uint32_t* __restrict__ peer_flag0,
     const uint32_t* __restrict__ peer_flag1,
-    uint32_t* __restrict__ d_epoch) {
+    uint32_t* __restrict__ d_epoch,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
   uint32_t ep = (*d_epoch) + 1u;
   *d_epoch = ep;
   uint32_t slot = ep & 1u;
@@ -750,7 +831,7 @@ __global__ void barrier_spin_kernel(
   const uint32_t* peer_flag = slot ? peer_flag1 : peer_flag0;
   __threadfence_system();
   st_release_sys_u32(my_flag, ep);
-  spin_wait_epoch(peer_flag, ep);
+  (void)spin_wait_epoch(peer_flag, ep, d_abort_flag, d_timed_out, max_spin_cycles);
 }
 
 }  // namespace
@@ -778,6 +859,11 @@ struct DualGpuComm::Impl {
   uint32_t* large_flags_host = nullptr;  // 4 * kLargeBlocks * kFlagStrideU32 uint32s
   uint32_t* large_flags_dev[2] = {};     // [accessing_rank]
 
+  // UVA mapped pinned control words: [0] = abort_flag, [kFlagStrideU32] = timed_out
+  uint32_t* ctrl_flags_host = nullptr;
+  uint32_t* ctrl_flags_dev[2] = {};
+  uint64_t max_spin_cycles[2] = {18000000000ULL, 18000000000ULL};
+
   // Device-resident monotonic epoch counters (enables 100% CUDA Graph capture!)
   uint32_t* d_epoch_small[2] = {};
   uint32_t* d_epoch_large[2] = {};
@@ -802,6 +888,14 @@ struct DualGpuComm::Impl {
 
   uint32_t* large_flag_ptr(int accessing_rank, int owner_rank, int slot) const {
     return large_flags_dev[accessing_rank] + (owner_rank * 2 + slot) * kLargeBlocks * kFlagStrideU32;
+  }
+
+  const uint32_t* abort_flag_ptr(int accessing_rank) const {
+    return ctrl_flags_dev[accessing_rank];
+  }
+
+  uint32_t* timed_out_ptr(int accessing_rank) const {
+    return ctrl_flags_dev[accessing_rank] + kFlagStrideU32;
   }
 };
 
@@ -892,10 +986,24 @@ Status DualGpuComm::init(int gpu0, int gpu1, CommTransport requested, size_t max
   if (!st) { shutdown(); return st; }
   std::memset(impl_->large_flags_host, 0, large_flags_bytes);
 
+  const size_t ctrl_flags_bytes = 2 * kFlagStrideU32 * sizeof(uint32_t);
+  st = cuda_err(cudaHostAlloc(reinterpret_cast<void**>(&impl_->ctrl_flags_host),
+                              ctrl_flags_bytes, flag_flags),
+                "cudaHostAlloc(ctrl_flags)");
+  if (!st) { shutdown(); return st; }
+  std::memset(impl_->ctrl_flags_host, 0, ctrl_flags_bytes);
+
   // Map all pointers into each GPU's address space & allocate per-GPU epoch counters
   for (int r = 0; r < 2; ++r) {
     st = cuda_err(cudaSetDevice(impl_->gpus[r]), "cudaSetDevice");
     if (!st) { shutdown(); return st; }
+
+    int clock_khz = 0;
+    if (cudaDeviceGetAttribute(&clock_khz, cudaDevAttrClockRate, impl_->gpus[r]) == cudaSuccess &&
+        clock_khz > 0) {
+      const uint64_t cycles_10s = static_cast<uint64_t>(clock_khz) * 1000ULL * 10ULL;
+      impl_->max_spin_cycles[r] = std::clamp<uint64_t>(cycles_10s, 5000000000ULL, 30000000000ULL);
+    }
 
     for (int owner = 0; owner < 2; ++owner) {
       for (int slot = 0; slot < 2; ++slot) {
@@ -923,6 +1031,12 @@ Status DualGpuComm::init(int gpu0, int gpu1, CommTransport requested, size_t max
                       reinterpret_cast<void**>(&impl_->large_flags_dev[r]),
                       impl_->large_flags_host, 0),
                   "cudaHostGetDevicePointer(large_flags)");
+    if (!st) { shutdown(); return st; }
+
+    st = cuda_err(cudaHostGetDevicePointer(
+                      reinterpret_cast<void**>(&impl_->ctrl_flags_dev[r]),
+                      impl_->ctrl_flags_host, 0),
+                  "cudaHostGetDevicePointer(ctrl_flags)");
     if (!st) { shutdown(); return st; }
 
     st = cuda_err(cudaMalloc(&impl_->d_epoch_small[r], sizeof(uint32_t)), "cudaMalloc(epoch_small)");
@@ -1017,6 +1131,7 @@ void DualGpuComm::shutdown() {
   }
   if (impl_->small_flags_host) cudaFreeHost(impl_->small_flags_host);
   if (impl_->large_flags_host) cudaFreeHost(impl_->large_flags_host);
+  if (impl_->ctrl_flags_host) cudaFreeHost(impl_->ctrl_flags_host);
 
   delete impl_;
   impl_ = nullptr;
@@ -1057,7 +1172,10 @@ Status DualGpuComm::all_reduce_sum_bf16(int gpu_id, void* d_buf, size_t num_elem
         impl_->small_flag_ptr(r, r, 1),
         impl_->small_flag_ptr(r, p, 0),
         impl_->small_flag_ptr(r, p, 1),
-        impl_->d_epoch_small[r]);
+        impl_->d_epoch_small[r],
+        impl_->abort_flag_ptr(r),
+        impl_->timed_out_ptr(r),
+        impl_->max_spin_cycles[r]);
     st = cuda_err(cudaGetLastError(), "allreduce_small_bf16_kernel");
   } else {
     const size_t max_elems = impl_->max_payload_bytes / sizeof(__nv_bfloat16);
@@ -1075,7 +1193,10 @@ Status DualGpuComm::all_reduce_sum_bf16(int gpu_id, void* d_buf, size_t num_elem
           impl_->large_flag_ptr(r, r, 1),
           impl_->large_flag_ptr(r, p, 0),
           impl_->large_flag_ptr(r, p, 1),
-          impl_->d_epoch_large[r]);
+          impl_->d_epoch_large[r],
+          impl_->abort_flag_ptr(r),
+          impl_->timed_out_ptr(r),
+          impl_->max_spin_cycles[r]);
       st = cuda_err(cudaGetLastError(), "allreduce_large_bf16_kernel");
       if (!st) return st;
       offset += chunk;
@@ -1128,7 +1249,10 @@ Status DualGpuComm::all_reduce_rmsnorm_bf16(int gpu_id,
         impl_->small_flag_ptr(r, r, 1),
         impl_->small_flag_ptr(r, p, 0),
         impl_->small_flag_ptr(r, p, 1),
-        impl_->d_epoch_small[r]);
+        impl_->d_epoch_small[r],
+        impl_->abort_flag_ptr(r),
+        impl_->timed_out_ptr(r),
+        impl_->max_spin_cycles[r]);
     st = cuda_err(cudaGetLastError(), "allreduce_rmsnorm_small_bf16_kernel");
   } else {
     // Use d_norm_out as temporary staging buffer for reduced partial (same shape [T, H])
@@ -1193,7 +1317,10 @@ Status DualGpuComm::all_reduce_hc_inject_bf16(int gpu_id,
         impl_->small_flag_ptr(r, r, 1),
         impl_->small_flag_ptr(r, p, 0),
         impl_->small_flag_ptr(r, p, 1),
-        impl_->d_epoch_small[r]);
+        impl_->d_epoch_small[r],
+        impl_->abort_flag_ptr(r),
+        impl_->timed_out_ptr(r),
+        impl_->max_spin_cycles[r]);
     st = cuda_err(cudaGetLastError(), "allreduce_hc_inject_small_bf16_kernel");
   } else {
     const int32_t max_toks =
@@ -1217,7 +1344,10 @@ Status DualGpuComm::all_reduce_hc_inject_bf16(int gpu_id,
           impl_->large_flag_ptr(r, r, 1),
           impl_->large_flag_ptr(r, p, 0),
           impl_->large_flag_ptr(r, p, 1),
-          impl_->d_epoch_large[r]);
+          impl_->d_epoch_large[r],
+          impl_->abort_flag_ptr(r),
+          impl_->timed_out_ptr(r),
+          impl_->max_spin_cycles[r]);
       st = cuda_err(cudaGetLastError(), "allreduce_hc_inject_large_bf16_kernel");
       if (!st) return st;
       t_off += t_chunk;
@@ -1261,7 +1391,10 @@ Status DualGpuComm::all_gather_bf16(int gpu_id,
         impl_->small_flag_ptr(r, r, 1),
         impl_->small_flag_ptr(r, p, 0),
         impl_->small_flag_ptr(r, p, 1),
-        impl_->d_epoch_small[r]);
+        impl_->d_epoch_small[r],
+        impl_->abort_flag_ptr(r),
+        impl_->timed_out_ptr(r),
+        impl_->max_spin_cycles[r]);
     st = cuda_err(cudaGetLastError(), "allgather_small_bf16_kernel");
   } else {
     const size_t max_elems = impl_->max_payload_bytes / sizeof(__nv_bfloat16);
@@ -1279,7 +1412,10 @@ Status DualGpuComm::all_gather_bf16(int gpu_id,
           impl_->large_flag_ptr(r, r, 1),
           impl_->large_flag_ptr(r, p, 0),
           impl_->large_flag_ptr(r, p, 1),
-          impl_->d_epoch_large[r]);
+          impl_->d_epoch_large[r],
+          impl_->abort_flag_ptr(r),
+          impl_->timed_out_ptr(r),
+          impl_->max_spin_cycles[r]);
       st = cuda_err(cudaGetLastError(), "allgather_large_bf16_kernel");
     } else {
       // Chunked large AllGather (e.g., batched lm_head logits > 16 MB)
@@ -1337,8 +1473,52 @@ Status DualGpuComm::barrier(int gpu_id, void* cuda_stream) {
       impl_->small_flag_ptr(r, r, 1),
       impl_->small_flag_ptr(r, p, 0),
       impl_->small_flag_ptr(r, p, 1),
-      impl_->d_epoch_small[r]);
+      impl_->d_epoch_small[r],
+      impl_->abort_flag_ptr(r),
+      impl_->timed_out_ptr(r),
+      impl_->max_spin_cycles[r]);
   return cuda_err(cudaGetLastError(), "barrier_spin_kernel");
+}
+
+void DualGpuComm::signal_abort() {
+  if (!impl_ || !impl_->ctrl_flags_host) return;
+  __atomic_store_n(impl_->ctrl_flags_host, 1u, __ATOMIC_RELEASE);
+}
+
+bool DualGpuComm::is_aborted_or_timed_out() const {
+  if (!impl_ || !impl_->ctrl_flags_host) return false;
+  return (__atomic_load_n(impl_->ctrl_flags_host, __ATOMIC_ACQUIRE) != 0u) ||
+         (__atomic_load_n(impl_->ctrl_flags_host + kFlagStrideU32, __ATOMIC_ACQUIRE) != 0u);
+}
+
+Status DualGpuComm::reset_state() {
+  if (!initialized_ || !impl_) return Status::ok();
+  for (int r = 0; r < 2; ++r) {
+    auto st = cuda_err(cudaSetDevice(impl_->gpus[r]), "cudaSetDevice(reset_state)");
+    if (!st) return st;
+    st = cuda_err(cudaDeviceSynchronize(), "cudaDeviceSynchronize(reset_state)");
+    if (!st) return st;
+  }
+  const size_t small_flags_bytes = 4 * kFlagStrideU32 * sizeof(uint32_t);
+  const size_t large_flags_bytes = 4 * kLargeBlocks * kFlagStrideU32 * sizeof(uint32_t);
+  const size_t ctrl_flags_bytes = 2 * kFlagStrideU32 * sizeof(uint32_t);
+  std::memset(impl_->small_flags_host, 0, small_flags_bytes);
+  std::memset(impl_->large_flags_host, 0, large_flags_bytes);
+  std::memset(impl_->ctrl_flags_host, 0, ctrl_flags_bytes);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
+  for (int r = 0; r < 2; ++r) {
+    auto st = cuda_err(cudaSetDevice(impl_->gpus[r]), "cudaSetDevice(reset_state)");
+    if (!st) return st;
+    st = cuda_err(cudaMemset(impl_->d_epoch_small[r], 0, sizeof(uint32_t)),
+                  "cudaMemset(reset_epoch_small)");
+    if (!st) return st;
+    st = cuda_err(cudaMemset(impl_->d_epoch_large[r], 0, kLargeBlocks * sizeof(uint32_t)),
+                  "cudaMemset(reset_epoch_large)");
+    if (!st) return st;
+    st = cuda_err(cudaDeviceSynchronize(), "cudaDeviceSynchronize(reset_state_done)");
+    if (!st) return st;
+  }
+  return Status::ok();
 }
 
 }  // namespace ait::comm
