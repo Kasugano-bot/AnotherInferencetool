@@ -453,6 +453,8 @@ struct SlotState {
   int32_t last_tok = 0;
   uint32_t generated_count = 0;
   uint32_t decode_steps = 0;
+  uint32_t peak_batch_size = 1;
+  std::string final_finish_reason;
   double ttft_ms = 0.0;
   double prefill_tps = 0.0;
   bool initialized = false;
@@ -482,6 +484,8 @@ struct SlotState {
     last_tok = 0;
     generated_count = 0;
     decode_steps = 0;
+    peak_batch_size = 1;
+    final_finish_reason.clear();
     ttft_ms = 0.0;
     prefill_tps = 0.0;
     initialized = false;
@@ -501,8 +505,25 @@ struct ModelRunner::Impl {
   host::TelemetryCollector* telemetry = nullptr;
   bool ready = false;
   bool has_pack = false;
+  bool verbose_log = false;
   bool profile_timing = false;
+  mutable std::mutex log_mu;
   RequestTimingReport req_timing;
+
+  void log_diag(const char* tag, const std::string& msg, bool force = false) const {
+    if (!force && !verbose_log) return;
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+    localtime_r(&tt, &tm_buf);
+    char ts[32];
+    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
+                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+    std::lock_guard<std::mutex> lock(log_mu);
+    std::cerr << "[" << ts << "] [" << tag << "] " << msg << "\n";
+    std::cerr.flush();
+  }
 
   int32_t max_slots = kMaxSlots;
   int32_t max_blocks_per_slot = 65536;
@@ -2579,10 +2600,16 @@ struct ModelRunner::Impl {
           return Status::ok();
         });
         if (cap_st.is_ok()) {
+          log_diag("ait-graph",
+                   "captured decode graph slot=" + std::to_string(slot_id) +
+                       " M=" + std::to_string(num_tokens));
           publish_telemetry();
         } else {
-          std::cerr << "[ait-server] CUDA Graph capture (slot=" << slot_id << ", M=" << num_tokens
-                    << ") fell back to eager: " << cap_st.message << "\n";
+          log_diag("ait-warn",
+                   "CUDA Graph capture (slot=" + std::to_string(slot_id) +
+                       ", M=" + std::to_string(num_tokens) + ") fell back to eager: " +
+                       cap_st.message,
+                   true);
         }
       }
 
@@ -3346,10 +3373,13 @@ struct ModelRunner::Impl {
           return Status::ok();
         });
         if (cap_st.is_ok()) {
+          log_diag("ait-graph", "captured batched decode graph B=" + std::to_string(B));
           publish_telemetry();
         } else {
-          std::cerr << "[ait-server] Batched CUDA Graph capture (B=" << B
-                    << ") fell back to eager: " << cap_st.message << "\n";
+          log_diag("ait-warn",
+                   "Batched CUDA Graph capture (B=" + std::to_string(B) +
+                       ") fell back to eager: " + cap_st.message,
+                   true);
         }
       }
 
@@ -3709,8 +3739,12 @@ struct ModelRunner::Impl {
             return Status::ok();
           });
           if (!cap_st) {
-            std::cerr << "[ait-server] MTP draft CUDA Graph capture (slot=" << slot_id
-                      << ") fell back to eager: " << cap_st.message << "\n";
+            log_diag("ait-warn",
+                     "MTP draft CUDA Graph capture (slot=" + std::to_string(slot_id) +
+                         ") fell back to eager: " + cap_st.message,
+                     true);
+          } else {
+            log_diag("ait-graph", "captured MTP draft graph slot=" + std::to_string(slot_id));
           }
         }
 
@@ -4556,6 +4590,39 @@ struct ModelRunner::Impl {
   void complete_and_free_slot(SlotState& sl, Status st) {
     const int32_t sid = sl.slot_id;
     auto req_ptr = sl.req;
+    const bool was_cancelled = (req_ptr && req_ptr->is_cancelled());
+    if (verbose_log || !st.is_ok() || was_cancelled) {
+      const double dec_sec =
+          (sl.generated_count > 1)
+              ? std::chrono::duration<double>(std::chrono::steady_clock::now() - sl.first_tok_time)
+                    .count()
+              : 0.0;
+      const double dec_tps =
+          (sl.generated_count > 1 && dec_sec > 1e-6)
+              ? (static_cast<double>(sl.generated_count - 1) / dec_sec)
+              : 0.0;
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << (req_ptr ? req_ptr->req.request_id : "?")
+          << " profile=" << profile_name(rt_cfg.profile)
+          << " kv=" << kv_mode_name(rt_cfg.kv_mode)
+          << " slot=" << sid
+          << " B_peak=" << sl.peak_batch_size
+          << " prompt=" << sl.prompt_len
+          << " cached=" << sl.prefix_hit_tokens
+          << " gen=" << sl.generated_count
+          << " finish=" << (sl.final_finish_reason.empty() ? (was_cancelled ? "cancelled" : "none")
+                                                           : sl.final_finish_reason)
+          << " cancel=" << (was_cancelled ? 1 : 0)
+          << " vit_ms=" << sl.vit_encode_ms
+          << " ttft_ms=" << sl.ttft_ms
+          << " prefill_tps=" << sl.prefill_tps
+          << " decode_tps=" << dec_tps
+          << " mtp_acc=" << mtp.acceptance_rate()
+          << " qsa_hot=" << kv_tier.stats().hot_hit_rate;
+      if (!st.is_ok()) oss << " err=\"" << st.message << "\"";
+      log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
+    }
     release_slot_resources(sid);
     sl.clear_for_free();
     update_slot_snapshot(sl);
@@ -4599,6 +4666,7 @@ struct ModelRunner::Impl {
     st_tok.token_id = tid;
     st_tok.is_finished = finished;
     st_tok.finish_reason = reason;
+    if (finished && !reason.empty()) sl.final_finish_reason = reason;
     st_tok.ttft_ms = sl.ttft_ms;
     st_tok.decode_tps = own_decode_tps;
     st_tok.raw_tps_no_mtp = own_raw_tps;
@@ -4738,10 +4806,21 @@ struct ModelRunner::Impl {
       }
     }
 
-    // 2. Build prompt context, deterministic multimodal Radix key tokens, & 3D mRoPE IDs
+    // 2. Build prompt context, mode-namespaced deterministic multimodal Radix key tokens, & 3D mRoPE IDs
+    //    `radix_key_tokens[0]` encodes (profile, kv_mode, engram_mode) in [-2^31+1 .. -2^30] so
+    //    `speed` and `fidelity` snapshots coexist cleanly without shadowing each other across switches!
     sl.context = greq.prompt_tokens;
     sl.prompt_len = static_cast<int32_t>(greq.prompt_tokens.size());
-    sl.radix_key_tokens = greq.prompt_tokens;
+    const uint32_t mode_ns_bits =
+        0x40000000U |
+        ((static_cast<uint32_t>(rt_cfg.profile) & 0xFFU) << 16) |
+        ((static_cast<uint32_t>(rt_cfg.kv_mode) & 0xFFU) << 8) |
+        (static_cast<uint32_t>(rt_cfg.engram_mode) & 0xFFU);
+    sl.radix_key_tokens.clear();
+    sl.radix_key_tokens.reserve(static_cast<size_t>(sl.prompt_len) + 1ULL);
+    sl.radix_key_tokens.push_back(-static_cast<int32_t>(mode_ns_bits));
+    sl.radix_key_tokens.insert(sl.radix_key_tokens.end(), greq.prompt_tokens.begin(),
+                               greq.prompt_tokens.end());
     if (has_vision && num_vis_items > 0) {
       auto mix64 = [](uint64_t a, uint64_t b) -> uint64_t {
         uint64_t x = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
@@ -4764,9 +4843,9 @@ struct ModelRunner::Impl {
           const uint64_t mh =
               (cur_item < num_vis_items) ? item_hash64[cur_item] : 0xDEADBEEFCAFEBABEULL;
           const uint32_t mag = static_cast<uint32_t>(
-              (mix64(mh, static_cast<uint64_t>(local_vis_idx)) & 0x7FFFFFFEU) | 1U);
-          // Guaranteed strictly negative [-2147483647, -1] — 100% disjoint from vocab IDs [0..248319]!
-          sl.radix_key_tokens[static_cast<size_t>(pos)] = -static_cast<int32_t>(mag);
+              (mix64(mh, static_cast<uint64_t>(local_vis_idx)) & 0x3FFFFFFEU) | 1U);
+          // Guaranteed strictly in [-1073741823, -1] — disjoint from vocab [0..248319] AND mode tag!
+          sl.radix_key_tokens[static_cast<size_t>(pos) + 1ULL] = -static_cast<int32_t>(mag);
           ++local_vis_idx;
         }
       }
@@ -4785,13 +4864,15 @@ struct ModelRunner::Impl {
     // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore (ENABLED for both text AND multimodal!)
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
     if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64) {
-      const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), sl.prompt_len - 1);
-      if (match.snapshot_id != 0 && match.matched_tokens > 0) {
+      // Length `sl.prompt_len` = 1 mode tag + (prompt_len - 1) prompt tokens!
+      const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), sl.prompt_len);
+      if (match.snapshot_id != 0 && match.matched_tokens > 1) {
+        const int32_t matched_prompt_toks = match.matched_tokens - 1;
         const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
         const size_t dn_ple_size = 2ULL * (gpus[0].deltanet_single_slot_bytes +
                                            gpus[0].ple_conv_single_slot_bytes + h39_b);
         const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
-        const int32_t m_blks = (match.matched_tokens + blk_sz - 1) / blk_sz;
+        const int32_t m_blks = (matched_prompt_toks + blk_sz - 1) / blk_sz;
         const size_t est_qsa_size =
             sizeof(QsaRadixSnapHeader) +
             2ULL * gpus[0].qsa_caches.size() *
@@ -4801,15 +4882,42 @@ struct ModelRunner::Impl {
         std::vector<uint8_t> qsa_buf(est_qsa_size);
         int32_t restored_qsa_sl = 0;
         int32_t restored_mtp_sl = 0;
-        if (radix_cache
-                .restore_snapshot(match.snapshot_id, dn_ple_buf.data(), dn_ple_buf.size(),
-                                  qsa_buf.data(), qsa_buf.size())
-                .is_ok() &&
-            unpack_radix_snapshot(sid, dn_ple_buf, qsa_buf, d_h39_slot, restored_qsa_sl,
-                                  restored_mtp_sl)) {
-          sl.prefix_hit_tokens = match.matched_tokens;
+        Status rst = radix_cache.restore_snapshot(match.snapshot_id, dn_ple_buf.data(),
+                                                  dn_ple_buf.size(), qsa_buf.data(),
+                                                  qsa_buf.size());
+        if (!rst.is_ok()) {
+          log_diag("ait-warn",
+                   "radix restore_snapshot failed id=" + greq.request_id +
+                       " snap=" + std::to_string(match.snapshot_id) + ": " + rst.message,
+                   true);
+        } else if (!unpack_radix_snapshot(sid, dn_ple_buf, qsa_buf, d_h39_slot, restored_qsa_sl,
+                                          restored_mtp_sl)) {
+          log_diag("ait-warn",
+                   "radix unpack_radix_snapshot rejected id=" + greq.request_id +
+                       " snap=" + std::to_string(match.snapshot_id) +
+                       " matched=" + std::to_string(matched_prompt_toks),
+                   true);
+        } else {
+          sl.prefix_hit_tokens = matched_prompt_toks;
           sl.qsa_seq_len = restored_qsa_sl;
-          sl.mtp_seq_len = restored_mtp_sl;
+          if (sl.mtp_full_synced && restored_mtp_sl != sl.prefix_hit_tokens - 1) {
+            // Snapshot was captured while B>=2 or mtp=0 (mtp_seq_len != prefix_hit - 1):
+            // re-enable clean local MTP from 0 instead of indexing unpopulated MTP KV slots!
+            sl.mtp_full_synced = false;
+            sl.mtp_ready_for_draft = false;
+            sl.mtp_seq_len = 0;
+            log_diag("ait-radix",
+                     "mtp_desync_fallback id=" + greq.request_id +
+                         " matched=" + std::to_string(sl.prefix_hit_tokens) +
+                         " restored_mtp_sl=" + std::to_string(restored_mtp_sl));
+          } else {
+            sl.mtp_seq_len = restored_mtp_sl;
+          }
+          log_diag("ait-radix",
+                   "hit id=" + greq.request_id + " snap=" + std::to_string(match.snapshot_id) +
+                       " matched=" + std::to_string(sl.prefix_hit_tokens) + "/" +
+                       std::to_string(sl.prompt_len) +
+                       " nvme=" + std::to_string(match.from_nvme ? 1 : 0));
         }
       }
     }
@@ -5179,9 +5287,27 @@ struct ModelRunner::Impl {
         std::vector<uint8_t> qsa_buf;
         if (pack_radix_snapshot(sid, cur_snap_target, sl.mtp_seq_len, d_h39_slot,
                                 dn_ple_buf, qsa_buf)) {
-          radix_cache.insert_snapshot(sl.radix_key_tokens.data(), cur_snap_target,
-                                      dn_ple_buf.data(), dn_ple_buf.size(), qsa_buf.data(),
-                                      qsa_buf.size());
+          Status ist = radix_cache.insert_snapshot(sl.radix_key_tokens.data(), cur_snap_target + 1,
+                                                   dn_ple_buf.data(), dn_ple_buf.size(),
+                                                   qsa_buf.data(), qsa_buf.size());
+          if (!ist.is_ok()) {
+            log_diag("ait-warn",
+                     "radix insert_snapshot failed id=" + sl.req->req.request_id + ": " +
+                         ist.message,
+                     true);
+          } else {
+            log_diag("ait-radix",
+                     "saved id=" + sl.req->req.request_id +
+                         " len=" + std::to_string(cur_snap_target) +
+                         " dn_kb=" + std::to_string(dn_ple_buf.size() / 1024) +
+                         " qsa_kb=" + std::to_string(qsa_buf.size() / 1024));
+          }
+        } else {
+          log_diag("ait-warn",
+                   "radix pack_radix_snapshot failed id=" + sl.req->req.request_id +
+                       " target=" + std::to_string(cur_snap_target) +
+                       " kv=" + kv_mode_name(rt_cfg.kv_mode),
+                   true);
         }
         if (sl.mtp_full_synced && cur_snap_target > 0 && cur_snap_target < sl.prompt_len) {
           const int32_t bpos = cur_snap_target - 1;
@@ -5316,7 +5442,13 @@ struct ModelRunner::Impl {
       const auto t0 = std::chrono::steady_clock::now();
       Status dst = run_mtp_draft_steps(sid, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
                                        draft_toks);
-      if (!dst) draft_toks.clear();
+      if (!dst) {
+        log_diag("ait-warn",
+                 "mtp_draft fallback id=" + greq.request_id + " slot=" + std::to_string(sid) +
+                     ": " + dst.message,
+                 true);
+        draft_toks.clear();
+      }
       if (do_time) {
         req_timing.mtp_draft_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -5764,6 +5896,12 @@ struct ModelRunner::Impl {
 
       // 2. Initialize any newly admitted slots (Vision encode + mRoPE + Radix restore)
       const uint32_t cur_active_now = count_active_slots_unlocked();
+      for (int32_t s = 0; s < max_slots; ++s) {
+        if (slots[static_cast<size_t>(s)].phase != SlotState::Phase::Free) {
+          slots[static_cast<size_t>(s)].peak_batch_size =
+              std::max(slots[static_cast<size_t>(s)].peak_batch_size, cur_active_now);
+        }
+      }
       for (int32_t sid : newly_admitted) {
         auto& sl = slots[static_cast<size_t>(sid)];
         if (sl.phase == SlotState::Phase::Free) continue;
@@ -5907,8 +6045,19 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
         static_cast<uint32_t>(blk_sz));
     impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
   }
-  if (const char* pt = std::getenv("AIT_PROFILE_TIMING"); pt && pt[0] != '\0' && pt[0] != '0') {
+  const char* venv = std::getenv("AIT_VERBOSE_LOG");
+  impl_->verbose_log = impl_->rt_cfg.verbose || (venv && venv[0] != '\0' && venv[0] != '0');
+  const char* pt = std::getenv("AIT_PROFILE_TIMING");
+  if (pt && pt[0] != '\0') {
+    impl_->profile_timing = (pt[0] != '0');
+  } else if (impl_->verbose_log) {
     impl_->profile_timing = true;
+  }
+  if (impl_->verbose_log) {
+    impl_->log_diag("ait-init",
+                    "verbose logging enabled (profile_timing=" +
+                        std::to_string(impl_->profile_timing ? 1 : 0) + ")",
+                    true);
   }
 
   for (int g = 0; g < 2; ++g) {
@@ -6263,6 +6412,16 @@ Status ModelRunner::switch_profile(Profile new_profile,
 
   reload_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "switch " << profile_name(old_cfg.profile) << "/" << kv_mode_name(old_cfg.kv_mode)
+        << "/mtp=" << old_cfg.mtp_steps << " -> " << profile_name(impl_->rt_cfg.profile) << "/"
+        << kv_mode_name(impl_->rt_cfg.kv_mode) << "/mtp=" << impl_->rt_cfg.mtp_steps
+        << " reload_ms=" << reload_ms << " est_vram_gib=" << est.total_per_gpu_gib << "/"
+        << VramBudgetEstimate::kUsableVramCapGiB;
+    impl_->log_diag("ait-profile", oss.str(), true);
+  }
   impl_->publish_telemetry();
   return Status::ok();
 }
@@ -6417,6 +6576,12 @@ CancelAllResult ModelRunner::cancel_all_requests() {
 
   res.active_requests_after = impl_->active_requests.load();
   res.queued_requests_after = impl_->queued_requests.load();
+  impl_->log_diag("ait-cancel",
+                  "cancel-all active=" + std::to_string(res.cancelled_active) +
+                      " queued=" + std::to_string(res.cancelled_queued) +
+                      " remaining_active=" + std::to_string(res.active_requests_after) +
+                      " remaining_queued=" + std::to_string(res.queued_requests_after),
+                  true);
   impl_->publish_telemetry();
   return res;
 }

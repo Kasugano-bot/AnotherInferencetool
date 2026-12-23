@@ -1340,6 +1340,77 @@ void test_vit_kernels() {
       std::snprintf(label, sizeof(label), "ViT TensorCore cuBLAS Attn vs Scalar (P=%d)", P);
       assert_cos(label, from_bf16_vec(dout_tc.copy_to()), from_bf16_vec(dout_sc.copy_to()), 0.9999);
     }
+
+    // 6a-3. Sharp-logit OCR parity regression (|S| ~ 20..50): verifies FP32 pre-softmax scores!
+    {
+      const int P = 256;
+      std::vector<int32_t> cu = {0, P};
+      auto q = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1181, 1.5f));
+      auto k = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1182, 1.5f));
+      auto v = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1183, 1.0f));
+      DevBuf<uint16_t> dq(q.size()), dk(k.size()), dv(v.size()), dout_tc(q.size()), dout_sc(q.size());
+      DevBuf<int32_t> dcu(cu.size());
+      dq.copy_from(q); dk.copy_from(k); dv.copy_from(v); dcu.copy_from(cu);
+      auto vq = TensorView::make_contiguous(dq.ptr, {P, H, Dh}, DType::BF16);
+      auto vk = TensorView::make_contiguous(dk.ptr, {P, H, Dh}, DType::BF16);
+      auto vv = TensorView::make_contiguous(dv.ptr, {P, H, Dh}, DType::BF16);
+      auto vcu = TensorView::make_contiguous(dcu.ptr, {2}, DType::INT32);
+      auto vo_tc = TensorView::make_contiguous(dout_tc.ptr, {P, H, Dh}, DType::BF16);
+      auto vo_sc = TensorView::make_contiguous(dout_sc.ptr, {P, H, Dh}, DType::BF16);
+      CHECK_OK(kernels::vit::vit_varlen_flash_attn_bf16(vq, vk, vv, vcu, P, vo_tc, 1.5f, true, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::vit::vit_varlen_flash_attn_bf16(vq, vk, vv, vcu, P, vo_sc, 1.5f, true, nullptr, 0, cs));
+      CHECK_OK(strm.synchronize());
+      auto h_tc = from_bf16_vec(dout_tc.copy_to());
+      auto h_sc = from_bf16_vec(dout_sc.copy_to());
+      assert_cos("ViT TensorCore Sharp-Logit FP32 Softmax Parity", h_tc, h_sc, 0.99995);
+      if (max_abs_diff(h_tc, h_sc) > 0.05f) {
+        std::fprintf(stderr, "FAIL: ViT sharp-logit max_abs=%.5f > 0.05 (BF16 pre-softmax distortion!)\n",
+                     max_abs_diff(h_tc, h_sc));
+        std::exit(1);
+      }
+    }
+
+    // 6a-4. QSA >2K Deterministic Top-512 Tie-Break & Ascending Sort Regression
+    {
+      const int32_t nb = 1024;
+      std::vector<uint8_t> kfp8(size_t(nb) * 128, 0u);
+      std::vector<uint16_t> ksc(nb, f32_to_f16_bits(1.0f));
+      // Leave >600 blocks identically zero so massive score==0.0 tie-breaking is exercised!
+      for (int32_t b = 0; b < 300; ++b) {
+        for (int32_t d = 0; d < 128; ++d) kfp8[size_t(b) * 128 + d] = ((b + d) & 1) ? 0x38u : 0x30u;
+      }
+      DevBuf<uint8_t> dk_fp8(kfp8.size()); dk_fp8.copy_from(kfp8);
+      DevBuf<uint16_t> dk_sc(ksc.size()); dk_sc.copy_from(ksc);
+      DevBuf<uint16_t> diq(4 * 128); diq.copy_from(to_bf16_vec(std::vector<float>(4 * 128, 0.5f)));
+      DevBuf<int32_t> dsel0(512), dsel1(512);
+      kernels::qsa::QsaLayerCacheView c;
+      c.kv_mode = KvMode::Fp4Vram; c.max_blocks = nb; c.seq_len = nb * 4;
+      c.block_size = 4; c.top_k_blocks = 512; c.num_kv_heads_local = 1; c.head_dim = 256;
+      c.indexer_k_fp8 = TensorView::make_contiguous(dk_fp8.ptr, {nb, 1, 128}, DType::FP8_E4M3);
+      c.indexer_k_scales = TensorView::make_contiguous(dk_sc.ptr, {nb, 1}, DType::FP16);
+      auto viq = TensorView::make_contiguous(diq.ptr, {1, 4, 128}, DType::BF16);
+      auto vs0 = TensorView::make_contiguous(dsel0.ptr, {1, 512}, DType::INT32);
+      auto vs1 = TensorView::make_contiguous(dsel1.ptr, {1, 512}, DType::INT32);
+      TensorView empty;
+      CHECK_OK(kernels::qsa::qsa_indexer_topk(viq, c, vs0, empty, empty, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::qsa::qsa_indexer_topk(viq, c, vs1, empty, empty, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      auto h0 = dsel0.copy_to();
+      auto h1 = dsel1.copy_to();
+      if (h0 != h1) {
+        std::fprintf(stderr, "FAIL: QSA Top-512 tie-break non-deterministic!\n");
+        std::exit(1);
+      }
+      for (size_t i = 1; i < h0.size(); ++i) {
+        if (h0[i] <= h0[i - 1]) {
+          std::fprintf(stderr, "FAIL: QSA Top-512 output not strictly ascending at %zu (%d <= %d)\n",
+                       i, h0[i], h0[i - 1]);
+          std::exit(1);
+        }
+      }
+      std::printf("  [PARITY] %-44s 512/512 deterministic ascending PASS\n",
+                  "QSA Top-512 Tie-Break & Sort (>2K ctx)");
+    }
   }
 
   // 6b. Bilinear PosEmbed + Axial 2D RoPE + Pre-Shuffle Spatial Merger (grid=[1,4,4], P=16 -> 4 tokens!)

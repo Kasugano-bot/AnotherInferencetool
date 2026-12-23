@@ -615,12 +615,30 @@ uint64_t make_random_seed(uint64_t seq) {
 
 struct ServerContext {
   RuntimeConfig cfg;
+  bool verbose_log = false;
+  mutable std::mutex log_mu;
   runtime::ModelRunner* runner = nullptr;
   host::TelemetryCollector* telemetry = nullptr;
   host::Qwen4Tokenizer tokenizer;
   PinnedHostPool preproc_pool;
   host::VisionPreprocessor vision_preproc;
   std::string webui_dir;
+
+  void log_diag(const char* tag, const std::string& msg, bool force = false) const {
+    if (!force && !verbose_log) return;
+    const auto now = std::chrono::system_clock::now();
+    const auto ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_buf{};
+    localtime_r(&tt, &tm_buf);
+    char ts[32];
+    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d.%03d",
+                  tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, static_cast<int>(ms.count()));
+    std::lock_guard<std::mutex> lock(log_mu);
+    std::cerr << "[" << ts << "] [" << tag << "] " << msg << "\n";
+    std::cerr.flush();
+  }
 
   std::mutex preproc_mu;
   // Per-item CPU Vision Preprocessing LRU Cache (max 64 items / 256 MiB):
@@ -708,6 +726,7 @@ struct ServerContext {
     greq.precomputed_total_vis_tokens = 0;
 
     int32_t running_patches = 0;
+    int32_t lru_hits = 0;
     for (const auto& item : greq.media_inputs) {
       const bool is_vid = (item.kind == host::MediaInput::Kind::VideoBytes ||
                            item.kind == host::MediaInput::Kind::VideoFile);
@@ -728,12 +747,17 @@ struct ServerContext {
             pair_ts = it->second->video_pair_timestamps;
             patches = it->second->patches_bf16;
             hit = true;
+            ++lru_hits;
           }
         }
         if (!hit) {
           host::PreparedVisionBatch one;
           Status vst = vision_preproc.preprocess({item}, one);
-          if (!vst) return vst;
+          if (!vst) {
+            log_diag("ait-warn", "vision_preproc failed id=" + greq.request_id + ": " + vst.message,
+                     true);
+            return vst;
+          }
           if (one.grid_thw.size() >= 3) {
             g = {one.grid_thw[0], one.grid_thw[1], one.grid_thw[2]};
           }
@@ -793,6 +817,15 @@ struct ServerContext {
     }
     greq.precomputed_preproc_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    {
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << greq.request_id << " items=" << greq.media_inputs.size()
+          << " preproc_lru_hits=" << lru_hits << " patches=" << running_patches
+          << " vis_toks=" << greq.precomputed_total_vis_tokens
+          << " preproc_ms=" << greq.precomputed_preproc_ms;
+      log_diag("ait-vision", oss.str());
+    }
     return Status::ok();
   }
 
@@ -803,13 +836,15 @@ struct ServerContext {
       std::shared_ptr<std::atomic<bool>>& client_ok_ptr,
       std::shared_ptr<std::chrono::steady_clock::time_point>& last_write_ptr) {
     greq.cancel_flag = std::make_shared<std::atomic<bool>>(false);
-    greq.cancel_check = [cfd, stream, cancel_flag = greq.cancel_flag, client_ok_ptr,
+    greq.cancel_check = [this, cfd, stream, req_id = greq.request_id,
+                         cancel_flag = greq.cancel_flag, client_ok_ptr,
                          last_write_ptr]() -> bool {
       if (g_shutdown_requested.load() || cancel_flag->load(std::memory_order_relaxed)) return true;
       if (client_ok_ptr && !client_ok_ptr->load(std::memory_order_relaxed)) return true;
       if (is_client_socket_disconnected(cfd)) {
         if (client_ok_ptr) client_ok_ptr->store(false, std::memory_order_relaxed);
         cancel_flag->store(true, std::memory_order_relaxed);
+        log_diag("ait-cancel", "id=" + req_id + " client TCP disconnect detected", true);
         return true;
       }
       // Emit SSE keepalive comments every ~2.5s during long Prefills or buffered tool calls
@@ -821,6 +856,7 @@ struct ServerContext {
           if (!send_str(cfd, ": keepalive\n\n")) {
             client_ok_ptr->store(false, std::memory_order_relaxed);
             cancel_flag->store(true, std::memory_order_relaxed);
+            log_diag("ait-cancel", "id=" + req_id + " SSE keepalive write failed", true);
             return true;
           }
           *last_write_ptr = now;
@@ -1232,30 +1268,6 @@ struct ServerContext {
     greq.request_id = "chatcmpl-" + std::to_string(seq);
     greq.stream = stream;
     greq.max_new_tokens = static_cast<uint32_t>(std::clamp<int64_t>(req_max_tokens, 1, 65536));
-    greq.sampling.temperature =
-        body.find("temperature") ? static_cast<float>(body.find("temperature")->as_double(0.7))
-                                 : 0.7f;
-    greq.sampling.top_p =
-        body.find("top_p") ? static_cast<float>(body.find("top_p")->as_double(0.95)) : 0.95f;
-    greq.sampling.top_k =
-        body.find("top_k") ? static_cast<int32_t>(body.find("top_k")->as_int(20)) : 20;
-    if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
-      greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
-    } else {
-      greq.sampling.seed = make_random_seed(seq);
-    }
-    if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
-      greq.sampling.presence_penalty =
-          std::clamp<float>(static_cast<float>(pp->as_double(0.0)), -2.0f, 2.0f);
-    }
-    if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
-      greq.sampling.frequency_penalty =
-          std::clamp<float>(static_cast<float>(fp->as_double(0.0)), -2.0f, 2.0f);
-    }
-    if (const auto* rp = body.find("repetition_penalty"); rp && rp->is_number()) {
-      greq.sampling.repetition_penalty =
-          std::clamp<float>(static_cast<float>(rp->as_double(1.0)), 0.1f, 5.0f);
-    }
 
     // Strict media extraction & single-pass vision preprocessing on HTTP worker thread
     Status mst = extract_media_inputs(*messages, greq.media_inputs);
@@ -1301,6 +1313,43 @@ struct ServerContext {
       return;
     }
 
+    // Official Qwen4 generation_config.json sampling defaults when omitted by caller:
+    //   Thinking ON  : temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
+    //   Thinking OFF : temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5 (when temp > 0)
+    const float def_temp = prefilled_think_open ? 1.0f : 0.7f;
+    const float def_top_p = prefilled_think_open ? 0.95f : 0.80f;
+    greq.sampling.temperature =
+        (body.find("temperature") && body.find("temperature")->is_number())
+            ? static_cast<float>(body.find("temperature")->as_double(def_temp))
+            : def_temp;
+    greq.sampling.top_p =
+        (body.find("top_p") && body.find("top_p")->is_number())
+            ? static_cast<float>(body.find("top_p")->as_double(def_top_p))
+            : def_top_p;
+    greq.sampling.top_k =
+        (body.find("top_k") && body.find("top_k")->is_number())
+            ? static_cast<int32_t>(body.find("top_k")->as_int(20))
+            : 20;
+    if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
+      greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
+    } else {
+      greq.sampling.seed = make_random_seed(seq);
+    }
+    if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
+      greq.sampling.presence_penalty =
+          std::clamp<float>(static_cast<float>(pp->as_double(0.0)), -2.0f, 2.0f);
+    } else if (!prefilled_think_open && greq.sampling.temperature > 0.0f) {
+      greq.sampling.presence_penalty = 1.5f;
+    }
+    if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
+      greq.sampling.frequency_penalty =
+          std::clamp<float>(static_cast<float>(fp->as_double(0.0)), -2.0f, 2.0f);
+    }
+    if (const auto* rp = body.find("repetition_penalty"); rp && rp->is_number()) {
+      greq.sampling.repetition_penalty =
+          std::clamp<float>(static_cast<float>(rp->as_double(1.0)), 0.1f, 5.0f);
+    }
+
     const uint32_t max_ctx = runner->runtime_config().max_context;
     if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
       send_error_json(cfd, 400,
@@ -1333,11 +1382,37 @@ struct ServerContext {
     uint64_t cached_prompt_tokens = 0;
     runtime::StreamedToken last_metrics;
     std::string final_reason = "stop";
+    const auto req_wall_t0 = std::chrono::steady_clock::now();
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
     auto last_write_ptr =
         std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
     wire_client_cancel_and_keepalive(cfd, stream, greq, client_ok_ptr, last_write_ptr);
+
+    auto log_req_summary = [&](int http_code, const std::string& err_msg) {
+      const bool cancelled = (greq.cancel_flag && greq.cancel_flag->load()) ||
+                             !client_ok_ptr->load(std::memory_order_relaxed);
+      const double wall_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_wall_t0)
+              .count();
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << greq.request_id << " ep=/v1/chat/completions http=" << http_code
+          << " stream=" << (stream ? 1 : 0)
+          << " profile=" << profile_name(runner->runtime_config().profile)
+          << " temp=" << greq.sampling.temperature << " top_p=" << greq.sampling.top_p
+          << " top_k=" << greq.sampling.top_k << " pres_pen=" << greq.sampling.presence_penalty
+          << " think=" << (prefilled_think_open ? 1 : 0)
+          << " prompt=" << greq.prompt_tokens.size()
+          << " cached=" << std::min<uint64_t>(cached_prompt_tokens, greq.prompt_tokens.size())
+          << " gen=" << completion_tokens << " finish=" << final_reason
+          << " cancel=" << (cancelled ? 1 : 0)
+          << " tools=" << parser.all_tool_calls().size()
+          << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
+          << " ttft_ms=" << last_metrics.ttft_ms << " decode_tps=" << last_metrics.decode_tps;
+      if (!err_msg.empty()) oss << " err=\"" << err_msg << "\"";
+      log_diag(http_code >= 500 ? "ait-err" : "ait-req", oss.str(), http_code >= 500);
+    };
 
     if (stream) {
       if (!send_sse_headers(cfd)) return;
@@ -1475,6 +1550,7 @@ struct ServerContext {
           err_ev["error"] = std::move(inner);
           send_str(cfd, "data: " + err_ev.dump() + "\n\n");
           send_str(cfd, "data: [DONE]\n\n");
+          log_req_summary(500, gst.message);
           return;
         }
         auto tail = parser.finish();
@@ -1490,6 +1566,9 @@ struct ServerContext {
         if (parser.has_tool_calls() && final_reason == "stop") final_reason = "tool_calls";
         emit_chunk(JsonValue::object(), JsonValue(final_reason), true);
         send_str(cfd, "data: [DONE]\n\n");
+        log_req_summary(200, "");
+      } else {
+        log_req_summary(499, "");
       }
     } else {
       std::string filtered_content;
@@ -1507,9 +1586,13 @@ struct ServerContext {
         if (tok.is_finished && !tok.finish_reason.empty()) final_reason = tok.finish_reason;
         return true;
       });
-      if (!client_ok_ptr->load(std::memory_order_relaxed)) return;
+      if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+        log_req_summary(499, "");
+        return;
+      }
       if (!gst) {
         send_error_json(cfd, 500, gst.message);
+        log_req_summary(500, gst.message);
         return;
       }
       auto tail = parser.finish();
@@ -1580,6 +1663,7 @@ struct ServerContext {
       resp["timings"] = std::move(metrics);
 
       send_json(cfd, 200, resp);
+      log_req_summary(200, "");
     }
   }
 
@@ -1866,30 +1950,6 @@ struct ServerContext {
     greq.request_id = "resp_" + std::to_string(seq);
     greq.stream = stream;
     greq.max_new_tokens = static_cast<uint32_t>(std::clamp<int64_t>(req_max_tokens, 1, 65536));
-    greq.sampling.temperature =
-        body.find("temperature") ? static_cast<float>(body.find("temperature")->as_double(0.7))
-                                 : 0.7f;
-    greq.sampling.top_p =
-        body.find("top_p") ? static_cast<float>(body.find("top_p")->as_double(0.95)) : 0.95f;
-    greq.sampling.top_k =
-        body.find("top_k") ? static_cast<int32_t>(body.find("top_k")->as_int(20)) : 20;
-    if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
-      greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
-    } else {
-      greq.sampling.seed = make_random_seed(seq);
-    }
-    if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
-      greq.sampling.presence_penalty =
-          std::clamp<float>(static_cast<float>(pp->as_double(0.0)), -2.0f, 2.0f);
-    }
-    if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
-      greq.sampling.frequency_penalty =
-          std::clamp<float>(static_cast<float>(fp->as_double(0.0)), -2.0f, 2.0f);
-    }
-    if (const auto* rp = body.find("repetition_penalty"); rp && rp->is_number()) {
-      greq.sampling.repetition_penalty =
-          std::clamp<float>(static_cast<float>(rp->as_double(1.0)), 0.1f, 5.0f);
-    }
 
     Status mst = extract_media_inputs(messages, greq.media_inputs);
     if (!mst) {
@@ -1926,6 +1986,40 @@ struct ServerContext {
       return;
     }
 
+    const float def_temp = prefilled_think_open ? 1.0f : 0.7f;
+    const float def_top_p = prefilled_think_open ? 0.95f : 0.80f;
+    greq.sampling.temperature =
+        (body.find("temperature") && body.find("temperature")->is_number())
+            ? static_cast<float>(body.find("temperature")->as_double(def_temp))
+            : def_temp;
+    greq.sampling.top_p =
+        (body.find("top_p") && body.find("top_p")->is_number())
+            ? static_cast<float>(body.find("top_p")->as_double(def_top_p))
+            : def_top_p;
+    greq.sampling.top_k =
+        (body.find("top_k") && body.find("top_k")->is_number())
+            ? static_cast<int32_t>(body.find("top_k")->as_int(20))
+            : 20;
+    if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
+      greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
+    } else {
+      greq.sampling.seed = make_random_seed(seq);
+    }
+    if (const auto* pp = body.find("presence_penalty"); pp && pp->is_number()) {
+      greq.sampling.presence_penalty =
+          std::clamp<float>(static_cast<float>(pp->as_double(0.0)), -2.0f, 2.0f);
+    } else if (!prefilled_think_open && greq.sampling.temperature > 0.0f) {
+      greq.sampling.presence_penalty = 1.5f;
+    }
+    if (const auto* fp = body.find("frequency_penalty"); fp && fp->is_number()) {
+      greq.sampling.frequency_penalty =
+          std::clamp<float>(static_cast<float>(fp->as_double(0.0)), -2.0f, 2.0f);
+    }
+    if (const auto* rp = body.find("repetition_penalty"); rp && rp->is_number()) {
+      greq.sampling.repetition_penalty =
+          std::clamp<float>(static_cast<float>(rp->as_double(1.0)), 0.1f, 5.0f);
+    }
+
     const uint32_t max_ctx = runner->runtime_config().max_context;
     if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
       send_error_json(cfd, 400,
@@ -1957,11 +2051,37 @@ struct ServerContext {
     host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools_ptr);
     uint32_t completion_tokens = 0;
     uint64_t cached_input_tokens = 0;
+    runtime::StreamedToken last_metrics;
+    const auto req_wall_t0 = std::chrono::steady_clock::now();
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
     auto last_write_ptr =
         std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
     wire_client_cancel_and_keepalive(cfd, stream, greq, client_ok_ptr, last_write_ptr);
+
+    auto log_resp_summary = [&](int http_code, const std::string& err_msg) {
+      const bool cancelled = (greq.cancel_flag && greq.cancel_flag->load()) ||
+                             !client_ok_ptr->load(std::memory_order_relaxed);
+      const double wall_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_wall_t0)
+              .count();
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << greq.request_id << " ep=/v1/responses http=" << http_code
+          << " stream=" << (stream ? 1 : 0)
+          << " profile=" << profile_name(runner->runtime_config().profile)
+          << " temp=" << greq.sampling.temperature << " top_p=" << greq.sampling.top_p
+          << " top_k=" << greq.sampling.top_k << " pres_pen=" << greq.sampling.presence_penalty
+          << " think=" << (prefilled_think_open ? 1 : 0)
+          << " prompt=" << greq.prompt_tokens.size()
+          << " cached=" << std::min<uint64_t>(cached_input_tokens, greq.prompt_tokens.size())
+          << " gen=" << completion_tokens << " cancel=" << (cancelled ? 1 : 0)
+          << " tools=" << parser.all_tool_calls().size()
+          << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
+          << " ttft_ms=" << last_metrics.ttft_ms << " decode_tps=" << last_metrics.decode_tps;
+      if (!err_msg.empty()) oss << " err=\"" << err_msg << "\"";
+      log_diag(http_code >= 500 ? "ait-err" : "ait-req", oss.str(), http_code >= 500);
+    };
 
     auto make_response_obj = [&](const std::string& status, const JsonValue& output_arr,
                                  bool with_usage) -> JsonValue {
@@ -2268,6 +2388,7 @@ struct ServerContext {
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         ++completion_tokens;
+        last_metrics = tok;
         cached_input_tokens = std::max<uint64_t>(
             cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
@@ -2286,6 +2407,7 @@ struct ServerContext {
           r["error"] = std::move(err);
           fp["response"] = std::move(r);
           emit_ev("response.failed", std::move(fp));
+          log_resp_summary(500, gst.message);
           return;
         }
         auto tail = parser.finish();
@@ -2304,11 +2426,15 @@ struct ServerContext {
         JsonValue cp = JsonValue::object();
         cp["response"] = make_response_obj("completed", final_output, true);
         emit_ev("response.completed", std::move(cp));
+        log_resp_summary(200, "");
+      } else {
+        log_resp_summary(499, "");
       }
     } else {
       std::string filtered_content;
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         ++completion_tokens;
+        last_metrics = tok;
         cached_input_tokens = std::max<uint64_t>(
             cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
@@ -2316,9 +2442,13 @@ struct ServerContext {
         if (stop_filter.triggered) return false;
         return true;
       });
-      if (!client_ok_ptr->load(std::memory_order_relaxed)) return;
+      if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+        log_resp_summary(499, "");
+        return;
+      }
       if (!gst) {
         send_error_json(cfd, 500, gst.message);
+        log_resp_summary(500, gst.message);
         return;
       }
       auto tail = parser.finish();
@@ -2371,6 +2501,7 @@ struct ServerContext {
       JsonValue resp = make_response_obj("completed", output, true);
       resp["output_text"] = final_text;
       send_json(cfd, 200, resp);
+      log_resp_summary(200, "");
     }
   }
 
@@ -2579,14 +2710,6 @@ struct ServerContext {
     greq.request_id = "msg_" + std::to_string(seq);
     greq.stream = stream;
     greq.max_new_tokens = static_cast<uint32_t>(std::clamp<int64_t>(req_max_tokens, 1, 65536));
-    greq.sampling.temperature =
-        body.find("temperature") ? static_cast<float>(body.find("temperature")->as_double(0.7))
-                                 : 0.7f;
-    greq.sampling.top_p =
-        body.find("top_p") ? static_cast<float>(body.find("top_p")->as_double(0.95)) : 0.95f;
-    greq.sampling.top_k =
-        body.find("top_k") ? static_cast<int32_t>(body.find("top_k")->as_int(20)) : 20;
-    greq.sampling.seed = make_random_seed(seq);
 
     Status mst = extract_media_inputs(messages, greq.media_inputs);
     if (!mst) {
@@ -2625,6 +2748,25 @@ struct ServerContext {
       return;
     }
 
+    const float def_temp = prefilled_think_open ? 1.0f : 0.7f;
+    const float def_top_p = prefilled_think_open ? 0.95f : 0.80f;
+    greq.sampling.temperature =
+        (body.find("temperature") && body.find("temperature")->is_number())
+            ? static_cast<float>(body.find("temperature")->as_double(def_temp))
+            : def_temp;
+    greq.sampling.top_p =
+        (body.find("top_p") && body.find("top_p")->is_number())
+            ? static_cast<float>(body.find("top_p")->as_double(def_top_p))
+            : def_top_p;
+    greq.sampling.top_k =
+        (body.find("top_k") && body.find("top_k")->is_number())
+            ? static_cast<int32_t>(body.find("top_k")->as_int(20))
+            : 20;
+    greq.sampling.seed = make_random_seed(seq);
+    if (!prefilled_think_open && greq.sampling.temperature > 0.0f) {
+      greq.sampling.presence_penalty = 1.5f;
+    }
+
     const uint32_t max_ctx = runner->runtime_config().max_context;
     if (greq.prompt_tokens.empty() || greq.prompt_tokens.size() >= max_ctx) {
       // Return HTTP 413 so Claude Code triggers automatic conversation compaction!
@@ -2653,7 +2795,10 @@ struct ServerContext {
 
     host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools_ptr);
     uint32_t completion_tokens = 0;
+    uint64_t cached_input_tokens = 0;
+    runtime::StreamedToken last_metrics;
     std::string raw_finish = "stop";
+    const auto req_wall_t0 = std::chrono::steady_clock::now();
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
     auto last_write_ptr =
@@ -2665,6 +2810,31 @@ struct ServerContext {
       if (parser.has_tool_calls()) return "tool_use";
       if (raw_finish == "length") return "max_tokens";
       return "end_turn";
+    };
+
+    auto log_msg_summary = [&](int http_code, const std::string& err_msg) {
+      const bool cancelled = (greq.cancel_flag && greq.cancel_flag->load()) ||
+                             !client_ok_ptr->load(std::memory_order_relaxed);
+      const double wall_ms =
+          std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - req_wall_t0)
+              .count();
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "id=" << greq.request_id << " ep=/v1/messages http=" << http_code
+          << " stream=" << (stream ? 1 : 0)
+          << " profile=" << profile_name(runner->runtime_config().profile)
+          << " temp=" << greq.sampling.temperature << " top_p=" << greq.sampling.top_p
+          << " top_k=" << greq.sampling.top_k << " pres_pen=" << greq.sampling.presence_penalty
+          << " think=" << (prefilled_think_open ? 1 : 0)
+          << " prompt=" << greq.prompt_tokens.size()
+          << " cached=" << std::min<uint64_t>(cached_input_tokens, greq.prompt_tokens.size())
+          << " gen=" << completion_tokens << " finish=" << map_stop_reason()
+          << " cancel=" << (cancelled ? 1 : 0)
+          << " tools=" << parser.all_tool_calls().size()
+          << " wall_ms=" << wall_ms << " vit_ms=" << last_metrics.vit_encode_ms
+          << " ttft_ms=" << last_metrics.ttft_ms << " decode_tps=" << last_metrics.decode_tps;
+      if (!err_msg.empty()) oss << " err=\"" << err_msg << "\"";
+      log_diag(http_code >= 500 ? "ait-err" : "ait-req", oss.str(), http_code >= 500);
     };
 
     if (stream) {
@@ -2683,7 +2853,6 @@ struct ServerContext {
       };
 
       // Emit message_start lazily once prefix cache hit count is known (first token or completion)
-      uint64_t cached_input_tokens = 0;
       bool message_started = false;
       auto ensure_message_started = [&]() -> bool {
         if (message_started) return true;
@@ -2837,6 +3006,7 @@ struct ServerContext {
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         ++completion_tokens;
+        last_metrics = tok;
         cached_input_tokens = std::max<uint64_t>(
             cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         if (!ensure_message_started()) return false;
@@ -2856,6 +3026,7 @@ struct ServerContext {
           inner["message"] = gst.message;
           ev["error"] = std::move(inner);
           emit_ev("error", ev);
+          log_msg_summary(500, gst.message);
           return;
         }
         if (!ensure_message_started()) return;
@@ -2893,12 +3064,15 @@ struct ServerContext {
         JsonValue mstop = JsonValue::object();
         mstop["type"] = "message_stop";
         emit_ev("message_stop", mstop);
+        log_msg_summary(200, "");
+      } else {
+        log_msg_summary(499, "");
       }
     } else {
-      uint64_t cached_input_tokens = 0;
       std::string filtered_content;
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         ++completion_tokens;
+        last_metrics = tok;
         cached_input_tokens = std::max<uint64_t>(
             cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
@@ -2907,9 +3081,13 @@ struct ServerContext {
         if (tok.is_finished && !tok.finish_reason.empty()) raw_finish = tok.finish_reason;
         return true;
       });
-      if (!client_ok_ptr->load(std::memory_order_relaxed)) return;
+      if (!client_ok_ptr->load(std::memory_order_relaxed)) {
+        log_msg_summary(499, "");
+        return;
+      }
       if (!gst) {
         send_anthropic_error_json(cfd, 500, "api_error", gst.message);
+        log_msg_summary(500, gst.message);
         return;
       }
       auto tail = parser.finish();
@@ -2942,6 +3120,10 @@ struct ServerContext {
         if (parse_json(tc.arguments_json, inp_obj, aerr) && inp_obj.is_object()) {
           tu["input"] = std::move(inp_obj);
         } else {
+          log_diag("ait-warn",
+                   "id=" + greq.request_id + " /v1/messages tool_use non-object args fallback: " +
+                       tc.name + " err=" + aerr,
+                   true);
           tu["input"] = JsonValue::object();
         }
         content.push_back(std::move(tu));
@@ -2966,6 +3148,7 @@ struct ServerContext {
       resp["usage"] = std::move(usage);
 
       send_json(cfd, 200, resp);
+      log_msg_summary(200, "");
     }
   }
 };
@@ -2982,6 +3165,8 @@ int run_http_server(const RuntimeConfig& cfg,
 
   ServerContext ctx;
   ctx.cfg = cfg;
+  const char* venv = std::getenv("AIT_VERBOSE_LOG");
+  ctx.verbose_log = cfg.verbose || (venv && venv[0] != '\0' && venv[0] != '0');
   ctx.runner = &runner;
   ctx.telemetry = &telemetry;
   ctx.webui_dir = resolve_webui_dir(cfg);

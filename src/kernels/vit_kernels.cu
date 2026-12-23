@@ -393,52 +393,56 @@ __global__ void vit_transpose_hpd_to_phd_kernel(
   dst[idx] = src[(static_cast<int64_t>(h) * bq + q) * D + d];
 }
 
-// Exact FP32-accumulated in-place BF16 row-wise softmax over SP_bf16 [num_rows, L] (1 CTA/row).
-// Caches the entire row in SMEM for L <= 16384 (<=32 KiB) so HBM is read ONCE and written ONCE!
-__global__ void vit_row_softmax_bf16_inplace_kernel(
-    __nv_bfloat16* __restrict__ SP_bf16,
+// Exact FP32 row-wise softmax over S_f32 [num_rows, L] -> P_bf16 [num_rows, L] (1 CTA/row).
+// Caches S_f32 in SMEM when L <= 11264 (<=45 KiB, covers 1080p L=8160!) -> 1 HBM read + 1 BF16 write!
+__global__ void vit_row_softmax_f32_to_bf16_kernel(
+    const float* __restrict__ S_f32,
+    __nv_bfloat16* __restrict__ P_bf16,
     int32_t L) {
   const int32_t row = blockIdx.x;
-  __nv_bfloat16* s_row = SP_bf16 + static_cast<int64_t>(row) * L;
+  const float* s_row = S_f32 + static_cast<int64_t>(row) * L;
+  __nv_bfloat16* p_row = P_bf16 + static_cast<int64_t>(row) * L;
 
-  if (L <= 16384) {
-    extern __shared__ __nv_bfloat16 smem_row[];
+  if (L <= 11264) {
+    extern __shared__ float smem_s[];
     float lmax = -INFINITY;
     for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-      const __nv_bfloat16 v = s_row[c];
-      smem_row[c] = v;
-      lmax = fmaxf(lmax, bf16_to_f32(v));
+      const float v = s_row[c];
+      smem_s[c] = v;
+      lmax = fmaxf(lmax, v);
     }
     const float rmax = block_reduce_max<256>(lmax);
 
     float lsum = 0.0f;
     for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-      lsum += __expf(bf16_to_f32(smem_row[c]) - rmax);
+      const float e = __expf(smem_s[c] - rmax);
+      smem_s[c] = e;
+      lsum += e;
     }
     const float rsum = block_reduce_sum<256>(lsum);
     const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
 
     for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-      s_row[c] = f32_to_bf16(__expf(bf16_to_f32(smem_row[c]) - rmax) * inv_sum);
+      p_row[c] = f32_to_bf16(smem_s[c] * inv_sum);
     }
     return;
   }
 
   float lmax = -INFINITY;
   for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-    lmax = fmaxf(lmax, bf16_to_f32(s_row[c]));
+    lmax = fmaxf(lmax, s_row[c]);
   }
   const float rmax = block_reduce_max<256>(lmax);
 
   float lsum = 0.0f;
   for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-    lsum += __expf(bf16_to_f32(s_row[c]) - rmax);
+    lsum += __expf(s_row[c] - rmax);
   }
   const float rsum = block_reduce_sum<256>(lsum);
   const float inv_sum = (rsum > 0.0f) ? (1.0f / rsum) : 0.0f;
 
   for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
-    s_row[c] = f32_to_bf16(__expf(bf16_to_f32(s_row[c]) - rmax) * inv_sum);
+    p_row[c] = f32_to_bf16(__expf(s_row[c] - rmax) * inv_sum);
   }
 }
 
@@ -621,7 +625,8 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
   cudaStream_t stream = as_stream(cuda_stream);
 
   // Fast Path: Tiled cuBLAS BF16 Tensor Core Strided-Batched Attention (CUBLAS_COMPUTE_32F)
-  // with single-buffer in-place BF16 SMEM softmax (3.3x less HBM traffic than separate FP32 S + BF16 P)!
+  // with LOSSLESS FP32 pre-softmax scores (S_f32 -> SMEM FP32 softmax -> P_bf16 -> GEMM 2)!
+  // Keeps exact FlashAttention-2 pre-softmax logit precision (critical for sharp OCR ViT heads!).
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
   if (eff_max_seq > 64 && workspace != nullptr && workspace_bytes >= 2ULL * 1024 * 1024) {
     cublasHandle_t handle = get_cublas_handle(q_bf16.device_id);
@@ -630,7 +635,7 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
                                          static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
     const size_t per_q_row_bytes =
         static_cast<size_t>(num_heads) *
-            (static_cast<size_t>(eff_max_seq) * sizeof(__nv_bfloat16) +
+            (static_cast<size_t>(eff_max_seq) * (sizeof(float) + sizeof(__nv_bfloat16)) +
              2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
         1024ULL;
     if (handle != nullptr && workspace_bytes > 2ULL * max_kv_bytes + per_q_row_bytes * 16ULL) {
@@ -662,7 +667,7 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
                                            static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
       const size_t act_row_bytes =
           static_cast<size_t>(num_heads) *
-              (static_cast<size_t>(actual_max_L) * sizeof(__nv_bfloat16) +
+              (static_cast<size_t>(actual_max_L) * (sizeof(float) + sizeof(__nv_bfloat16)) +
                2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
           1024ULL;
       if (actual_max_L > 64 && workspace_bytes > 2ULL * act_kv_bytes + act_row_bytes * 16ULL) {
@@ -686,7 +691,7 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
         const size_t rem_ws = (workspace_bytes > 2ULL * kv_bytes) ? (workspace_bytes - 2ULL * kv_bytes) : 0ULL;
         const size_t row_bytes =
             static_cast<size_t>(num_heads) *
-                (static_cast<size_t>(L) * sizeof(__nv_bfloat16) +
+                (static_cast<size_t>(L) * (sizeof(float) + sizeof(__nv_bfloat16)) +
                  2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
             1024ULL;
         int32_t max_bq = static_cast<int32_t>(rem_ws / std::max<size_t>(1, row_bytes));
@@ -705,15 +710,18 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
             V_base + seq_off, V_t, L, num_heads, head_dim);
 
         const int64_t stride_kv = static_cast<int64_t>(L) * head_dim;
-        const size_t smem_bytes = (L <= 16384) ? (static_cast<size_t>(L) * sizeof(__nv_bfloat16)) : 0ULL;
+        const size_t smem_bytes = (L <= 11264) ? (static_cast<size_t>(L) * sizeof(float)) : 0ULL;
 
         for (int32_t q0 = 0; q0 < L; q0 += max_bq) {
           const int32_t bq = std::min<int32_t>(max_bq, L - q0);
           const size_t qo_bytes = align256(static_cast<size_t>(num_heads) * static_cast<size_t>(bq) *
                                            static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16));
+          const size_t s_bytes = align256(static_cast<size_t>(num_heads) * static_cast<size_t>(bq) *
+                                          static_cast<size_t>(L) * sizeof(float));
           __nv_bfloat16* Q_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws);
           __nv_bfloat16* O_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws + qo_bytes);
-          __nv_bfloat16* SP_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws + 2ULL * qo_bytes);
+          float* S_tile = reinterpret_cast<float*>(tile_ws + 2ULL * qo_bytes);
+          __nv_bfloat16* P_tile = reinterpret_cast<__nv_bfloat16*>(tile_ws + 2ULL * qo_bytes + s_bytes);
 
           const int64_t q_elems = static_cast<int64_t>(bq) * num_heads * head_dim;
           const int q_blocks = static_cast<int>((q_elems + 255) / 256);
@@ -724,7 +732,7 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
           const int64_t stride_qo = static_cast<int64_t>(bq) * head_dim;
           const int64_t stride_sp = static_cast<int64_t>(bq) * L;
 
-          // GEMM 1: SP[h, bq, L] = softmax_scale * Q_tile[h, bq, D] @ K_t[h, L, D]^T (BF16 out, FP32 acc!)
+          // GEMM 1: S_tile[h, bq, L] = softmax_scale * Q_tile[h, bq, D] @ K_t[h, L, D]^T (EXACT FP32!)
           AIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
               handle, CUBLAS_OP_T, CUBLAS_OP_N,
               L, bq, head_dim,
@@ -732,19 +740,19 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
               K_t, CUDA_R_16BF, head_dim, stride_kv,
               Q_tile, CUDA_R_16BF, head_dim, stride_qo,
               &beta_zero,
-              SP_tile, CUDA_R_16BF, L, stride_sp,
+              S_tile, CUDA_R_32F, L, stride_sp,
               num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
-          // In-place SMEM-cached FP32-acc row softmax -> BF16 SP_tile[H * bq, L]
-          vit_row_softmax_bf16_inplace_kernel<<<num_heads * bq, 256, smem_bytes, stream>>>(SP_tile, L);
+          // Lossless SMEM-cached FP32 row softmax -> BF16 P_tile[H * bq, L] (ZERO S_tile write-back!)
+          vit_row_softmax_f32_to_bf16_kernel<<<num_heads * bq, 256, smem_bytes, stream>>>(S_tile, P_tile, L);
 
-          // GEMM 2: O_tile[h, bq, D] = SP_tile[h, bq, L] @ V_t[h, L, D] (BF16 out, FP32 acc!)
+          // GEMM 2: O_tile[h, bq, D] = P_tile[h, bq, L] @ V_t[h, L, D] (BF16 out, FP32 acc!)
           AIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(
               handle, CUBLAS_OP_N, CUBLAS_OP_N,
               head_dim, bq, L,
               &alpha_one,
               V_t, CUDA_R_16BF, head_dim, stride_kv,
-              SP_tile, CUDA_R_16BF, L, stride_sp,
+              P_tile, CUDA_R_16BF, L, stride_sp,
               &beta_zero,
               O_tile, CUDA_R_16BF, head_dim, stride_qo,
               num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
