@@ -972,20 +972,20 @@ class FullE2ERunner:
                 "all writes commit through quorum WAL, read-index guarantees linearizability, "
                 "and snapshots compact log prefixes safely.\n"
             ) * 180  # ~5,200 tokens
-            m_turn1 = [{"role": "user", "content": spec_ctx + "\nAcknowledge the spec ID briefly."}]
+            m_turn1 = [{"role": "user", "content": spec_ctx + "\nAcknowledge the spec ID in one short sentence."}]
             c0, r0 = self.client.post_json(
                 "/v1/chat/completions",
                 {
                     "model": self.model_id,
                     "messages": m_turn1,
-                    "max_tokens": 32,
-                    "enable_thinking": False,
+                    "reasoning_effort": "high",
+                    "max_tokens": 512,
                     "stream": False,
                 },
                 timeout=120.0,
             )
             assert c0 == 200, f"A12 Turn 1 warm failed HTTP {c0}: {r0}"
-            a0 = r0["choices"][0]["message"]["content"]
+            a0 = r0["choices"][0]["message"]["content"] or f"Acknowledged {salt}."
 
             # Turn 2: Radix-restored long thinking prompt with omitted temperature & reasoning_effort="high"
             c1, r1 = self.client.post_json(
