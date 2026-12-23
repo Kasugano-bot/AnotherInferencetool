@@ -1,12 +1,16 @@
 #include "ait/comm.h"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -48,6 +52,18 @@ __device__ __forceinline__ uint16_t ld_cv_u16(const uint16_t* addr) {
   uint16_t v;
   asm volatile("ld.global.cv.u16 %0, [%1];" : "=h"(v) : "l"(addr));
   return v;
+}
+
+__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_u8_comm(float x) {
+  x = fminf(fmaxf(x, -448.0f), 448.0f);
+  __nv_fp8_e4m3 v(x);
+  return v.__x;
+}
+
+__device__ __forceinline__ float fp8_e4m3_u8_to_f32_comm(uint8_t bits) {
+  __nv_fp8_e4m3 v;
+  v.__x = bits;
+  return static_cast<float>(v);
 }
 
 // Add two packed uint4 vectors containing 8x BF16 each (in FP32 for exact precision).
@@ -650,6 +666,226 @@ __global__ void allreduce_hc_inject_large_bf16_kernel(
 }
 
 // ---------------------------------------------------------------------------
+// 4B. FP8-E4M3 (Group-128 FP16 Scale) Quantized Prefill AllReduce + HC-4 Inject
+//     100% 128-bit `uint4` coalesced PCIe WC writes & `ld.global.cv.v4.u32` reads!
+//     Cuts PCIe Gen4 x8 payload strictly in HALF (8 MB -> 4.06 MB for T=2048)!
+//     SYMMETRIC DEQUANT INVARIANT: Both GPU 0 and GPU 1 sum
+//       dequant(quant(local)) + dequant(quant(peer))
+//     in IEEE-754 FP32 (strictly commutative -> 100% BIT-EXACT identical hc_stream
+//     across both GPUs so replicated MoE routers & Indexers NEVER diverge!).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float subgrp8_max_f32(float v) {
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
+  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+  return v;
+}
+
+__device__ __forceinline__ uint4 quant16_bf16_to_fp8_u4(
+    uint4 v0, uint4 v1, float inv_s) {
+  const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+  const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+  auto pack4 = [&](const __nv_bfloat162 p0, const __nv_bfloat162 p1) -> uint32_t {
+    const float2 f0 = __bfloat1622float2(p0);
+    const float2 f1 = __bfloat1622float2(p1);
+    const uint32_t q0 = f32_to_fp8_e4m3_u8_comm(f0.x * inv_s);
+    const uint32_t q1 = f32_to_fp8_e4m3_u8_comm(f0.y * inv_s);
+    const uint32_t q2 = f32_to_fp8_e4m3_u8_comm(f1.x * inv_s);
+    const uint32_t q3 = f32_to_fp8_e4m3_u8_comm(f1.y * inv_s);
+    return q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
+  };
+  return make_uint4(pack4(b0[0], b0[1]), pack4(b0[2], b0[3]),
+                    pack4(b1[0], b1[1]), pack4(b1[2], b1[3]));
+}
+
+__device__ __forceinline__ float max16_bf16_u4(uint4 v0, uint4 v1) {
+  const __nv_bfloat162* b0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
+  const __nv_bfloat162* b1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
+  float m = 0.0f;
+  #pragma unroll
+  for (int p = 0; p < 4; ++p) {
+    const float2 f0 = __bfloat1622float2(b0[p]);
+    const float2 f1 = __bfloat1622float2(b1[p]);
+    m = fmaxf(m, fmaxf(fabsf(f0.x), fabsf(f0.y)));
+    m = fmaxf(m, fmaxf(fabsf(f1.x), fabsf(f1.y)));
+  }
+  return m;
+}
+
+__global__ void allreduce_hc_inject_large_fp8_kernel(
+    const __nv_bfloat16* __restrict__ d_partial_in,
+    const float* __restrict__ d_inj_weights,
+    __nv_bfloat16* __restrict__ d_hc_stream_inout,
+    int32_t num_tokens,
+    int32_t hidden_size,
+    int32_t hc_count,
+    uint8_t* __restrict__ my_mb0,
+    uint8_t* __restrict__ my_mb1,
+    const uint8_t* __restrict__ peer_mb0,
+    const uint8_t* __restrict__ peer_mb1,
+    uint32_t* __restrict__ my_flags0,
+    uint32_t* __restrict__ my_flags1,
+    const uint32_t* __restrict__ peer_flags0,
+    const uint32_t* __restrict__ peer_flags1,
+    uint32_t* __restrict__ d_block_epochs,
+    const uint32_t* __restrict__ d_abort_flag,
+    uint32_t* __restrict__ d_timed_out,
+    uint64_t max_spin_cycles) {
+  const int bid = blockIdx.x;
+  __shared__ uint32_t s_epoch;
+  __shared__ int s_aborted;
+  __shared__ float s_fp8_lut[256];
+  __shared__ __align__(16) uint16_t s_scales[32];
+
+  s_fp8_lut[threadIdx.x] = fp8_e4m3_u8_to_f32_comm(static_cast<uint8_t>(threadIdx.x));
+  if (threadIdx.x == 0) {
+    uint32_t ep = d_block_epochs[bid] + 1u;
+    d_block_epochs[bid] = ep;
+    s_epoch = ep;
+    s_aborted = 0;
+  }
+  __syncthreads();
+  const uint32_t epoch = s_epoch;
+  const uint32_t slot = epoch & 1u;
+
+  uint8_t* my_mb = slot ? my_mb1 : my_mb0;
+  const uint8_t* peer_mb = slot ? peer_mb1 : peer_mb0;
+  uint32_t* my_flag = (slot ? my_flags1 : my_flags0) + bid * kFlagStrideU32;
+  const uint32_t* peer_flag = (slot ? peer_flags1 : peer_flags0) + bid * kFlagStrideU32;
+
+  const int32_t groups_per_tok = hidden_size >> 7;  // hidden_size / 128
+  const size_t total_groups = static_cast<size_t>(num_tokens) * static_cast<size_t>(groups_per_tok);
+  const size_t scale_off = (total_groups * 128ULL + 255ULL) & ~255ULL;
+
+  uint4* my_fp8_u4 = reinterpret_cast<uint4*>(my_mb);
+  uint16_t* my_scales_u16 = reinterpret_cast<uint16_t*>(my_mb + scale_off);
+  const uint4* peer_fp8_u4 = reinterpret_cast<const uint4*>(peer_mb);
+  const uint16_t* peer_scales_u16 = reinterpret_cast<const uint16_t*>(peer_mb + scale_off);
+
+  // Align each CTA's group range to 32-group (4096B FP8 + 64B scale) boundaries for 100% uint4 alignment!
+  const size_t total_tiles32 = (total_groups + 31ULL) >> 5;
+  const size_t tiles_per_blk = (total_tiles32 + gridDim.x - 1) / gridDim.x;
+  const size_t t_start = static_cast<size_t>(bid) * tiles_per_blk;
+  const size_t t_end = min(t_start + tiles_per_blk, total_tiles32);
+
+  // 256 threads = 32 sub-groups of 8 lanes; each lane handles 16 elements = 2 uint4 BF16 = 1 uint4 FP8!
+  const int32_t sg = threadIdx.x >> 3;  // 0..31 (group offset within 32-group tile)
+  const int32_t sl = threadIdx.x & 7;   // 0..7  (16-elem chunk within 128-elem group)
+  const uint4* in_u4 = reinterpret_cast<const uint4*>(d_partial_in);
+
+  // Phase 1: 128-bit coalesced quantize -> 4096B uint4 FP8 burst + 64B uint4 scale burst into WC mailbox!
+  for (size_t tile = t_start; tile < t_end; ++tile) {
+    const size_t g0 = tile << 5;
+    const size_t g = g0 + static_cast<size_t>(sg);
+    if (g < total_groups) {
+      const uint4 v0 = in_u4[g * 16ULL + sl * 2];
+      const uint4 v1 = in_u4[g * 16ULL + sl * 2 + 1];
+      const float amax = subgrp8_max_f32(max16_bf16_u4(v0, v1));
+      const __half sh = __float2half(fmaxf(amax * (1.0f / 448.0f), 1e-7f));
+      const float sf = __half2float(sh);
+      const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
+      if (sl == 0) {
+        s_scales[sg] = *reinterpret_cast<const uint16_t*>(&sh);
+      }
+      my_fp8_u4[g * 8ULL + sl] = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
+    }
+    __syncthreads();
+    if (g0 + 32ULL <= total_groups) {
+      if (threadIdx.x < 4) {
+        reinterpret_cast<uint4*>(my_scales_u16 + g0)[threadIdx.x] =
+            reinterpret_cast<const uint4*>(s_scales)[threadIdx.x];
+      }
+    } else if (threadIdx.x < 32 && g0 + threadIdx.x < total_groups) {
+      my_scales_u16[g0 + threadIdx.x] = s_scales[threadIdx.x];
+    }
+    __syncthreads();
+  }
+
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    st_release_sys_u32(my_flag, epoch);
+    if (!spin_wait_epoch(peer_flag, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
+      s_aborted = 1;
+    }
+  }
+  __syncthreads();
+  if (s_aborted) return;
+
+  // Phase 2: 128-bit `ld.global.cv.v4.u32` PCIe bursts + symmetric local dequant + 128-bit HC-4 inject!
+  const size_t u4_h = static_cast<size_t>(hidden_size >> 3);  // 8 BF16s per uint4
+  uint4* hc_u4 = reinterpret_cast<uint4*>(d_hc_stream_inout);
+
+  for (size_t tile = t_start; tile < t_end; ++tile) {
+    const size_t g0 = tile << 5;
+    if (g0 + 32ULL <= total_groups) {
+      if (threadIdx.x < 4) {
+        reinterpret_cast<uint4*>(s_scales)[threadIdx.x] =
+            ld_cv_u4(reinterpret_cast<const uint4*>(peer_scales_u16 + g0) + threadIdx.x);
+      }
+    } else if (threadIdx.x < 32 && g0 + threadIdx.x < total_groups) {
+      s_scales[threadIdx.x] = ld_cv_u16(&peer_scales_u16[g0 + threadIdx.x]);
+    }
+    __syncthreads();
+
+    const size_t g = g0 + static_cast<size_t>(sg);
+    if (g < total_groups) {
+      const uint16_t p_sc_u16 = s_scales[sg];
+      const float peer_sf = __half2float(*reinterpret_cast<const __half*>(&p_sc_u16));
+      const uint4 peer_q = ld_cv_u4(&peer_fp8_u4[g * 8ULL + sl]);
+
+      const uint4 v0 = in_u4[g * 16ULL + sl * 2];
+      const uint4 v1 = in_u4[g * 16ULL + sl * 2 + 1];
+      const float amax = subgrp8_max_f32(max16_bf16_u4(v0, v1));
+      const __half sh = __float2half(fmaxf(amax * (1.0f / 448.0f), 1e-7f));
+      const float my_sf = __half2float(sh);
+      const float inv_s = (my_sf > 0.0f) ? (1.0f / my_sf) : 0.0f;
+      const uint4 my_q = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
+
+      auto sum4_to_bf16x4 = [&](uint32_t mq, uint32_t pq, __nv_bfloat162& out0, __nv_bfloat162& out1) {
+        const float a0 = s_fp8_lut[mq & 0xffu] * my_sf + s_fp8_lut[pq & 0xffu] * peer_sf;
+        const float a1 = s_fp8_lut[(mq >> 8) & 0xffu] * my_sf + s_fp8_lut[(pq >> 8) & 0xffu] * peer_sf;
+        const float a2 = s_fp8_lut[(mq >> 16) & 0xffu] * my_sf + s_fp8_lut[(pq >> 16) & 0xffu] * peer_sf;
+        const float a3 = s_fp8_lut[(mq >> 24) & 0xffu] * my_sf + s_fp8_lut[(pq >> 24) & 0xffu] * peer_sf;
+        out0 = __floats2bfloat162_rn(a0, a1);
+        out1 = __floats2bfloat162_rn(a2, a3);
+      };
+
+      __nv_bfloat162 s0[4], s1[4];
+      sum4_to_bf16x4(my_q.x, peer_q.x, s0[0], s0[1]);
+      sum4_to_bf16x4(my_q.y, peer_q.y, s0[2], s0[3]);
+      sum4_to_bf16x4(my_q.z, peer_q.z, s1[0], s1[1]);
+      sum4_to_bf16x4(my_q.w, peer_q.w, s1[2], s1[3]);
+
+      const int32_t t = static_cast<int32_t>(g / static_cast<size_t>(groups_per_tok));
+      const int32_t g_in_t = static_cast<int32_t>(g % static_cast<size_t>(groups_per_tok));
+      const size_t u4_col0 = static_cast<size_t>(g_in_t) * 16ULL + static_cast<size_t>(sl) * 2ULL;
+      const size_t hc_tok_base = static_cast<size_t>(t) * static_cast<size_t>(hc_count) * u4_h;
+
+      for (int32_t s = 0; s < hc_count; ++s) {
+        const float w = __ldg(&d_inj_weights[static_cast<size_t>(t) * hc_count + s]);
+        const size_t idx0 = hc_tok_base + static_cast<size_t>(s) * u4_h + u4_col0;
+        uint4 c0 = hc_u4[idx0];
+        uint4 c1 = hc_u4[idx0 + 1];
+        __nv_bfloat162* c0_2 = reinterpret_cast<__nv_bfloat162*>(&c0);
+        __nv_bfloat162* c1_2 = reinterpret_cast<__nv_bfloat162*>(&c1);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const float2 fc0 = __bfloat1622float2(c0_2[p]);
+          const float2 fs0 = __bfloat1622float2(s0[p]);
+          c0_2[p] = __floats2bfloat162_rn(fc0.x + fs0.x * w, fc0.y + fs0.y * w);
+          const float2 fc1 = __bfloat1622float2(c1_2[p]);
+          const float2 fs1 = __bfloat1622float2(s1[p]);
+          c1_2[p] = __floats2bfloat162_rn(fc1.x + fs1.x * w, fc1.y + fs1.y * w);
+        }
+        hc_u4[idx0] = c0;
+        hc_u4[idx0 + 1] = c1;
+      }
+    }
+    __syncthreads();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 5. AllGather BF16 (Small & Large)
 //    rank 0 writes [0 .. local_n), rank 1 writes [local_n .. 2*local_n)
 // ---------------------------------------------------------------------------
@@ -875,6 +1111,7 @@ struct DualGpuComm::Impl {
   std::atomic<uint64_t> ar_calls{0};
   std::atomic<uint64_t> ar_bytes{0};
   double measured_4kb_us = 0.0;
+  bool enable_fp8_prefill_ar = true;
 
   int rank_of(int gpu_id) const {
     if (gpu_id == gpus[0]) return 0;
@@ -936,6 +1173,10 @@ Status DualGpuComm::init(int gpu0, int gpu1, CommTransport requested, size_t max
   impl_->gpus[0] = gpu0;
   impl_->gpus[1] = gpu1;
   impl_->max_payload_bytes = max_payload_bytes;
+  if (const char* env_no_fp8 = std::getenv("AIT_DISABLE_FP8_ALLREDUCE");
+      env_no_fp8 != nullptr && env_no_fp8[0] == '1') {
+    impl_->enable_fp8_prefill_ar = false;
+  }
 
   const unsigned int wc_flags =
       cudaHostAllocMapped | cudaHostAllocWriteCombined | cudaHostAllocPortable;
@@ -1322,6 +1563,41 @@ Status DualGpuComm::all_reduce_hc_inject_bf16(int gpu_id,
         impl_->timed_out_ptr(r),
         impl_->max_spin_cycles[r]);
     st = cuda_err(cudaGetLastError(), "allreduce_hc_inject_small_bf16_kernel");
+  } else if (impl_->enable_fp8_prefill_ar && num_tokens >= 32 && (hidden_size >= 128) &&
+             ((hidden_size & 127) == 0)) {
+    const size_t bytes_per_tok =
+        static_cast<size_t>(hidden_size) + static_cast<size_t>(hidden_size >> 7) * sizeof(uint16_t);
+    const size_t usable_mb =
+        (impl_->max_payload_bytes > 512ULL) ? (impl_->max_payload_bytes - 512ULL) : impl_->max_payload_bytes;
+    const int32_t max_toks = std::max<int32_t>(1, static_cast<int32_t>(usable_mb / bytes_per_tok));
+    int32_t t_off = 0;
+    while (t_off < num_tokens) {
+      int32_t t_chunk = (num_tokens - t_off > max_toks) ? max_toks : (num_tokens - t_off);
+      allreduce_hc_inject_large_fp8_kernel<<<kLargeBlocks, 256, 0, stream>>>(
+          reinterpret_cast<const __nv_bfloat16*>(d_partial_in) +
+              static_cast<size_t>(t_off) * hidden_size,
+          reinterpret_cast<const float*>(d_inj_weights) + static_cast<size_t>(t_off) * hc_count,
+          reinterpret_cast<__nv_bfloat16*>(d_hc_stream_inout) +
+              static_cast<size_t>(t_off) * hc_count * hidden_size,
+          t_chunk,
+          hidden_size,
+          hc_count,
+          impl_->large_mb_dev[r][r][0],
+          impl_->large_mb_dev[r][r][1],
+          impl_->large_mb_dev[r][p][0],
+          impl_->large_mb_dev[r][p][1],
+          impl_->large_flag_ptr(r, r, 0),
+          impl_->large_flag_ptr(r, r, 1),
+          impl_->large_flag_ptr(r, p, 0),
+          impl_->large_flag_ptr(r, p, 1),
+          impl_->d_epoch_large[r],
+          impl_->abort_flag_ptr(r),
+          impl_->timed_out_ptr(r),
+          impl_->max_spin_cycles[r]);
+      st = cuda_err(cudaGetLastError(), "allreduce_hc_inject_large_fp8_kernel");
+      if (!st) return st;
+      t_off += t_chunk;
+    }
   } else {
     const int32_t max_toks =
         static_cast<int32_t>(impl_->max_payload_bytes / (static_cast<size_t>(hidden_size) * 2));

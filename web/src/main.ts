@@ -29,6 +29,7 @@ class ConsoleApp {
   private toast: ToastManager;
 
   private telemetryView: TelemetryView;
+  private playgroundView: PlaygroundView;
   private benchmarkView: BenchmarkView;
 
   private connPillEl = document.getElementById('conn-status-pill') as HTMLButtonElement;
@@ -49,7 +50,7 @@ class ConsoleApp {
       document.getElementById('telemetry-mount') as HTMLElement
     );
 
-    new PlaygroundView(
+    this.playgroundView = new PlaygroundView(
       document.getElementById('playground-chat-mount') as HTMLElement,
       document.getElementById('playground-controls-mount') as HTMLElement,
       {
@@ -62,6 +63,7 @@ class ConsoleApp {
       document.getElementById('playground-bench-mount') as HTMLElement,
       {
         getProfile: () => this.activeProfile,
+        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? 4,
         notify: (msg, variant) => this.toast.show(msg, variant),
       }
     );
@@ -182,7 +184,7 @@ class ConsoleApp {
 
     const kvMode = target === 'speed' ? 'fp4-vram' : 'fp8-tiered';
     const engramMode = this.latestSnapshot?.engine.engramMode ?? 'ram-fp8';
-    const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? 3;
+    const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? 4;
     const label = target === 'speed' ? '极速 W4' : '高保真 W8';
 
     try {
@@ -328,6 +330,7 @@ class ConsoleApp {
     }
 
     this.telemetryView.update(snap, this.tpsHistory);
+    this.playgroundView.setMtpSteps(snap.engine.mtpSteps);
   }
 }
 
