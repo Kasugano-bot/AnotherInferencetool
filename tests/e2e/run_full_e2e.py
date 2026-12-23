@@ -367,10 +367,17 @@ class TelemetryWatchdog:
 
 
 class FullE2ERunner:
-    def __init__(self, base_url: str, ffmpeg_cmd: Optional[List[str]], skip_256k: bool = False):
+    def __init__(
+        self,
+        base_url: str,
+        ffmpeg_cmd: Optional[List[str]],
+        skip_256k: bool = False,
+        target_profile: str = "speed",
+    ):
         self.client = HttpClient(base_url)
         self.ffmpeg_cmd = ffmpeg_cmd
         self.skip_256k = skip_256k
+        self.target_profile = target_profile
         self.outcomes: List[TestOutcome] = []
         self.model_id = "Qwen/Qwen4-35B-A3B"
 
@@ -1305,8 +1312,8 @@ class FullE2ERunner:
         return content, metrics
 
     def suite_c(self) -> None:
-        print("\n=== SUITE C: Real Multimodal Images (speed & fidelity) ===", flush=True)
-        switch_profile(self.client, "speed")
+        print(f"\n=== SUITE C: Real Multimodal Images (target={self.target_profile}) ===", flush=True)
+        switch_profile(self.client, self.target_profile)
 
         def c1_ocr_code_9427() -> Tuple[str, Dict[str, Any]]:
             uri = media_gen.to_data_uri(self.png_code_9427, "image/png")
@@ -1566,7 +1573,7 @@ class FullE2ERunner:
                 assert "11" in t3 and "22" in t3, f"Fidelity 2-image failed: {t3!r}"
                 return f"fidelity OK: 9427 + RGBA 7319 + 2-img (11 & 22) (vit={m1.get('vit_encode_ms', 0):.1f}ms)", m1
             finally:
-                switch_profile(self.client, "speed")
+                switch_profile(self.client, self.target_profile)
 
         def c11_long_multimodal_prompt_over_2048_chunk() -> Tuple[str, Dict[str, Any]]:
             # Multimodal prompt > 2500 tokens crossing prefill_chunk=2048 with MTP enabled!
@@ -1771,7 +1778,7 @@ class FullE2ERunner:
                 rounds["b4"] = m4
                 return f"fidelity 2x(B=2)+B=4 ZERO deadlock! {d4}", rounds
             finally:
-                switch_profile(self.client, "speed")
+                switch_profile(self.client, self.target_profile)
 
         def e3_multimodal_plus_text_concurrent_b2() -> Tuple[str, Dict[str, Any]]:
             switch_profile(self.client, "speed")
@@ -1964,8 +1971,8 @@ class FullE2ERunner:
     # SUITE F: Abrupt TCP Disconnects & Emergency Cancel
     # =========================================================================
     def suite_f(self) -> None:
-        print("\n=== SUITE F: Abrupt TCP Disconnects & Emergency Cancel ===", flush=True)
-        switch_profile(self.client, "speed")
+        print(f"\n=== SUITE F: Abrupt TCP Disconnects & Emergency Cancel ({self.target_profile}) ===", flush=True)
+        switch_profile(self.client, self.target_profile)
 
         def f1_disconnect_mid_decode_stream_true() -> Tuple[str, Dict[str, Any]]:
             s = send_raw_post_and_get_socket(
@@ -2438,7 +2445,7 @@ class FullE2ERunner:
                     {"pt32": pt32, "pt96": pt96, "dt96_s": dt96},
                 )
             finally:
-                switch_profile(self.client, "speed")
+                switch_profile(self.client, self.target_profile)
 
         def g4_speed_256k_context_check() -> Tuple[str, Dict[str, Any]]:
             switch_profile(self.client, "speed")

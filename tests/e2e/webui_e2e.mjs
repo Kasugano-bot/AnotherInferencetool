@@ -27,6 +27,7 @@ function parseArgs(argv) {
     outDir: path.join(os.tmpdir(), 'ait_webui_e2e'),
     jsonOut: '',
     chromePath: '',
+    profile: 'speed',
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -34,6 +35,7 @@ function parseArgs(argv) {
     else if (a === '--out-dir' && argv[i + 1]) opts.outDir = argv[++i];
     else if (a === '--json-out' && argv[i + 1]) opts.jsonOut = argv[++i];
     else if (a === '--chrome' && argv[i + 1]) opts.chromePath = argv[++i];
+    else if (a === '--profile' && argv[i + 1]) opts.profile = argv[++i];
   }
   return opts;
 }
@@ -266,26 +268,27 @@ async function main() {
       failedRequests.push(`${p.errorText || 'load failed'} (${p.type})`);
     });
 
-    console.log(`\n=== SUITE H: Real Interactive WebUI E2E (${opts.baseUrl}) ===`);
+    console.log(`\n=== SUITE H: Real Interactive WebUI E2E (${opts.baseUrl}, profile=${opts.profile}) ===`);
 
-    // Ensure starting on speed & cleanly idle (wait briefly if transient external traffic is finishing)
+    // Ensure starting on requested profile & cleanly idle (wait briefly if transient external traffic is finishing)
     for (let i = 0; i < 60; i += 1) {
       const h = await fetchHealth(opts.baseUrl);
       if (Number(h.active_requests || 0) === 0 && Number(h.queued_requests || 0) === 0) break;
       await sleep(500);
     }
     const initHealth = await fetchHealth(opts.baseUrl);
-    if (initHealth.profile !== 'speed') {
+    if (initHealth.profile !== opts.profile) {
+      const targetKv = opts.profile === 'fidelity' ? 'fp8-tiered' : 'fp4-vram';
       await fetch(`${opts.baseUrl}/api/config/profile`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ profile: 'speed', kv_mode: 'fp4-vram' }),
+        body: JSON.stringify({ profile: opts.profile, kv_mode: targetKv }),
       });
     }
 
     await cdp.send('Page.navigate', { url: `${opts.baseUrl}/` });
 
-    // H1: LIVE SSE / 实时连接 + 0/4 idle slots + GPU cards + zero Demo remnants
+    // H1: LIVE SSE / 实时连接 + 0/4 idle slots + idle 0.0 tok/s + GPU cards + zero Demo remnants
     await runCase('H1_live_sse_telemetry_idle', async () => {
       const connLabel = await cdp.waitFor(
         `(() => {
@@ -301,20 +304,26 @@ async function main() {
       const diag = await cdp.eval(`(() => {
         const body = document.body.innerText || '';
         const slots = (document.querySelector('#tel-batch-slots')?.textContent || body).trim();
+        const tpsEl = document.querySelector('#tel-tps, [data-ref="decodeTps"], .metric-big');
+        const tpsText = (tpsEl?.textContent || '').trim();
+        const hasIdleHint = /待机|idle/i.test(body);
         const hasGpu0 = /GPU\\s*0/i.test(body);
         const hasGpu1 = /GPU\\s*1/i.test(body);
         const hasNaN = /\\bNaN\\b|\\bundefined\\b/.test(body);
         const hasDemo = /DEMO PREVIEW/i.test(body);
-        return { slots, hasGpu0, hasGpu1, hasNaN, hasDemo, title: document.title };
+        return { slots, tpsText, hasIdleHint, hasGpu0, hasGpu1, hasNaN, hasDemo, title: document.title };
       })()`);
       if (!diag.hasGpu0 || !diag.hasGpu1) throw new Error(`Missing GPU0/GPU1 telemetry cards: ${JSON.stringify(diag)}`);
       if (diag.hasNaN) throw new Error(`Rendered NaN/undefined in telemetry UI`);
       if (diag.hasDemo) throw new Error(`DEMO PREVIEW remnant still visible in live UI`);
       if (!/0\s*\/\s*4/.test(diag.slots)) throw new Error(`Expected 0 / 4 idle slots, saw: ${diag.slots}`);
+      if (diag.tpsText && !/^0(\.0)?$/.test(diag.tpsText.replace(/[^\d.]/g, ''))) {
+        throw new Error(`Expected idle Decode TPS = 0.0 tok/s, saw: ${diag.tpsText}`);
+      }
       const shot = path.join(opts.outDir, 'webui_h1_telemetry.png');
       await cdp.screenshot(shot);
-      screenshots.push({ path: shot, caption: 'Live WebUI Telemetry IDLE 0/4 slots' });
-      return `conn=${connLabel}, slots=${diag.slots.slice(0, 32)}, GPU0+GPU1 OK, 0 NaN`;
+      screenshots.push({ path: shot, caption: `Live WebUI Telemetry IDLE 0/4 slots (${opts.profile})` });
+      return `conn=${connLabel}, slots=${diag.slots.slice(0, 32)}, idle_tps=${diag.tpsText || '0.0'}, idleHint=${diag.hasIdleHint}, GPU0+GPU1 OK`;
     });
 
     // H2: Interactive Playground Text Chat
@@ -438,34 +447,37 @@ async function main() {
       return `UI uploaded PNG & displayed ${JSON.stringify(answer.text.slice(0, 50))} (${answer.metrics.slice(0, 60)})`;
     });
 
-    // H4: Interactive SPEED <-> FIDELITY profile hot-switch
+    // H4: Interactive SPEED <-> FIDELITY profile hot-switch (returns to opts.profile!)
     await runCase('H4_profile_switch_speed_fidelity', async () => {
-      await cdp.eval(`document.querySelector('#btn-profile-fidelity')?.click();`);
-      await cdp.waitFor(
-        `(() => {
-          const b = document.querySelector('#btn-profile-fidelity');
-          return b && !b.disabled && b.getAttribute('aria-pressed') === 'true';
-        })()`,
-        25000,
-        250,
-        'fidelity profile button active'
-      );
-      const hFid = await fetchHealth(opts.baseUrl);
-      if (hFid.profile !== 'fidelity') throw new Error(`Expected backend profile=fidelity, got ${hFid.profile}`);
+      const first = opts.profile === 'fidelity' ? 'speed' : 'fidelity';
+      const back = opts.profile === 'fidelity' ? 'fidelity' : 'speed';
 
-      await cdp.eval(`document.querySelector('#btn-profile-speed')?.click();`);
+      await cdp.eval(`document.querySelector('#btn-profile-${first}')?.click();`);
       await cdp.waitFor(
         `(() => {
-          const b = document.querySelector('#btn-profile-speed');
+          const b = document.querySelector('#btn-profile-${first}');
           return b && !b.disabled && b.getAttribute('aria-pressed') === 'true';
         })()`,
         25000,
         250,
-        'speed profile button active'
+        `${first} profile button active`
       );
-      const hSpd = await fetchHealth(opts.baseUrl);
-      if (hSpd.profile !== 'speed') throw new Error(`Expected backend profile=speed, got ${hSpd.profile}`);
-      return 'UI switched speed -> fidelity -> speed (verified live /health)';
+      const h1 = await fetchHealth(opts.baseUrl);
+      if (h1.profile !== first) throw new Error(`Expected backend profile=${first}, got ${h1.profile}`);
+
+      await cdp.eval(`document.querySelector('#btn-profile-${back}')?.click();`);
+      await cdp.waitFor(
+        `(() => {
+          const b = document.querySelector('#btn-profile-${back}');
+          return b && !b.disabled && b.getAttribute('aria-pressed') === 'true';
+        })()`,
+        25000,
+        250,
+        `${back} profile button active`
+      );
+      const h2 = await fetchHealth(opts.baseUrl);
+      if (h2.profile !== back) throw new Error(`Expected backend profile=${back}, got ${h2.profile}`);
+      return `UI switched ${back} -> ${first} -> ${back} (verified live /health)`;
     });
 
     // H5: Interactive CANCEL ALL / 中止全部 button under active 2-way load

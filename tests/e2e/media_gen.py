@@ -228,6 +228,11 @@ def make_extreme_tall_png(width: int = 128, height: int = 768) -> bytes:
     return encode_png(width, height, rows, color_type=2)
 
 
+def make_ultra_wide_png(text: str = "WIDE 5193", width: int = 1024, height: int = 64) -> bytes:
+    """1024x64 ultra-wide 16:1 aspect-ratio crisp high-contrast PNG for extreme ViT RoPE/grid tests."""
+    return make_rgb_text_png(text, width=width, height=height, bg=(255, 255, 255), fg=(0, 0, 0), scale=6)
+
+
 def png_to_jpeg(png_bytes: bytes, ffmpeg_cmd: Optional[List[str]] = None) -> bytes:
     """Convert PNG bytes to standard JPEG bytes using PIL, macOS sips, or ffmpeg."""
     try:
