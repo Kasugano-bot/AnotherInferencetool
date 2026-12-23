@@ -317,6 +317,7 @@ async function handleChatStream(body, res) {
     Array.isArray(lastUser?.content) &&
     lastUser.content.some((b) => b.type === 'image_url' || b.type === 'video_url');
   const mtpOn = (body.mtp_steps ?? state.mtp_steps) > 0;
+  const searchOn = Boolean(body.enable_search);
   const effort = body.reasoning_effort || 'high';
   const isSpeed = state.profile === 'speed';
 
@@ -332,6 +333,45 @@ async function handleChatStream(body, res) {
     };
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   };
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  await sleep(60);
+
+  const mockCitations = searchOn
+    ? [
+        {
+          type: 'url_citation',
+          url_citation: {
+            url: 'https://www.nvidia.com/en-us/geforce/graphics-cards/30-series/rtx-3060-3060ti/',
+            title: 'NVIDIA GeForce RTX 3060 12GB 官方规格与显存带宽',
+            snippet: 'RTX 3060 配备 12 GB GDDR6 显存与 360 GB/s 单卡带宽。',
+          },
+        },
+        {
+          type: 'url_citation',
+          url_citation: {
+            url: 'https://qwenlm.github.io/',
+            title: 'Qwen4-35B-A3B 模型技术博客与原生 256K 上下文架构',
+            snippet: 'Qwen4-35B-A3B 采用稀疏 MoE 架构与多模态视觉塔。',
+          },
+        },
+      ]
+    : [];
+
+  if (searchOn) {
+    sendChunk({
+      web_search_status: { status: 'searching', query: 'RTX 3060 双卡 Qwen4 256K 显存架构' },
+    });
+    await sleep(90);
+    sendChunk({
+      web_search_status: {
+        status: 'completed',
+        query: 'RTX 3060 双卡 Qwen4 256K 显存架构',
+        count: mockCitations.length,
+      },
+    });
+    await sleep(40);
+  }
 
   const thinkParts =
     effort === 'off'
@@ -349,9 +389,6 @@ async function handleChatStream(body, res) {
     `- **三级缓存**：MoE 专家常驻双卡显存，Engram 查表延迟仅 **2.4 µs**，支持原生 256K 上下文。\n`,
   ];
 
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  await sleep(60);
-
   for (const part of thinkParts) {
     sendChunk({ reasoning_content: part });
     await sleep(45);
@@ -362,6 +399,7 @@ async function handleChatStream(body, res) {
   }
 
   sendChunk({}, 'stop', {
+    ...(searchOn ? { annotations: mockCitations } : {}),
     usage: {
       prompt_tokens: hasMedia ? 1248 : 342,
       completion_tokens: 168,

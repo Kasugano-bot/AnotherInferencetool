@@ -56,6 +56,7 @@ export class PlaygroundView {
     systemPrompt:
       '你是部署在双卡 RTX 3060 12 GB 工作站上的 Qwen4-35B-A3B 多模态助手。请用清晰、准确、专业的中文回答用户问题。',
     mtpEnabled: true,
+    enableSearch: false,
     videoFps: 2.0,
   };
 
@@ -157,7 +158,10 @@ export class PlaygroundView {
     this.controlsContainer.innerHTML = `
       <div class="panel-head">
         <h2 class="card-kicker">生成参数</h2>
-        <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=3 开启</span>
+        <div class="ctrl-head-pills">
+          <span class="pill pill-emerald" id="ctrl-search-status" hidden>联网搜索 开启</span>
+          <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=3 开启</span>
+        </div>
       </div>
 
       <div class="effort-block">
@@ -207,6 +211,10 @@ export class PlaygroundView {
         <label class="toggle-check" for="ctrl-mtp-toggle">
           <input type="checkbox" id="ctrl-mtp-toggle" checked>
           <span>启用 MTP 投机解码加速 (K=3)</span>
+        </label>
+        <label class="toggle-check" for="ctrl-search-toggle">
+          <input type="checkbox" id="ctrl-search-toggle">
+          <span>启用联网搜索</span>
         </label>
       </div>
 
@@ -357,6 +365,13 @@ export class PlaygroundView {
       mtpStatus.className = mtpToggle.checked ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
     });
 
+    const searchToggle = this.controlsContainer.querySelector('#ctrl-search-toggle') as HTMLInputElement;
+    const searchStatus = this.controlsContainer.querySelector('#ctrl-search-status') as HTMLElement;
+    searchToggle.addEventListener('change', () => {
+      this.settings.enableSearch = searchToggle.checked;
+      searchStatus.hidden = !searchToggle.checked;
+    });
+
     const sysInput = this.controlsContainer.querySelector('#ctrl-sys-prompt') as HTMLTextAreaElement;
     sysInput.addEventListener('input', () => {
       this.settings.systemPrompt = sysInput.value;
@@ -487,6 +502,8 @@ export class PlaygroundView {
       reasoning: '',
       attachments: [...this.attachments],
       toolCalls: [],
+      webSearchStatus: null,
+      citations: [],
       metrics: null,
       streaming: false,
       createdAt: Date.now(),
@@ -505,6 +522,8 @@ export class PlaygroundView {
       reasoning: '',
       attachments: [],
       toolCalls: [],
+      webSearchStatus: null,
+      citations: [],
       metrics: null,
       streaming: true,
       createdAt: Date.now(),
@@ -529,16 +548,20 @@ export class PlaygroundView {
         history,
         this.settings,
         {
-          onDelta: ({ text: nextText, reasoning, toolCalls }) => {
+          onDelta: ({ text: nextText, reasoning, toolCalls, webSearchStatus, citations }) => {
             assistantMsg.text = nextText;
             assistantMsg.reasoning = reasoning;
             assistantMsg.toolCalls = toolCalls;
+            assistantMsg.webSearchStatus = webSearchStatus;
+            assistantMsg.citations = citations;
             this.updateAssistantElement(assistantEl, assistantMsg);
           },
-          onComplete: ({ text: finalText, reasoning, toolCalls, metrics }) => {
+          onComplete: ({ text: finalText, reasoning, toolCalls, webSearchStatus, citations, metrics }) => {
             assistantMsg.text = finalText;
             assistantMsg.reasoning = reasoning;
             assistantMsg.toolCalls = toolCalls;
+            assistantMsg.webSearchStatus = webSearchStatus;
+            assistantMsg.citations = citations;
             assistantMsg.metrics = metrics;
             assistantMsg.streaming = false;
             this.updateAssistantElement(assistantEl, assistantMsg);
@@ -619,12 +642,20 @@ export class PlaygroundView {
           <span class="msg-role mono">Qwen4-35B-A3B</span>
           <span class="msg-stream-tag" data-ref="streamTag">正在生成…</span>
         </div>
+        <div class="search-status-pill" data-ref="searchStatus" hidden>
+          <span class="search-status-dot" aria-hidden="true"></span>
+          <span data-ref="searchStatusText"></span>
+        </div>
         <details class="think-block" data-ref="thinkDetails" open hidden>
           <summary data-ref="thinkSummary">思考过程</summary>
           <div class="think-content mono" data-ref="thinkBody"></div>
         </details>
         <div class="msg-markdown" data-ref="mdBody"></div>
         <div class="tool-calls-list" data-ref="toolsWrap" hidden></div>
+        <div class="citations-box" data-ref="citationsWrap" hidden>
+          <div class="citations-head" data-ref="citationsHead">参考来源</div>
+          <ul class="citations-list" data-ref="citationsList" role="list"></ul>
+        </div>
         <p class="msg-error" data-ref="errEl" role="alert" hidden></p>
         <div class="msg-metrics-bar mono" data-ref="metricsBar" hidden></div>
       `;
@@ -637,15 +668,45 @@ export class PlaygroundView {
 
   private updateAssistantElement(el: HTMLElement, msg: ChatMessage): void {
     const streamTag = el.querySelector('[data-ref="streamTag"]') as HTMLElement;
+    const searchStatusEl = el.querySelector('[data-ref="searchStatus"]') as HTMLElement;
+    const searchStatusTextEl = el.querySelector('[data-ref="searchStatusText"]') as HTMLElement;
     const thinkDetails = el.querySelector('[data-ref="thinkDetails"]') as HTMLDetailsElement;
     const thinkSummary = el.querySelector('[data-ref="thinkSummary"]') as HTMLElement;
     const thinkBody = el.querySelector('[data-ref="thinkBody"]') as HTMLElement;
     const mdBody = el.querySelector('[data-ref="mdBody"]') as HTMLElement;
     const toolsWrap = el.querySelector('[data-ref="toolsWrap"]') as HTMLElement;
+    const citationsWrap = el.querySelector('[data-ref="citationsWrap"]') as HTMLElement;
+    const citationsHead = el.querySelector('[data-ref="citationsHead"]') as HTMLElement;
+    const citationsList = el.querySelector('[data-ref="citationsList"]') as HTMLElement;
     const errEl = el.querySelector('[data-ref="errEl"]') as HTMLElement;
     const metricsBar = el.querySelector('[data-ref="metricsBar"]') as HTMLElement;
 
     streamTag.hidden = !msg.streaming;
+
+    if (msg.webSearchStatus) {
+      const ws = msg.webSearchStatus;
+      const st = ws.status.toLowerCase();
+      searchStatusEl.hidden = false;
+      if (st === 'searching' || st === 'in_progress') {
+        searchStatusEl.dataset.state = 'searching';
+        searchStatusTextEl.textContent = ws.query
+          ? `正在联网搜索：${ws.query}`
+          : '正在联网搜索…';
+      } else if (st === 'error' || st === 'failed') {
+        searchStatusEl.dataset.state = 'error';
+        searchStatusTextEl.textContent = ws.error
+          ? `联网搜索受限：${ws.error}`
+          : '联网搜索暂不可用，已使用本地知识回答';
+      } else {
+        searchStatusEl.dataset.state = 'completed';
+        const cnt = ws.count ?? msg.citations.length;
+        const suffix = ws.query ? `（${ws.query}）` : '';
+        searchStatusTextEl.textContent =
+          cnt > 0 ? `已检索 ${cnt} 条网页来源${suffix}` : `已完成联网检索${suffix}`;
+      }
+    } else {
+      searchStatusEl.hidden = true;
+    }
 
     if (msg.reasoning) {
       thinkDetails.hidden = false;
@@ -709,6 +770,47 @@ export class PlaygroundView {
       }
     } else {
       toolsWrap.hidden = true;
+    }
+
+    if (msg.citations.length > 0) {
+      citationsWrap.hidden = false;
+      citationsHead.textContent = `参考来源（${msg.citations.length}）`;
+      citationsList.innerHTML = '';
+      msg.citations.forEach((cit, idx) => {
+        const li = document.createElement('li');
+        const link = document.createElement('a');
+        link.className = 'citation-link';
+        link.href = cit.url;
+        link.target = '_blank';
+        link.rel = 'noopener noreferrer';
+        if (cit.snippet) {
+          link.title = `${cit.title}\n${cit.snippet}`;
+        } else {
+          link.title = cit.url;
+        }
+
+        const badge = document.createElement('span');
+        badge.className = 'citation-idx mono';
+        badge.textContent = `[${idx + 1}]`;
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'citation-title';
+        titleSpan.textContent = cit.title;
+
+        const hostSpan = document.createElement('span');
+        hostSpan.className = 'citation-host mono';
+        try {
+          hostSpan.textContent = new URL(cit.url).hostname.replace(/^www\./, '');
+        } catch {
+          hostSpan.textContent = '';
+        }
+
+        link.append(badge, titleSpan, hostSpan);
+        li.appendChild(link);
+        citationsList.appendChild(li);
+      });
+    } else {
+      citationsWrap.hidden = true;
     }
 
     if (msg.error) {

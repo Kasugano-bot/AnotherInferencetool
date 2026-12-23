@@ -1544,6 +1544,123 @@ progress.meter::-moz-progress-bar {
   color: var(--accent-cyan);
 }
 
+/* 联网搜索实时状态胶囊与参考来源 */
+.ctrl-head-pills {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.search-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.42rem;
+  align-self: flex-start;
+  padding: 0.22rem 0.62rem;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  border: 1px solid rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.11);
+  color: #7dd3fc;
+  max-inline-size: 100%;
+}
+
+.search-status-pill[data-state="completed"] {
+  border-color: rgba(52, 211, 153, 0.45);
+  background: rgba(52, 211, 153, 0.1);
+  color: #6ee7b7;
+}
+
+.search-status-pill[data-state="error"] {
+  border-color: rgba(251, 191, 36, 0.5);
+  background: rgba(251, 191, 36, 0.12);
+  color: #fde68a;
+}
+
+.search-status-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .search-status-pill[data-state="searching"] .search-status-dot {
+    animation: ait-search-pulse 1.1s ease-in-out infinite;
+  }
+}
+
+@keyframes ait-search-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.75); }
+}
+
+.citations-box {
+  display: flex;
+  flex-direction: column;
+  gap: 0.38rem;
+  padding: 0.5rem 0.68rem;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 35, 0.75);
+  border: 1px solid var(--border-subtle);
+}
+
+.citations-head {
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.citations-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.38rem;
+}
+
+.citation-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-inline-size: 320px;
+  padding: 0.22rem 0.52rem;
+  border-radius: 5px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+  text-decoration: none;
+  font-size: 0.73rem;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.citation-link:hover {
+  border-color: var(--accent-cyan);
+  background: var(--bg-hover);
+}
+
+.citation-idx {
+  color: var(--accent-cyan);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.citation-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.citation-host {
+  color: var(--text-muted);
+  font-size: 0.67rem;
+  flex-shrink: 0;
+}
+
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;

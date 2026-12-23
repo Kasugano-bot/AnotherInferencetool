@@ -12,6 +12,8 @@ import type {
   ProfileSwitchResponse,
   RawTelemetrySnapshot,
   ToolCallItem,
+  WebCitation,
+  WebSearchStatus,
 } from './types';
 
 export interface TelemetryClientCallbacks {
@@ -287,13 +289,79 @@ export interface StreamChatCallbacks {
     text: string;
     reasoning: string;
     toolCalls: ToolCallItem[];
+    webSearchStatus: WebSearchStatus | null;
+    citations: WebCitation[];
   }) => void;
   onComplete: (finalState: {
     text: string;
     reasoning: string;
     toolCalls: ToolCallItem[];
+    webSearchStatus: WebSearchStatus | null;
+    citations: WebCitation[];
     metrics: ChatResponseMetrics;
   }) => void;
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function collectCitations(source: unknown, map: Map<string, WebCitation>): boolean {
+  if (!Array.isArray(source)) return false;
+  let added = false;
+  for (const item of source) {
+    if (typeof item === 'string') {
+      const url = item.trim();
+      if (isSafeHttpUrl(url) && !map.has(url)) {
+        map.set(url, { url, title: new URL(url).hostname });
+        added = true;
+      }
+      continue;
+    }
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const inner =
+      obj.url_citation && typeof obj.url_citation === 'object'
+        ? (obj.url_citation as Record<string, unknown>)
+        : obj;
+    const url = typeof inner.url === 'string' ? inner.url.trim() : '';
+    if (!isSafeHttpUrl(url)) continue;
+    const title =
+      typeof inner.title === 'string' && inner.title.trim()
+        ? inner.title.trim()
+        : new URL(url).hostname;
+    const snippet =
+      typeof inner.snippet === 'string' && inner.snippet.trim()
+        ? inner.snippet.trim()
+        : typeof inner.content === 'string' && inner.content.trim()
+          ? inner.content.trim()
+          : undefined;
+    const existing = map.get(url);
+    if (!existing || (!existing.snippet && snippet)) {
+      map.set(url, { url, title, snippet });
+      added = true;
+    }
+  }
+  return added;
+}
+
+function parseSearchStatus(raw: unknown): WebSearchStatus | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const status = typeof obj.status === 'string' ? obj.status : '';
+  if (!status) return null;
+  return {
+    status,
+    query: typeof obj.query === 'string' ? obj.query : undefined,
+    count: typeof obj.count === 'number' && Number.isFinite(obj.count) ? obj.count : undefined,
+    provider: typeof obj.provider === 'string' ? obj.provider : undefined,
+    error: typeof obj.error === 'string' ? obj.error : undefined,
+  };
 }
 
 function buildApiMessages(history: ChatTurnInput[], systemPrompt: string) {
@@ -415,6 +483,10 @@ export async function streamChatCompletion(
     messages: buildApiMessages(history, settings.systemPrompt),
   };
 
+  if (settings.enableSearch) {
+    body.enable_search = true;
+  }
+
   const res = await fetch('/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -438,6 +510,8 @@ export async function streamChatCompletion(
   let reasoning = '';
   const splitter = new InlineThinkSplitter();
   const toolMap = new Map<number, ToolCallItem>();
+  const citationMap = new Map<string, WebCitation>();
+  let webSearchStatus: WebSearchStatus | null = null;
 
   let serverUsage: { prompt_tokens?: number; completion_tokens?: number } | null = null;
   let serverMetrics: Record<string, unknown> | null = null;
@@ -447,6 +521,8 @@ export async function streamChatCompletion(
     Array.from(toolMap.entries())
       .sort((a, b) => a[0] - b[0])
       .map(([, item]) => ({ ...item }));
+
+  const getCitationList = () => Array.from(citationMap.values());
 
   const processEventData = (dataStr: string) => {
     const trimmed = dataStr.trim();
@@ -473,45 +549,69 @@ export async function streamChatCompletion(
       serverMetrics = payload.timings as Record<string, unknown>;
     }
 
-    const choices = payload.choices as Array<Record<string, unknown>> | undefined;
-    const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
-    if (!delta) return;
-
     let changed = false;
 
-    if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      reasoning += delta.reasoning_content;
-      tokenChunks += 1;
+    if (collectCitations(payload.annotations, citationMap)) changed = true;
+    if (collectCitations(payload.citations, citationMap)) changed = true;
+
+    const topSearch = parseSearchStatus(payload.web_search_status);
+    if (topSearch) {
+      webSearchStatus = topSearch;
       changed = true;
     }
 
-    if (typeof delta.content === 'string' && delta.content.length > 0) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      const split = splitter.push(delta.content);
-      if (split.reasoning) reasoning += split.reasoning;
-      if (split.content) text += split.content;
-      tokenChunks += 1;
-      changed = true;
+    const choices = payload.choices as Array<Record<string, unknown>> | undefined;
+    const choice0 = choices?.[0];
+    if (choice0) {
+      if (collectCitations(choice0.annotations, citationMap)) changed = true;
+      const msgObj = choice0.message as Record<string, unknown> | undefined;
+      if (msgObj && collectCitations(msgObj.annotations, citationMap)) changed = true;
     }
 
-    if (Array.isArray(delta.tool_calls)) {
-      if (firstTokenAt === null) firstTokenAt = performance.now();
-      for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
-        const index = typeof rawTc.index === 'number' ? rawTc.index : 0;
-        const existing = toolMap.get(index) ?? {
-          id: typeof rawTc.id === 'string' ? rawTc.id : `call_${index}`,
-          name: '',
-          arguments: '',
-        };
-        if (typeof rawTc.id === 'string' && rawTc.id) existing.id = rawTc.id;
-        const fn = rawTc.function as Record<string, unknown> | undefined;
-        if (fn) {
-          if (typeof fn.name === 'string') existing.name += fn.name;
-          if (typeof fn.arguments === 'string') existing.arguments += fn.arguments;
-        }
-        toolMap.set(index, existing);
+    const delta = choice0?.delta as Record<string, unknown> | undefined;
+    if (delta) {
+      const deltaSearch = parseSearchStatus(delta.web_search_status);
+      if (deltaSearch) {
+        webSearchStatus = deltaSearch;
         changed = true;
+      }
+      if (collectCitations(delta.annotations, citationMap)) changed = true;
+      if (collectCitations(delta.citations, citationMap)) changed = true;
+
+      if (typeof delta.reasoning_content === 'string' && delta.reasoning_content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        reasoning += delta.reasoning_content;
+        tokenChunks += 1;
+        changed = true;
+      }
+
+      if (typeof delta.content === 'string' && delta.content.length > 0) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        const split = splitter.push(delta.content);
+        if (split.reasoning) reasoning += split.reasoning;
+        if (split.content) text += split.content;
+        tokenChunks += 1;
+        changed = true;
+      }
+
+      if (Array.isArray(delta.tool_calls)) {
+        if (firstTokenAt === null) firstTokenAt = performance.now();
+        for (const rawTc of delta.tool_calls as Array<Record<string, unknown>>) {
+          const index = typeof rawTc.index === 'number' ? rawTc.index : 0;
+          const existing = toolMap.get(index) ?? {
+            id: typeof rawTc.id === 'string' ? rawTc.id : `call_${index}`,
+            name: '',
+            arguments: '',
+          };
+          if (typeof rawTc.id === 'string' && rawTc.id) existing.id = rawTc.id;
+          const fn = rawTc.function as Record<string, unknown> | undefined;
+          if (fn) {
+            if (typeof fn.name === 'string') existing.name += fn.name;
+            if (typeof fn.arguments === 'string') existing.arguments += fn.arguments;
+          }
+          toolMap.set(index, existing);
+          changed = true;
+        }
       }
     }
 
@@ -520,6 +620,8 @@ export async function streamChatCompletion(
         text,
         reasoning,
         toolCalls: getToolList(),
+        webSearchStatus,
+        citations: getCitationList(),
       });
     }
   };
@@ -584,6 +686,8 @@ export async function streamChatCompletion(
     text,
     reasoning,
     toolCalls: getToolList(),
+    webSearchStatus,
+    citations: getCitationList(),
     metrics: {
       profile: typeof m.profile === 'string' ? m.profile : undefined,
       ttftMs,

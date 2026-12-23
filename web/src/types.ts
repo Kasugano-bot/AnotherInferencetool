@@ -316,6 +316,20 @@ export interface ToolCallItem {
   arguments: string;
 }
 
+export interface WebSearchStatus {
+  status: string;
+  query?: string;
+  count?: number;
+  provider?: string;
+  error?: string;
+}
+
+export interface WebCitation {
+  url: string;
+  title: string;
+  snippet?: string;
+}
+
 export interface ChatResponseMetrics {
   profile?: string;
   ttftMs: number;
@@ -337,6 +351,8 @@ export interface ChatMessage {
   reasoning: string;
   attachments: MediaAttachment[];
   toolCalls: ToolCallItem[];
+  webSearchStatus: WebSearchStatus | null;
+  citations: WebCitation[];
   metrics: ChatResponseMetrics | null;
   streaming: boolean;
   error?: string;
@@ -351,6 +367,7 @@ export interface GenerationSettings {
   reasoningEffort: ReasoningEffort;
   systemPrompt: string;
   mtpEnabled: boolean;
+  enableSearch: boolean;
   videoFps: number;
 }
 
