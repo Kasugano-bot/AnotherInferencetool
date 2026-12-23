@@ -2,79 +2,27 @@ import { streamChatCompletion, type ChatTurnInput } from '../api';
 import { safeRenderMarkdown } from '../markdown';
 import type {
   ChatMessage,
-  ConnectionMode,
   GenerationSettings,
   MediaAttachment,
-  PrecisionProfile,
-  ToolCallItem,
+  ReasoningEffort,
 } from '../types';
 
 export interface PlaygroundHostContext {
   getModelId: () => string;
-  getConnectionMode: () => ConnectionMode;
-  getProfile: () => PrecisionProfile;
   announce: (msg: string) => void;
 }
+
+const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string; desc: string }> = [
+  { value: 'off', label: '关闭 (off)', desc: '直接输出回答，不开启思考链' },
+  { value: 'low', label: '轻量 (low)', desc: '简短快速推理，降低首字延迟' },
+  { value: 'high', label: '标准 (high)', desc: '均衡深度思考与响应速度' },
+  { value: 'xhigh', label: '深度 (xhigh)', desc: '充分展开复杂逻辑推演' },
+];
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${bytes} B`;
-}
-
-function createSampleHeatmapPng(): string {
-  const canvas = document.createElement('canvas');
-  canvas.width = 320;
-  canvas.height = 180;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return '';
-  ctx.fillStyle = '#0d131a';
-  ctx.fillRect(0, 0, 320, 180);
-
-  // Draw crisp synthetic dual-GPU roofline / thermal visual
-  ctx.strokeStyle = '#223042';
-  ctx.lineWidth = 1;
-  for (let x = 24; x < 300; x += 34) {
-    ctx.beginPath();
-    ctx.moveTo(x, 20);
-    ctx.lineTo(x, 152);
-    ctx.stroke();
-  }
-  for (let y = 26; y <= 152; y += 31) {
-    ctx.beginPath();
-    ctx.moveTo(24, y);
-    ctx.lineTo(300, y);
-    ctx.stroke();
-  }
-
-  // Cyan decode curve
-  ctx.strokeStyle = '#38bdf8';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(24, 138);
-  ctx.lineTo(92, 92);
-  ctx.lineTo(170, 52);
-  ctx.lineTo(296, 38);
-  ctx.stroke();
-
-  // Emerald MTP curve
-  ctx.strokeStyle = '#34d399';
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(24, 128);
-  ctx.lineTo(92, 66);
-  ctx.lineTo(170, 34);
-  ctx.lineTo(296, 26);
-  ctx.stroke();
-
-  ctx.fillStyle = '#e2e8f0';
-  ctx.font = 'bold 11px monospace';
-  ctx.fillText('RTX 3060 Dual sm_86 Roofline (720 GB/s)', 24, 16);
-  ctx.fillStyle = '#34d399';
-  ctx.fillText('MTP K=3: 388 tok/s', 194, 62);
-  ctx.fillStyle = '#38bdf8';
-  ctx.fillText('Raw W4A16: 204 tok/s', 180, 108);
-  return canvas.toDataURL('image/png');
 }
 
 function prettyJson(raw: string): string {
@@ -104,10 +52,10 @@ export class PlaygroundView {
     topP: 0.95,
     topK: 20,
     maxTokens: 2048,
+    reasoningEffort: 'high',
     systemPrompt:
-      'You are Qwen4-35B-A3B running natively on dual RTX 3060 12 GB GPUs (sm_86). Be concise, precise, and show technical reasoning clearly.',
+      '你是部署在双卡 RTX 3060 12 GB 工作站上的 Qwen4-35B-A3B 多模态助手。请用清晰、准确、专业的中文回答用户问题。',
     mtpEnabled: true,
-    enableTools: true,
     videoFps: 2.0,
   };
 
@@ -140,12 +88,11 @@ export class PlaygroundView {
     this.chatContainer.innerHTML = `
       <div class="panel-head playground-head">
         <div class="panel-title-group">
-          <span class="eyebrow">MULTIMODAL PLAYGROUND</span>
+          <h2 class="card-kicker">多模态对话</h2>
           <span class="pill pill-subtle mono">POST /v1/chat/completions · SSE</span>
         </div>
         <div class="playground-actions">
-          <button type="button" class="btn btn-ghost btn-sm" id="pg-sample-btn">Load Sample</button>
-          <button type="button" class="btn btn-ghost btn-sm" id="pg-clear-btn">Clear</button>
+          <button type="button" class="btn btn-ghost btn-sm" id="pg-clear-btn">清空对话</button>
         </div>
       </div>
 
@@ -153,30 +100,30 @@ export class PlaygroundView {
 
       <div class="composer-shell" id="pg-composer-shell">
         <div class="drop-overlay" id="pg-drop-overlay" hidden>
-          <span>Drop Image or Video to attach for BF16 ViT encoding</span>
+          <span>松开即可上传图片或视频，由 BF16 视觉塔实时编码</span>
         </div>
 
         <div class="attachments-tray" id="pg-attachments" hidden></div>
 
         <form id="pg-form" class="composer-form">
-          <label for="pg-input" class="visually-hidden">Prompt message</label>
+          <label for="pg-input" class="visually-hidden">输入对话内容</label>
           <textarea
             id="pg-input"
             class="composer-input"
             rows="2"
-            placeholder="Ask Qwen4-35B-A3B or drop images / video clips… (Enter to send, Shift+Enter for newline)"
+            placeholder="向 Qwen4-35B-A3B 提问，或拖入图片 / 视频文件…（Enter 发送，Shift+Enter 换行）"
           ></textarea>
           <div class="composer-toolbar">
             <div class="attach-buttons">
               <input type="file" id="pg-image-file" accept="image/*" multiple hidden>
               <input type="file" id="pg-video-file" accept="video/*" multiple hidden>
-              <button type="button" class="btn btn-secondary btn-sm" id="pg-add-image">+ Image</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="pg-add-video">+ Video</button>
-              <span class="composer-hint mono" id="pg-media-hint">ViT BF16 · 2.0 fps video</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="pg-add-image">+ 上传图片</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="pg-add-video">+ 上传视频</button>
+              <span class="composer-hint mono" id="pg-media-hint">BF16 视觉塔 · 视频 2.0 fps</span>
             </div>
             <div class="submit-buttons">
-              <button type="button" class="btn btn-danger btn-sm" id="pg-stop-btn" hidden>Stop</button>
-              <button type="submit" class="btn btn-primary btn-sm" id="pg-send-btn">Send Prompt</button>
+              <button type="button" class="btn btn-danger btn-sm" id="pg-stop-btn" hidden>停止生成</button>
+              <button type="submit" class="btn btn-primary btn-sm" id="pg-send-btn">发送消息</button>
             </div>
           </div>
         </form>
@@ -195,16 +142,37 @@ export class PlaygroundView {
   }
 
   private buildControlsDom(): void {
+    const reasoningButtonsHtml = REASONING_OPTIONS.map(
+      (opt) => `
+        <button
+          type="button"
+          class="effort-btn"
+          data-effort="${opt.value}"
+          aria-pressed="${opt.value === this.settings.reasoningEffort ? 'true' : 'false'}"
+          title="${opt.desc}"
+        >${opt.label}</button>
+      `
+    ).join('');
+
     this.controlsContainer.innerHTML = `
       <div class="panel-head">
-        <span class="eyebrow">GENERATION CONTROLS</span>
-        <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=3 ON</span>
+        <h2 class="card-kicker">生成参数</h2>
+        <span class="pill pill-cyan mono" id="ctrl-mtp-status">MTP K=3 开启</span>
+      </div>
+
+      <div class="effort-block">
+        <div class="slider-label-row">
+          <span class="effort-label" id="ctrl-effort-label">推理深度 (reasoning_effort)</span>
+        </div>
+        <div class="effort-group" role="group" aria-labelledby="ctrl-effort-label" id="ctrl-effort-group">
+          ${reasoningButtonsHtml}
+        </div>
       </div>
 
       <div class="sliders-grid">
         <div class="slider-field">
           <div class="slider-label-row">
-            <label for="ctrl-temp">Temperature</label>
+            <label for="ctrl-temp">温度 (Temperature)</label>
             <output for="ctrl-temp" class="mono" id="ctrl-temp-val">0.60</output>
           </div>
           <input type="range" id="ctrl-temp" min="0" max="2" step="0.05" value="0.6" aria-valuetext="0.60">
@@ -212,7 +180,7 @@ export class PlaygroundView {
 
         <div class="slider-field">
           <div class="slider-label-row">
-            <label for="ctrl-topp">Top-P</label>
+            <label for="ctrl-topp">核采样 (Top-P)</label>
             <output for="ctrl-topp" class="mono" id="ctrl-topp-val">0.95</output>
           </div>
           <input type="range" id="ctrl-topp" min="0.1" max="1" step="0.01" value="0.95" aria-valuetext="0.95">
@@ -220,15 +188,15 @@ export class PlaygroundView {
 
         <div class="slider-field">
           <div class="slider-label-row">
-            <label for="ctrl-topk">Top-K</label>
+            <label for="ctrl-topk">候选词数 (Top-K)</label>
             <output for="ctrl-topk" class="mono" id="ctrl-topk-val">20</output>
           </div>
-          <input type="range" id="ctrl-topk" min="1" max="100" step="1" value="20" aria-valuetext="20 tokens">
+          <input type="range" id="ctrl-topk" min="1" max="100" step="1" value="20" aria-valuetext="20">
         </div>
 
         <div class="slider-field">
           <div class="slider-label-row">
-            <label for="ctrl-maxtok">Max Tokens</label>
+            <label for="ctrl-maxtok">最大生成长度 (Max Tokens)</label>
             <output for="ctrl-maxtok" class="mono" id="ctrl-maxtok-val">2048</output>
           </div>
           <input type="range" id="ctrl-maxtok" min="64" max="8192" step="64" value="2048" aria-valuetext="2048 tokens">
@@ -238,18 +206,14 @@ export class PlaygroundView {
       <div class="toggles-row">
         <label class="toggle-check" for="ctrl-mtp-toggle">
           <input type="checkbox" id="ctrl-mtp-toggle" checked>
-          <span>MTP Speculative Draft</span>
-        </label>
-        <label class="toggle-check" for="ctrl-tools-toggle">
-          <input type="checkbox" id="ctrl-tools-toggle" checked>
-          <span>Tool Calling Schema</span>
+          <span>启用 MTP 投机解码加速 (K=3)</span>
         </label>
       </div>
 
       <details class="sys-prompt-details">
-        <summary>System Prompt</summary>
+        <summary>系统提示词 (System Prompt)</summary>
         <div class="sys-prompt-body">
-          <label for="ctrl-sys-prompt" class="visually-hidden">System prompt</label>
+          <label for="ctrl-sys-prompt" class="visually-hidden">系统提示词</label>
           <textarea id="ctrl-sys-prompt" rows="2" class="sys-prompt-input"></textarea>
         </div>
       </details>
@@ -260,7 +224,7 @@ export class PlaygroundView {
   }
 
   private bindEvents(): void {
-    // IME-safe Enter-to-submit (modern-web-guidance: isComposing + Safari keyCode === 229)
+    // IME 输入法安全：中文选词回车不误触发发送
     this.textareaEl.addEventListener('keydown', (event) => {
       if (event.key === 'Enter' && !event.shiftKey) {
         event.preventDefault();
@@ -288,11 +252,7 @@ export class PlaygroundView {
       this.attachments = [];
       this.renderAttachments();
       this.renderEmptyState();
-      this.host.announce('Conversation cleared');
-    });
-
-    this.chatContainer.querySelector('#pg-sample-btn')?.addEventListener('click', () => {
-      void this.loadMultimodalSample();
+      this.host.announce('已清空当前对话记录');
     });
 
     this.chatContainer.querySelector('#pg-add-image')?.addEventListener('click', () => {
@@ -311,7 +271,7 @@ export class PlaygroundView {
       this.videoInputEl.value = '';
     });
 
-    // Drag-and-drop on chat container
+    // Drag-and-drop on chat panel
     let dragDepth = 0;
     const onDragEnter = (e: DragEvent) => {
       e.preventDefault();
@@ -339,7 +299,21 @@ export class PlaygroundView {
     this.chatContainer.addEventListener('dragleave', onDragLeave);
     this.chatContainer.addEventListener('drop', onDrop);
 
-    // Sync sliders with --control-value / --attr-min / --attr-max (modern-web-guidance slider fallback)
+    // Reasoning effort buttons
+    const effortBtns = Array.from(
+      this.controlsContainer.querySelectorAll<HTMLButtonElement>('.effort-btn')
+    );
+    for (const btn of effortBtns) {
+      btn.addEventListener('click', () => {
+        const next = btn.dataset.effort as ReasoningEffort;
+        this.settings.reasoningEffort = next;
+        for (const other of effortBtns) {
+          other.setAttribute('aria-pressed', String(other === btn));
+        }
+      });
+    }
+
+    // Sliders
     const bindSlider = (
       id: string,
       outId: string,
@@ -379,13 +353,8 @@ export class PlaygroundView {
     const mtpStatus = this.controlsContainer.querySelector('#ctrl-mtp-status') as HTMLElement;
     mtpToggle.addEventListener('change', () => {
       this.settings.mtpEnabled = mtpToggle.checked;
-      mtpStatus.textContent = mtpToggle.checked ? 'MTP K=3 ON' : 'MTP OFF';
+      mtpStatus.textContent = mtpToggle.checked ? 'MTP K=3 开启' : 'MTP 已关闭';
       mtpStatus.className = mtpToggle.checked ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
-    });
-
-    const toolsToggle = this.controlsContainer.querySelector('#ctrl-tools-toggle') as HTMLInputElement;
-    toolsToggle.addEventListener('change', () => {
-      this.settings.enableTools = toolsToggle.checked;
     });
 
     const sysInput = this.controlsContainer.querySelector('#ctrl-sys-prompt') as HTMLTextAreaElement;
@@ -404,7 +373,7 @@ export class PlaygroundView {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read attachment'));
+        reader.onerror = () => reject(new Error('读取媒体文件失败'));
         reader.readAsDataURL(file);
       });
 
@@ -420,7 +389,7 @@ export class PlaygroundView {
       });
     }
     this.renderAttachments();
-    this.host.announce(`Attached ${files.length} media file${files.length > 1 ? 's' : ''}`);
+    this.host.announce(`已添加 ${files.length} 个媒体附件`);
   }
 
   private renderAttachments(): void {
@@ -438,7 +407,7 @@ export class PlaygroundView {
       if (att.kind === 'image') {
         const img = document.createElement('img');
         img.src = att.dataUrl;
-        img.alt = `Attached image ${att.name}`;
+        img.alt = `已上传图片 ${att.name}`;
         img.className = 'att-thumb';
         chip.appendChild(img);
       } else {
@@ -459,14 +428,14 @@ export class PlaygroundView {
       subEl.className = 'att-size mono';
       subEl.textContent =
         att.kind === 'video'
-          ? `VIDEO · ${att.fps ?? 2.0} fps · ${formatBytes(att.sizeBytes)}`
-          : `IMAGE · ${formatBytes(att.sizeBytes)}`;
+          ? `视频 · ${att.fps ?? 2.0} fps · ${formatBytes(att.sizeBytes)}`
+          : `图片 · ${formatBytes(att.sizeBytes)}`;
       meta.append(nameEl, subEl);
 
       const removeBtn = document.createElement('button');
       removeBtn.type = 'button';
       removeBtn.className = 'att-remove';
-      removeBtn.setAttribute('aria-label', `Remove ${att.name}`);
+      removeBtn.setAttribute('aria-label', `移除附件 ${att.name}`);
       removeBtn.textContent = '×';
       removeBtn.addEventListener('click', () => {
         this.attachments = this.attachments.filter((a) => a.id !== att.id);
@@ -481,50 +450,25 @@ export class PlaygroundView {
   private renderEmptyState(): void {
     this.streamEl.innerHTML = `
       <div class="chat-empty">
-        <p class="chat-empty-title">Native Multimodal &amp; Reasoning Console</p>
+        <p class="chat-empty-title">Qwen4-35B-A3B 原生多模态推理控制台</p>
         <p class="chat-empty-desc">
-          Stream text, images, or 2 fps video clips through Qwen4-35B-A3B BF16 Vision Tower with live
-          <code>&lt;think&gt;</code> trace, structured tool calls, and per-response TTFT / Prefill / Decode metrics.
+          直连实时后端推理引擎，支持图文与视频流式输入、可折叠「思考过程」实时展示，并在每条回复底部精准呈现首字延迟、预填充与生成速度。
         </p>
         <div class="prompt-starters">
-          <button type="button" class="starter-pill" data-starter="multimodal">Inspect Dual-3060 Roofline Image + Tool Call</button>
-          <button type="button" class="starter-pill" data-starter="code">Write sm_86 Marlin INT4 Dequant Snippet</button>
+          <button type="button" class="starter-pill" data-prompt="请简明解释 MoE 模型在双卡 RTX 3060 上如何通过 EP=2 与三级缓存平衡 256K 上下文显存与解码速度。">分析双卡 3060 显存分层架构</button>
+          <button type="button" class="starter-pill" data-prompt="请用 C++20 写一个线程安全的有界环形队列（RingBuffer），并说明内存序选择依据。">编写线程安全 C++20 环形队列</button>
         </div>
       </div>
     `;
 
     this.streamEl.querySelectorAll<HTMLButtonElement>('.starter-pill').forEach((btn) => {
       btn.addEventListener('click', () => {
-        if (btn.dataset.starter === 'multimodal') {
-          void this.loadMultimodalSample();
-        } else {
-          this.textareaEl.value =
-            'Explain how Marlin W4A16 hides INT4->BF16 dequantization latency inside sm_86 GDDR6 memory fetches and show the register lop3 unpack kernel.';
-          void this.handleSend();
-        }
+        const prompt = btn.dataset.prompt || '';
+        if (!prompt) return;
+        this.textareaEl.value = prompt;
+        this.textareaEl.focus();
       });
     });
-  }
-
-  public async loadMultimodalSample(): Promise<void> {
-    if (this.isStreaming) return;
-    const png = createSampleHeatmapPng();
-    if (png) {
-      this.attachments = [
-        {
-          id: `sample-${Date.now()}`,
-          kind: 'image',
-          name: 'rtx3060-roofline.png',
-          mimeType: 'image/png',
-          sizeBytes: Math.round((png.length * 3) / 4),
-          dataUrl: png,
-        },
-      ];
-      this.renderAttachments();
-    }
-    this.textareaEl.value =
-      'Analyze this dual RTX 3060 throughput curve, verify live GPU headroom with a telemetry tool call, and summarize our Speed vs Fidelity decode trade-off.';
-    await this.handleSend();
   }
 
   private async handleSend(): Promise<void> {
@@ -532,7 +476,6 @@ export class PlaygroundView {
     const text = this.textareaEl.value.trim();
     if (!text && this.attachments.length === 0) return;
 
-    // Clear empty state on first message
     if (this.messages.length === 0) {
       this.streamEl.innerHTML = '';
     }
@@ -581,38 +524,33 @@ export class PlaygroundView {
       }));
 
     try {
-      if (this.host.getConnectionMode() === 'demo') {
-        await this.runDemoChatStream(userMsg, assistantMsg, assistantEl, this.abortController.signal);
-      } else {
-        await streamChatCompletion(
-          this.host.getModelId(),
-          history,
-          this.settings,
-          {
-            onDelta: ({ text: nextText, reasoning, toolCalls }) => {
-              assistantMsg.text = nextText;
-              assistantMsg.reasoning = reasoning;
-              assistantMsg.toolCalls = toolCalls;
-              this.updateAssistantElement(assistantEl, assistantMsg);
-            },
-            onComplete: ({ text: finalText, reasoning, toolCalls, metrics }) => {
-              assistantMsg.text = finalText;
-              assistantMsg.reasoning = reasoning;
-              assistantMsg.toolCalls = toolCalls;
-              assistantMsg.metrics = metrics;
-              assistantMsg.streaming = false;
-              this.updateAssistantElement(assistantEl, assistantMsg);
-            },
+      await streamChatCompletion(
+        this.host.getModelId(),
+        history,
+        this.settings,
+        {
+          onDelta: ({ text: nextText, reasoning, toolCalls }) => {
+            assistantMsg.text = nextText;
+            assistantMsg.reasoning = reasoning;
+            assistantMsg.toolCalls = toolCalls;
+            this.updateAssistantElement(assistantEl, assistantMsg);
           },
-          this.abortController.signal
-        );
-      }
+          onComplete: ({ text: finalText, reasoning, toolCalls, metrics }) => {
+            assistantMsg.text = finalText;
+            assistantMsg.reasoning = reasoning;
+            assistantMsg.toolCalls = toolCalls;
+            assistantMsg.metrics = metrics;
+            assistantMsg.streaming = false;
+            this.updateAssistantElement(assistantEl, assistantMsg);
+          },
+        },
+        this.abortController.signal
+      );
     } catch (err) {
+      assistantMsg.streaming = false;
       if ((err as Error).name === 'AbortError') {
-        assistantMsg.streaming = false;
-        assistantMsg.error = 'Generation stopped by user';
+        assistantMsg.error = '已手动停止生成';
       } else {
-        assistantMsg.streaming = false;
         assistantMsg.error = err instanceof Error ? err.message : String(err);
       }
       this.updateAssistantElement(assistantEl, assistantMsg);
@@ -620,96 +558,6 @@ export class PlaygroundView {
       this.abortController = null;
       this.setStreamingUi(false);
     }
-  }
-
-  private async runDemoChatStream(
-    userMsg: ChatMessage,
-    assistantMsg: ChatMessage,
-    el: HTMLElement,
-    signal: AbortSignal
-  ): Promise<void> {
-    const hasMedia = userMsg.attachments.length > 0;
-    const profile = this.host.getProfile();
-    const isSpeed = profile === 'speed';
-
-    const reasoningChunks = [
-      hasMedia
-        ? '1. Streaming 27-layer BF16 Vision Tower from 64 GB Pinned DDR4 into shared GPU Arena (~33 ms H2D, 0 GiB permanent VRAM).\n'
-        : '1. Tokenizing prompt via Qwen4 protocol encoder (Radix L1 prefix hit: 512 tokens).\n',
-      '2. Checking dual RTX 3060 bandwidth budget: 661.4 GB/s aggregate GDDR6, 3.09 µs UVA Pinned-WC Spin-Wait AllReduce.\n',
-      `3. Active profile=${profile} (${isSpeed ? 'W4A16-g64 + FP4-VRAM KV' : 'W8A16 + FP8-Tiered KV'}), MTP K=${this.settings.mtpEnabled ? 3 : 0}. Preparing structured response${this.settings.enableTools ? ' + telemetry tool invocation' : ''}.`,
-    ];
-
-    const answerText = `### Dual RTX 3060 Roofline Analysis (${isSpeed ? 'Speed' : 'Fidelity'} Profile)
-
-- **Effective Throughput**: With **MTP K=${this.settings.mtpEnabled ? 3 : 0}**, decode sustains **${isSpeed ? '388.4' : '294.6'} tok/s** (${isSpeed ? '1.92×' : '1.84×'} over raw single-step W4A16).
-- **VRAM Safety Margin**: Both **GA104 (GPU 0)** and **GA106 (GPU 1)** hold at **${isSpeed ? '10.00' : '10.34'} / 11.65 GiB** usable VRAM with zero expert offload.
-- **3-Tier Memory Assist**: Layer-1/2 Engram prefetch completes in **2.4 µs** during Layer 0 compute; BF16 ViT releases Arena memory immediately after vision encoding.
-
-\`\`\`cuda
-// sm_86 Marlin W4A16 register unpack (nibble order [0,2,4,6,1,3,5,7])
-uint32_t lo = lop3_b32<0xEA>(q & 0x0F0F0F0Fu, 0x64006400u, 0u);
-half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
-\`\`\``;
-
-    const toolCalls: ToolCallItem[] = this.settings.enableTools
-      ? [
-          {
-            id: 'call_gpu_01',
-            name: 'query_gpu_telemetry',
-            arguments: JSON.stringify({ gpu_ids: [0, 1], include_vram_breakdown: true }),
-          },
-        ]
-      : [];
-
-    const wait = (ms: number) =>
-      new Promise<void>((resolve, reject) => {
-        const id = window.setTimeout(resolve, ms);
-        signal.addEventListener(
-          'abort',
-          () => {
-            window.clearTimeout(id);
-            reject(new DOMException('Aborted', 'AbortError'));
-          },
-          { once: true }
-        );
-      });
-
-    await wait(90);
-    for (const chunk of reasoningChunks) {
-      assistantMsg.reasoning += chunk;
-      this.updateAssistantElement(el, assistantMsg);
-      await wait(65);
-    }
-
-    const words = answerText.split(/(\s+)/);
-    for (let i = 0; i < words.length; i += 4) {
-      assistantMsg.text += words.slice(i, i + 4).join('');
-      this.updateAssistantElement(el, assistantMsg);
-      await wait(24);
-    }
-
-    if (toolCalls.length > 0) {
-      assistantMsg.toolCalls = toolCalls;
-      this.updateAssistantElement(el, assistantMsg);
-      await wait(40);
-    }
-
-    assistantMsg.streaming = false;
-    assistantMsg.metrics = {
-      profile,
-      ttftMs: hasMedia ? 214.6 : 162.4,
-      prefillTps: isSpeed ? 9240 : 8380,
-      decodeTps: isSpeed ? (this.settings.mtpEnabled ? 388.4 : 204.2) : this.settings.mtpEnabled ? 294.6 : 160.8,
-      rawTpsNoMtp: isSpeed ? 204.2 : 160.8,
-      mtpAcceptRate: this.settings.mtpEnabled ? 0.76 : 0,
-      prefixCacheHitTokens: 512,
-      qsaHotHitRate: 0.94,
-      vitEncodeMs: hasMedia ? 116.8 : null,
-      promptTokens: hasMedia ? 1248 : 342,
-      completionTokens: 164,
-    };
-    this.updateAssistantElement(el, assistantMsg);
   }
 
   private setStreamingUi(active: boolean): void {
@@ -726,16 +574,16 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
     if (msg.role === 'user') {
       const header = document.createElement('div');
       header.className = 'msg-role-row';
-      header.innerHTML = `<span class="msg-role">YOU</span>`;
+      header.innerHTML = `<span class="msg-role">用户</span>`;
       article.appendChild(header);
 
       if (msg.attachments.length > 0) {
         const gallery = document.createElement('div');
         gallery.className = 'msg-media-grid';
         for (const att of msg.attachments) {
+          const fig = document.createElement('figure');
+          fig.className = 'msg-media-item';
           if (att.kind === 'image') {
-            const fig = document.createElement('figure');
-            fig.className = 'msg-media-item';
             const img = document.createElement('img');
             img.src = att.dataUrl;
             img.alt = att.name;
@@ -743,10 +591,7 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
             cap.className = 'mono';
             cap.textContent = att.name;
             fig.append(img, cap);
-            gallery.appendChild(fig);
           } else {
-            const fig = document.createElement('figure');
-            fig.className = 'msg-media-item';
             const vid = document.createElement('video');
             vid.src = att.dataUrl;
             vid.controls = true;
@@ -756,8 +601,8 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
             cap.className = 'mono';
             cap.textContent = `${att.name} (${att.fps ?? 2} fps)`;
             fig.append(vid, cap);
-            gallery.appendChild(fig);
           }
+          gallery.appendChild(fig);
         }
         article.appendChild(gallery);
       }
@@ -771,11 +616,11 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
     } else {
       article.innerHTML = `
         <div class="msg-role-row">
-          <span class="msg-role">QWEN4-35B-A3B</span>
-          <span class="msg-stream-tag mono" data-ref="streamTag">STREAMING…</span>
+          <span class="msg-role mono">Qwen4-35B-A3B</span>
+          <span class="msg-stream-tag" data-ref="streamTag">正在生成…</span>
         </div>
         <details class="think-block" data-ref="thinkDetails" open hidden>
-          <summary data-ref="thinkSummary">Reasoning Trace (&lt;think&gt;)</summary>
+          <summary data-ref="thinkSummary">思考过程</summary>
           <div class="think-content mono" data-ref="thinkBody"></div>
         </details>
         <div class="msg-markdown" data-ref="mdBody"></div>
@@ -805,8 +650,8 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
     if (msg.reasoning) {
       thinkDetails.hidden = false;
       thinkSummary.textContent = msg.streaming
-        ? `Reasoning Trace (<think>) · streaming (${msg.reasoning.length} chars)`
-        : `Reasoning Trace (<think>) · ${msg.reasoning.length} chars`;
+        ? `思考过程 · 流式推理中（已输出 ${msg.reasoning.length} 字）`
+        : `思考过程（共 ${msg.reasoning.length} 字）`;
       thinkBody.textContent = msg.reasoning;
       if (!msg.streaming && msg.text && !thinkDetails.dataset.userToggled) {
         thinkDetails.open = false;
@@ -821,7 +666,6 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
       thinkDetails.hidden = true;
     }
 
-    // Throttle markdown sanitization during rapid streaming while guaranteeing final flush
     const renderMdNow = () => {
       void safeRenderMarkdown(mdBody, msg.text).then(() => {
         this.scrollStreamToBottom();
@@ -852,7 +696,7 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
         const formatted = prettyJson(tc.arguments);
         card.innerHTML = `
           <div class="tool-card-head">
-            <span class="tool-badge mono">TOOL CALL</span>
+            <span class="tool-badge">工具调用</span>
             <strong class="tool-name mono"></strong>
             <span class="tool-id mono"></span>
           </div>
@@ -877,21 +721,25 @@ half2 w01 = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));
     if (msg.metrics) {
       const m = msg.metrics;
       metricsBar.hidden = false;
+      const ttftLabel =
+        m.ttftMs >= 1000 ? `${(m.ttftMs / 1000).toFixed(2)} s` : `${m.ttftMs.toFixed(0)} ms`;
       const pills: string[] = [
-        `<span class="metric-chip chip-cyan">TTFT ${m.ttftMs.toFixed(1)} ms</span>`,
+        `<span class="metric-chip chip-cyan">首字延迟 ${ttftLabel}</span>`,
       ];
-      if (m.prefillTps !== null) {
-        pills.push(`<span class="metric-chip">Prefill ${Math.round(m.prefillTps).toLocaleString('en-US')} tok/s</span>`);
+      if (m.prefillTps !== null && m.prefillTps > 0) {
+        pills.push(
+          `<span class="metric-chip">预填充 ${Math.round(m.prefillTps).toLocaleString('zh-CN')} tok/s</span>`
+        );
       }
-      pills.push(`<span class="metric-chip chip-emerald">Decode ${m.decodeTps.toFixed(1)} tok/s</span>`);
+      pills.push(`<span class="metric-chip chip-emerald">生成速度 ${m.decodeTps.toFixed(1)} tok/s</span>`);
       if (m.mtpAcceptRate !== null && m.mtpAcceptRate > 0) {
-        pills.push(`<span class="metric-chip">MTP ${(m.mtpAcceptRate * 100).toFixed(0)}%</span>`);
+        pills.push(`<span class="metric-chip">MTP 接受率 ${(m.mtpAcceptRate * 100).toFixed(0)}%</span>`);
       }
       if (m.vitEncodeMs !== null && m.vitEncodeMs > 0) {
-        pills.push(`<span class="metric-chip chip-violet">ViT ${m.vitEncodeMs.toFixed(0)} ms</span>`);
+        pills.push(`<span class="metric-chip chip-violet">视觉编码 ${m.vitEncodeMs.toFixed(0)} ms</span>`);
       }
       if (m.prefixCacheHitTokens !== null && m.prefixCacheHitTokens > 0) {
-        pills.push(`<span class="metric-chip">Prefix Hit ${m.prefixCacheHitTokens}</span>`);
+        pills.push(`<span class="metric-chip">前缀命中 ${m.prefixCacheHitTokens} tok</span>`);
       }
       metricsBar.innerHTML = pills.join('');
     } else {

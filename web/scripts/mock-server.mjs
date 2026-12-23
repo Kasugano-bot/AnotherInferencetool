@@ -18,10 +18,12 @@ const MIME = {
 };
 
 let state = {
-  profile: 'speed',
-  kv_mode: 'fp4-vram',
+  profile: process.env.MOCK_PROFILE === 'fidelity' ? 'fidelity' : 'speed',
+  kv_mode: process.env.MOCK_PROFILE === 'fidelity' ? 'fp8-tiered' : 'fp4-vram',
   engram_mode: 'ram-fp8',
   mtp_steps: 3,
+  active_requests: Number(process.env.MOCK_ACTIVE_REQUESTS ?? 2),
+  queued_requests: Number(process.env.MOCK_QUEUED_REQUESTS ?? 1),
   tick: 0,
   startMs: Date.now() - 524_000,
   totalGenerated: 148_920,
@@ -35,12 +37,14 @@ function buildTelemetry() {
   const t = state.tick * 0.25;
   const isSpeed = state.profile === 'speed';
   const mtpActive = state.mtp_steps > 0;
+  const activeSlots = Math.min(4, Math.max(0, state.active_requests));
   const wave = Math.sin(t * 0.55) * 9.5 + Math.cos(t * 1.2) * 3.8;
   const rawTps = (isSpeed ? 204.8 : 158.6) + wave * 0.42;
   const accept = mtpActive ? (isSpeed ? 0.754 : 0.782) + Math.sin(t * 0.3) * 0.025 : 0;
   const effTok = mtpActive ? 1 + state.mtp_steps * accept : 1.0;
-  const decodeTps = mtpActive ? rawTps * (1 + (effTok - 1) * 0.43) : rawTps;
-  state.totalGenerated += Math.round(decodeTps * 0.25);
+  const perSlot = mtpActive ? rawTps * (1 + (effTok - 1) * 0.43) : rawTps;
+  const aggTps = activeSlots > 1 ? perSlot * (1 + (activeSlots - 1) * 0.74) : perSlot;
+  state.totalGenerated += Math.round(aggTps * 0.25);
 
   const denseMb = isSpeed ? 532.5 : 819.2;
   const lmHeadMb = isSpeed ? 133.1 : 266.2;
@@ -62,13 +66,15 @@ function buildTelemetry() {
       engram_mode: state.engram_mode,
       mtp_steps: state.mtp_steps,
       max_context: 262144,
+      max_batch_size: 4,
+      active_batch_size: activeSlots,
       p2p_enabled: false,
       transport: 'pinned_wc',
       cuda_graph_active: true,
       ready: true,
       uptime_sec: Number(((Date.now() - state.startMs) / 1000).toFixed(1)),
-      active_requests: 1,
-      queued_requests: 0,
+      active_requests: state.active_requests,
+      queued_requests: state.queued_requests,
       total_requests: 42,
     },
     gpus: [
@@ -83,14 +89,14 @@ function buildTelemetry() {
         power_limit_w: 170.0,
         sm_clock_mhz: 1837,
         mem_clock_mhz: 7501,
-        gpu_util_pct: 97,
-        mem_util_pct: 89,
+        gpu_util_pct: activeSlots > 0 ? 97 : 2,
+        mem_util_pct: activeSlots > 0 ? 89 : 4,
         vram_used_mb: Number(vramUsed.toFixed(1)),
-        vram_total_mb: 11930.0,
+        vram_total_mb: 12288.0,
         vram_usable_mb: 11930.0,
         pcie_tx_mbps: 1420.5,
         pcie_rx_mbps: 1392.0,
-        pstate: 'P0',
+        pstate: activeSlots > 0 ? 'P0' : 'P8',
         pcie_gen: 4,
         pcie_width: 8,
         thermal_throttle: false,
@@ -113,20 +119,20 @@ function buildTelemetry() {
         name: 'NVIDIA GeForce RTX 3060',
         chip_codename: 'GA106',
         pci_bus_id: '0000:09:00.0',
-        temp_c: Number((62.1 + Math.cos(t * 0.2) * 1.6).toFixed(1)),
-        fan_pct: 48,
+        temp_c: Number((72.1 + Math.cos(t * 0.2) * 1.4).toFixed(1)),
+        fan_pct: 58,
         power_w: Number((144.8 + Math.cos(t * 0.4) * 3.8).toFixed(1)),
         power_limit_w: 170.0,
         sm_clock_mhz: 1822,
         mem_clock_mhz: 7501,
-        gpu_util_pct: 96,
-        mem_util_pct: 88,
+        gpu_util_pct: activeSlots > 0 ? 96 : 1,
+        mem_util_pct: activeSlots > 0 ? 88 : 3,
         vram_used_mb: Number(vramUsed.toFixed(1)),
-        vram_total_mb: 11930.0,
+        vram_total_mb: 12288.0,
         vram_usable_mb: 11930.0,
         pcie_tx_mbps: 1396.0,
         pcie_rx_mbps: 1418.2,
-        pstate: 'P0',
+        pstate: activeSlots > 0 ? 'P0' : 'P8',
         pcie_gen: 4,
         pcie_width: 8,
         thermal_throttle: false,
@@ -146,11 +152,11 @@ function buildTelemetry() {
       },
     ],
     host: {
-      cpu_model: 'AMD Ryzen 7 5700X (8C / 16T)',
+      cpu_model: 'AMD Ryzen 7 5700X (8核 / 16线程)',
       cpu_util_pct: avgCpu,
       cpu_threads_util_pct: threads,
-      cpu_clock_mhz: 3600,
-      cpu_boost_enabled: false,
+      cpu_clock_mhz: 4450,
+      cpu_boost_enabled: true,
       cpu_temp_c: Number((58.2 + Math.sin(t * 0.25) * 1.4).toFixed(1)),
       load_avg: [2.44, 2.18, 1.92],
       ram_used_mb: 29480.0,
@@ -177,14 +183,16 @@ function buildTelemetry() {
       radix_l2_max_gb: 256.0,
     },
     inference: {
-      decode_tps: Number(decodeTps.toFixed(1)),
+      decode_tps: Number(aggTps.toFixed(1)),
+      aggregate_decode_tps: Number(aggTps.toFixed(1)),
+      per_slot_decode_tps: Number(perSlot.toFixed(1)),
       raw_tps_no_mtp: Number(rawTps.toFixed(1)),
       prefill_tps: isSpeed ? 9180 : 8360,
       last_ttft_ms: 218.4,
       avg_ttft_ms: 296.2,
       mtp_accept_rate: Number(accept.toFixed(3)),
       mtp_avg_accepted_tokens: Number(effTok.toFixed(2)),
-      mtp_speedup: Number((decodeTps / Math.max(1, rawTps)).toFixed(2)),
+      mtp_speedup: Number((perSlot / Math.max(1, rawTps)).toFixed(2)),
       allreduce_avg_us: 3.09,
       active_context_len: 32768,
       total_tokens_generated: state.totalGenerated,
@@ -308,8 +316,8 @@ async function handleChatStream(body, res) {
   const hasMedia =
     Array.isArray(lastUser?.content) &&
     lastUser.content.some((b) => b.type === 'image_url' || b.type === 'video_url');
-  const enableTools = Array.isArray(body.tools) && body.tools.length > 0;
   const mtpOn = (body.mtp_steps ?? state.mtp_steps) > 0;
+  const effort = body.reasoning_effort || 'high';
   const isSpeed = state.profile === 'speed';
 
   const id = `chatcmpl-${Date.now().toString(36)}`;
@@ -325,22 +333,20 @@ async function handleChatStream(body, res) {
     res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   };
 
-  const thinkParts = [
-    hasMedia
-      ? 'Encoding visual patch tokens with 27-layer BF16 Vision Tower streamed from Pinned DDR4 RAM (33.2 ms H2D, 0 GiB resident VRAM).\n'
-      : 'Prefix lookup matched 512 cached tokens in L1 RAM Radix tree.\n',
-    `Dual RTX 3060 sm_86 decode running profile=${state.profile} (661.4 GB/s GDDR6, 3.09 µs PHB Spin-Wait AllReduce, MTP K=${mtpOn ? 3 : 0}).\n`,
-    'Synthesizing hardware roofline analysis and verifying VRAM headroom under 11.65 GiB usable limit.',
-  ];
+  const thinkParts =
+    effort === 'off'
+      ? []
+      : [
+          hasMedia
+            ? '正在使用流式 BF16 视觉塔从锁页内存编码图像特征（H2D 约 33 ms，不常驻显存）。\n'
+            : `已匹配 Radix L1 前缀缓存 512 tokens，当前推理等级：${effort}。\n`,
+          `双卡 RTX 3060 当前档位为 ${isSpeed ? '极速 W4' : '高保真 W8'}，准备生成结构化中文回答。`,
+        ];
 
   const answerParts = [
-    `### Dual RTX 3060 Roofline & Headroom Summary (\`${state.profile}\`)\n\n`,
-    `- **Decode Speed**: Sustaining **${isSpeed ? '388.4' : '294.6'} tok/s** with MTP (${isSpeed ? '204.8' : '158.6'} raw tok/s without speculative draft).\n`,
-    `- **VRAM Safety Cap**: **GPU 0 (GA104)** & **GPU 1 (GA106)** sit at **${isSpeed ? '10.00' : '10.34'} / 11.65 GiB** usable VRAM (**0 expert offload**).\n`,
-    `- **3-Tier Offload**: Engram lookup completes in **2.4 µs** during Layer 0; BF16 ViT releases Arena immediately after encoding.\n\n`,
-    '```cuda\n// sm_86 Marlin W4A16 nibble unpack [0,2,4,6,1,3,5,7]\n',
-    'uint32_t lo = lop3_b32<0xEA>(q & 0x0F0F0F0Fu, 0x64006400u, 0u);\n',
-    'half2 w = __hsub2(*reinterpret_cast<half2*>(&lo), __float2half2_rn(1032.0f));\n```\n',
+    `### 双卡 RTX 3060 显存与吞吐概要（${isSpeed ? '极速 W4' : '高保真 W8'}）\n\n`,
+    `- **解码吞吐**：开启 MTP (K=${mtpOn ? 3 : 0}) 时稳定维持 **${isSpeed ? '388.4' : '294.6'} tok/s**。\n`,
+    `- **三级缓存**：MoE 专家常驻双卡显存，Engram 查表延迟仅 **2.4 µs**，支持原生 256K 上下文。\n`,
   ];
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -354,30 +360,13 @@ async function handleChatStream(body, res) {
     sendChunk({ content: part });
     await sleep(35);
   }
-  if (enableTools) {
-    sendChunk({
-      tool_calls: [
-        {
-          index: 0,
-          id: 'call_gpu_telem_01',
-          type: 'function',
-          function: { name: 'query_gpu_telemetry', arguments: '{"gpu_ids":[0,1],' },
-        },
-      ],
-    });
-    await sleep(30);
-    sendChunk({
-      tool_calls: [
-        {
-          index: 0,
-          function: { arguments: '"include_vram_breakdown":true}' },
-        },
-      ],
-    });
-  }
 
   sendChunk({}, 'stop', {
-    usage: { prompt_tokens: hasMedia ? 1248 : 342, completion_tokens: 168, total_tokens: hasMedia ? 1416 : 510 },
+    usage: {
+      prompt_tokens: hasMedia ? 1248 : 342,
+      completion_tokens: 168,
+      total_tokens: hasMedia ? 1416 : 510,
+    },
     ait_metrics: {
       profile: state.profile,
       ttft_ms: hasMedia ? 184.2 : 142.6,
@@ -414,6 +403,8 @@ const server = http.createServer(async (req, res) => {
       model: 'Qwen/Qwen4-35B-A3B',
       profile: state.profile,
       ready: true,
+      active_requests: state.active_requests,
+      queued_requests: state.queued_requests,
       uptime_sec: Number(((Date.now() - state.startMs) / 1000).toFixed(1)),
     });
   }
@@ -433,6 +424,20 @@ const server = http.createServer(async (req, res) => {
     res.write(`event: telemetry\ndata: ${JSON.stringify(buildTelemetry())}\n\n`);
     req.on('close', () => sseClients.delete(res));
     return;
+  }
+
+  if (pathname === '/api/requests/cancel-all' && req.method === 'POST') {
+    const cancelledActive = state.active_requests;
+    const cancelledQueued = state.queued_requests;
+    state.active_requests = 0;
+    state.queued_requests = 0;
+    broadcastSse('telemetry', buildTelemetry());
+    return sendJson(res, 200, {
+      status: 'ok',
+      cancelled_active: cancelledActive,
+      cancelled_queued: cancelledQueued,
+      cancelled_total: cancelledActive + cancelledQueued,
+    });
   }
 
   if (pathname === '/api/config/profile' && req.method === 'POST') {
@@ -485,7 +490,6 @@ const server = http.createServer(async (req, res) => {
     return handleChatStream(JSON.parse(raw || '{}'), res);
   }
 
-  // Static web/dist serving with SPA fallback
   const safePath = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '');
   let filePath = path.join(DIST_DIR, safePath);
   if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {

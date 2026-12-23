@@ -1,7 +1,9 @@
 export type PrecisionProfile = 'speed' | 'fidelity';
 export type KvMode = 'fp4-vram' | 'fp8-tiered' | 'fp8-vram' | 'bf16-tiered';
 export type EngramMode = 'ram-fp8' | 'nvme-bf16' | 'disabled';
-export type ConnectionMode = 'live-sse' | 'polling' | 'reconnecting' | 'demo';
+export type ConnectionMode = 'live-sse' | 'polling' | 'reconnecting';
+export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
+export type ThermalTier = 'cool' | 'normal' | 'warm' | 'hot';
 
 export interface GpuVramBreakdown {
   moe_mb: number;
@@ -35,6 +37,7 @@ export interface RawGpuTelemetry {
   pcie_rx_mbps?: number;
   pstate?: string | number;
   pcie_gen?: number;
+  pcie_max_gen?: number;
   pcie_width?: number;
   thermal_throttle?: boolean;
   power_throttle?: boolean;
@@ -140,7 +143,7 @@ export interface NormalizedGpu {
   codename: string;
   pciBusId: string;
   tempC: number;
-  thermalState: 'cool' | 'warm' | 'hot';
+  thermalState: ThermalTier;
   fanPct: number;
   powerW: number;
   powerLimitW: number;
@@ -154,6 +157,7 @@ export interface NormalizedGpu {
   pcieRxMbps: number;
   pstate: string;
   pcieGen: number;
+  pcieMaxGen: number;
   pcieWidth: number;
   thermalThrottle: boolean;
   powerThrottle: boolean;
@@ -256,6 +260,16 @@ export interface ProfileSwitchResponse {
   reload_ms?: number;
 }
 
+export interface CancelAllResponse {
+  status?: string;
+  cancelled?: number;
+  cancelled_total?: number;
+  cancelled_active?: number;
+  cancelled_queued?: number;
+  cancelled_requests?: number;
+  message?: string;
+}
+
 export type BenchmarkType = 'decode' | 'prefill' | 'needle_256k' | 'vision' | 'microbench';
 
 export interface BenchmarkRequest {
@@ -334,9 +348,9 @@ export interface GenerationSettings {
   topP: number;
   topK: number;
   maxTokens: number;
+  reasoningEffort: ReasoningEffort;
   systemPrompt: string;
   mtpEnabled: boolean;
-  enableTools: boolean;
   videoFps: number;
 }
 

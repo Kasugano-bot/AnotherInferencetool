@@ -1,5 +1,5 @@
 import { renderTpsSparkline } from '../charts';
-import type { NormalizedGpu, NormalizedTelemetry, TpsHistoryPoint } from '../types';
+import type { NormalizedGpu, NormalizedTelemetry, ThermalTier, TpsHistoryPoint } from '../types';
 
 function fmt(val: number | null, digits = 1, suffix = ''): string {
   if (val === null || !Number.isFinite(val)) return '—';
@@ -8,7 +8,14 @@ function fmt(val: number | null, digits = 1, suffix = ''): string {
 
 function fmtInt(val: number | null): string {
   if (val === null || !Number.isFinite(val)) return '—';
-  return Math.round(val).toLocaleString('en-US');
+  return Math.round(val).toLocaleString('zh-CN');
+}
+
+function fmtLatencyMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '0 ms';
+  if (ms >= 10_000) return `${(ms / 1000).toFixed(2)} s`;
+  if (ms >= 1_000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${ms.toFixed(0)} ms`;
 }
 
 function mbToGib(mb: number): number {
@@ -20,27 +27,31 @@ function fmtUptime(sec: number): string {
   const h = Math.floor(s / 3600);
   const m = Math.floor((s % 3600) / 60);
   const rem = s % 60;
-  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
-  return `${m}m ${String(rem).padStart(2, '0')}s`;
+  if (h > 0) return `运行 ${h}小时${String(m).padStart(2, '0')}分`;
+  if (m > 0) return `运行 ${m}分${String(rem).padStart(2, '0')}秒`;
+  return `运行 ${rem}秒`;
 }
+
+const THERMAL_META: Record<ThermalTier, { label: string; meterClass: string }> = {
+  cool: { label: '低温', meterClass: 'meter meter-cyan' },
+  normal: { label: '正常', meterClass: 'meter meter-emerald' },
+  warm: { label: '偏高', meterClass: 'meter meter-orange' },
+  hot: { label: '过热', meterClass: 'meter meter-rose' },
+};
 
 interface GpuDomRefs {
   root: HTMLElement;
   title: HTMLElement;
   codename: HTMLElement;
   pciBus: HTMLElement;
-  pcieLink: HTMLElement;
-  pstate: HTMLElement;
-  throttleBadge: HTMLElement;
   utilVal: HTMLElement;
   utilBar: HTMLProgressElement;
   tempVal: HTMLElement;
   tempBadge: HTMLElement;
   tempBar: HTMLProgressElement;
   powerVal: HTMLElement;
+  powerLimitEl: HTMLElement;
   powerBar: HTMLProgressElement;
-  fanVal: HTMLElement;
-  fanBar: HTMLProgressElement;
   vramSummary: HTMLElement;
   vramPct: HTMLElement;
   segMoe: HTMLElement;
@@ -55,62 +66,69 @@ interface GpuDomRefs {
   legKv: HTMLElement;
   legState: HTMLElement;
   legArena: HTMLElement;
-  smClock: HTMLElement;
-  memClock: HTMLElement;
-  memUtil: HTMLElement;
-  pcieBw: HTMLElement;
+  fanVal: HTMLElement;
+  clocksVal: HTMLElement;
+  memUtilVal: HTMLElement;
+  pcieLinkVal: HTMLElement;
+  pcieBwVal: HTMLElement;
+  throttleBadge: HTMLElement;
 }
 
 export class TelemetryView {
   private container: HTMLElement;
 
-  // Banner refs
+  // Row 1 — Card 1: Decode TPS
   private decodeTpsEl!: HTMLElement;
   private perSlotTpsEl!: HTMLElement;
   private rawTpsEl!: HTMLElement;
-  private batchSlotsPillEl!: HTMLElement;
-  private queuedPillEl!: HTMLElement;
   private allreduceEl!: HTMLElement;
-  private cudaGraphEl!: HTMLElement;
+  private batchSummaryEl!: HTMLElement;
+  private queuedSummaryEl!: HTMLElement;
+  private batchPipsEl!: HTMLElement;
   private sparkSvg!: SVGSVGElement;
   private sparkStatsEl!: HTMLElement;
 
+  // Row 1 — Card 2: Prefill / TTFT / MTP
   private prefillTpsEl!: HTMLElement;
+  private mtpStepsEl!: HTMLElement;
   private lastTtftEl!: HTMLElement;
   private avgTtftEl!: HTMLElement;
-  private vitEncodeEl!: HTMLElement;
-  private activeReqsEl!: HTMLElement;
-  private batchPipsEl!: HTMLElement;
-  private batchQueueValEl!: HTMLElement;
-
+  private mtpSpeedupEl!: HTMLElement;
+  private mtpEffTokEl!: HTMLElement;
   private mtpAcceptEl!: HTMLElement;
   private mtpBar!: HTMLProgressElement;
-  private mtpEffTokEl!: HTMLElement;
-  private mtpSpeedupEl!: HTMLElement;
-  private mtpStepsEl!: HTMLElement;
 
-  private ctxUsageEl!: HTMLElement;
+  // Row 1 — Card 3: Context & 3-Tier Cache
   private ctxPctEl!: HTMLElement;
+  private ctxUsageEl!: HTMLElement;
   private ctxBar!: HTMLProgressElement;
   private qsaHitEl!: HTMLElement;
+  private qsaSubEl!: HTMLElement;
   private radixHitEl!: HTMLElement;
-  private engramLatencyEl!: HTMLElement;
+  private radixSubEl!: HTMLElement;
+  private engramUsEl!: HTMLElement;
+  private engramSubEl!: HTMLElement;
+  private cudaGraphEl!: HTMLElement;
+  private vitSubEl!: HTMLElement;
 
-  // GPUs
+  // Row 1 meta
+  private engineUptimeEl!: HTMLElement;
+
+  // Row 2 — Dual GPUs
   private gpuRefs: GpuDomRefs[] = [];
 
-  // CPU
+  // Row 3 — CPU
   private cpuModelEl!: HTMLElement;
+  private cpuBoostBadgeEl!: HTMLElement;
   private cpuTotalEl!: HTMLElement;
   private cpuClockEl!: HTMLElement;
-  private cpuBoostBadgeEl!: HTMLElement;
   private cpuTempEl!: HTMLElement;
   private cpuLoadAvgEl!: HTMLElement;
   private cpuThreadBars: HTMLElement[] = [];
-  private cpuThreadVals: HTMLElement[] = [];
+  private cpuThreadCols: HTMLElement[] = [];
   private cpuThreadsNoteEl!: HTMLElement;
 
-  // RAM
+  // Row 3 — RAM
   private ramSummaryEl!: HTMLElement;
   private ramPinnedEl!: HTMLElement;
   private ramSwapEl!: HTMLElement;
@@ -124,7 +142,7 @@ export class TelemetryView {
   private ramLegOs!: HTMLElement;
   private ramLegFree!: HTMLElement;
 
-  // NVMe
+  // Row 3 — NVMe
   private nvmeTempEl!: HTMLElement;
   private nvmeTempBadgeEl!: HTMLElement;
   private nvmeReadEl!: HTMLElement;
@@ -143,277 +161,317 @@ export class TelemetryView {
 
   private buildDom(): void {
     this.container.innerHTML = `
-      <section class="telemetry-banner" aria-label="Real-time inference telemetry">
-        <article class="panel panel-hero" id="card-decode-hero">
-          <div class="panel-head">
-            <div class="panel-title-group">
-              <span class="eyebrow">DECODE THROUGHPUT</span>
-              <span class="pill pill-cyan mono" id="tel-batch-slots">0 / 4 SLOTS</span>
-              <span class="pill pill-amber mono" id="tel-queued-pill" hidden>+0 QUEUED</span>
-              <span class="pill pill-subtle" id="tel-allreduce">3.09 µs PHB</span>
-            </div>
-            <span class="pill pill-emerald" id="tel-cuda-graph">GRAPH ON</span>
-          </div>
-          <div class="hero-metric-row">
-            <div class="hero-value-wrap">
-              <span class="hero-value mono" id="tel-decode-tps">0.0</span>
-              <span class="hero-unit">agg tok/s</span>
-            </div>
-            <div class="hero-submetrics">
-              <span class="sub-kv"><span class="k">Per-Slot</span> <strong class="mono accent-emerald" id="tel-per-slot-tps">0.0 tok/s</strong> · <span class="k">Raw</span> <strong class="mono" id="tel-raw-tps">0.0</strong></span>
-              <span class="sub-kv"><span class="k">60s window</span> <strong class="mono" id="tel-spark-stats">min — · avg — · pk —</strong></span>
-            </div>
-          </div>
-          <figure class="sparkline-figure">
-            <svg class="sparkline-svg" id="tel-spark-svg" role="img" aria-label="Rolling 60-second Decode TPS sparkline"></svg>
-            <figcaption class="visually-hidden">Live aggregate Decode tokens per second over the last 60 seconds compared with per-slot or non-speculative raw baseline.</figcaption>
-          </figure>
-        </article>
+      <section class="telemetry-section" aria-label="核心推理性能">
+        <div class="section-bar">
+          <h2>核心推理性能</h2>
+          <span class="section-meta mono" id="tel-engine-uptime">等待后端遥测数据…</span>
+        </div>
 
-        <article class="panel">
-          <div class="panel-head">
-            <span class="eyebrow">PREFILL &amp; BATCHING</span>
-            <span class="pill pill-subtle mono" id="tel-active-reqs">0/4 slots</span>
-          </div>
-          <div class="metric-primary">
-            <span class="metric-value mono" id="tel-prefill-tps">0</span>
-            <span class="metric-unit">tok/s</span>
-          </div>
-          <dl class="kv-grid kv-grid-2">
-            <div class="kv-cell">
-              <dt>Last TTFT</dt>
-              <dd class="mono" id="tel-last-ttft">0 ms</dd>
+        <div class="perf-grid">
+          <!-- Card 1: Decode TPS -->
+          <article class="panel panel-hero" id="card-decode-hero">
+            <div class="panel-head">
+              <div class="card-heading">
+                <h3 class="card-kicker">实时生成速度</h3>
+                <span class="card-sub-tag mono">Decode TPS</span>
+              </div>
+              <span class="pill pill-subtle mono" id="tel-allreduce">互联 —</span>
             </div>
-            <div class="kv-cell">
-              <dt>Avg TTFT</dt>
-              <dd class="mono" id="tel-avg-ttft">0 ms</dd>
-            </div>
-          </dl>
-          <div class="batch-slots-row" aria-label="Parallel continuous-batching slots">
-            <div class="batch-pips" id="tel-batch-pips"></div>
-            <span class="mono k" id="tel-batch-queue">Queued: 0</span>
-          </div>
-          <div class="micro-footer">
-            <span class="k">BF16 ViT Stream</span>
-            <span class="mono v" id="tel-vit-encode">0 ms · 0 ms H2D</span>
-          </div>
-        </article>
 
-        <article class="panel">
-          <div class="panel-head">
-            <span class="eyebrow">MTP SPECULATIVE</span>
-            <span class="pill pill-cyan mono" id="tel-mtp-steps">K=3</span>
-          </div>
-          <div class="metric-split">
+            <div class="hero-primary-row">
+              <div class="hero-value-wrap">
+                <span class="hero-value mono" id="tel-decode-tps">—</span>
+                <span class="hero-unit">tok/s</span>
+              </div>
+              <div class="hero-sub-stack">
+                <span class="sub-kv">单槽 <strong class="mono accent-emerald" id="tel-per-slot-tps">—</strong></span>
+                <span class="sub-kv">关闭 MTP <strong class="mono" id="tel-raw-tps">—</strong></span>
+              </div>
+            </div>
+
+            <div class="slots-strip" aria-label="并发批处理槽位状态">
+              <div class="slots-text">
+                <span id="tel-batch-slots">并发槽位 0 / 4</span>
+                <span class="slots-sep" aria-hidden="true">·</span>
+                <span id="tel-queued-summary" class="slots-queue">排队 0</span>
+              </div>
+              <div class="batch-pips" id="tel-batch-pips">
+                <span class="batch-pip mono" data-active="false">S0</span>
+                <span class="batch-pip mono" data-active="false">S1</span>
+                <span class="batch-pip mono" data-active="false">S2</span>
+                <span class="batch-pip mono" data-active="false">S3</span>
+              </div>
+            </div>
+
+            <figure class="sparkline-figure">
+              <div class="sparkline-meta">
+                <span class="k">60 秒吞吐趋势</span>
+                <span class="mono k" id="tel-spark-stats">最小 — · 均值 — · 峰值 —</span>
+              </div>
+              <svg class="sparkline-svg" id="tel-spark-svg" role="img" aria-label="最近 60 秒实时生成速度折线图"></svg>
+            </figure>
+          </article>
+
+          <!-- Card 2: Prefill / TTFT / MTP -->
+          <article class="panel perf-card" id="card-prefill-mtp">
+            <div class="panel-head">
+              <div class="card-heading">
+                <h3 class="card-kicker">预填充与首字响应</h3>
+                <span class="card-sub-tag mono">Prefill / TTFT</span>
+              </div>
+              <span class="pill pill-cyan mono" id="tel-mtp-steps">MTP K=3</span>
+            </div>
+
             <div class="metric-primary">
-              <span class="metric-value mono accent-emerald" id="tel-mtp-speedup">1.00×</span>
-              <span class="metric-unit">speedup</span>
+              <span class="metric-value mono" id="tel-prefill-tps">—</span>
+              <span class="metric-unit">tok/s（预填充速度）</span>
             </div>
-            <div class="metric-badge-right">
-              <span class="k">Eff. Tok/Step</span>
-              <strong class="mono" id="tel-mtp-eff">1.00</strong>
-            </div>
-          </div>
-          <div class="meter-block">
-            <div class="meter-label">
-              <label for="tel-mtp-bar">Acceptance Rate</label>
-              <span class="mono" id="tel-mtp-accept">0.0%</span>
-            </div>
-            <progress id="tel-mtp-bar" class="meter meter-emerald" max="100" value="0"></progress>
-          </div>
-        </article>
 
-        <article class="panel">
-          <div class="panel-head">
-            <span class="eyebrow">256K CONTEXT &amp; 3-TIER CACHE</span>
-            <span class="mono ctx-pct" id="tel-ctx-pct">0.0%</span>
-          </div>
-          <div class="meter-block">
-            <div class="meter-label">
-              <label for="tel-ctx-bar">Active Context</label>
-              <span class="mono" id="tel-ctx-usage">0 / 262,144</span>
+            <dl class="kv-grid kv-grid-2">
+              <div class="kv-cell">
+                <dt>最新首字延迟 (TTFT)</dt>
+                <dd class="mono" id="tel-last-ttft">—</dd>
+              </div>
+              <div class="kv-cell">
+                <dt>平均首字延迟 (TTFT)</dt>
+                <dd class="mono" id="tel-avg-ttft">—</dd>
+              </div>
+            </dl>
+
+            <div class="mtp-panel">
+              <div class="mtp-top-row">
+                <div>
+                  <span class="k">MTP 投机加速倍率</span>
+                  <div class="mtp-speedup-line">
+                    <strong class="mono mtp-speedup-num accent-emerald" id="tel-mtp-speedup">—</strong>
+                    <span class="mono k" id="tel-mtp-eff">每步 — tok</span>
+                  </div>
+                </div>
+                <div class="mtp-accept-badge">
+                  <span class="k">接受率</span>
+                  <strong class="mono" id="tel-mtp-accept">—</strong>
+                </div>
+              </div>
+              <progress id="tel-mtp-bar" class="meter meter-emerald" max="100" value="0" aria-label="MTP 投机接受率"></progress>
             </div>
-            <progress id="tel-ctx-bar" class="meter meter-cyan" max="262144" value="0"></progress>
-          </div>
-          <ul class="tier-list" role="list">
-            <li>
-              <span class="tier-name">QSA Hot KV</span>
-              <span class="mono tier-val" id="tel-qsa-hit">—</span>
-            </li>
-            <li>
-              <span class="tier-name">Radix Prefix</span>
-              <span class="mono tier-val" id="tel-radix-hit">—</span>
-            </li>
-            <li>
-              <span class="tier-name">L2 Engram</span>
-              <span class="mono tier-val" id="tel-engram-us">—</span>
-            </li>
-          </ul>
-        </article>
+          </article>
+
+          <!-- Card 3: 256K Context & 3-Tier Cache -->
+          <article class="panel perf-card" id="card-context-cache">
+            <div class="panel-head">
+              <div class="card-heading">
+                <h3 class="card-kicker">上下文与三级缓存</h3>
+                <span class="card-sub-tag mono">256K KV</span>
+              </div>
+              <span class="mono ctx-pct" id="tel-ctx-pct">0.0%</span>
+            </div>
+
+            <div class="meter-block ctx-meter-block">
+              <div class="meter-label">
+                <label for="tel-ctx-bar">当前上下文占用</label>
+                <span class="mono" id="tel-ctx-usage">0 / 262,144</span>
+              </div>
+              <progress id="tel-ctx-bar" class="meter meter-cyan" max="262144" value="0"></progress>
+            </div>
+
+            <dl class="cache-grid-2x2">
+              <div class="cache-cell">
+                <dt>QSA 热 KV 命中率</dt>
+                <dd class="mono cache-val" id="tel-qsa-hit">—</dd>
+                <span class="cache-sub mono" id="tel-qsa-sub">未命中拉取 —</span>
+              </div>
+              <div class="cache-cell">
+                <dt>Radix 前缀命中率</dt>
+                <dd class="mono cache-val" id="tel-radix-hit">—</dd>
+                <span class="cache-sub mono" id="tel-radix-sub">L2 快照 —</span>
+              </div>
+              <div class="cache-cell">
+                <dt>Engram 查表延迟</dt>
+                <dd class="mono cache-val" id="tel-engram-us">—</dd>
+                <span class="cache-sub mono" id="tel-engram-sub">缓存命中 —</span>
+              </div>
+              <div class="cache-cell">
+                <dt>CUDA Graph / 视觉编码</dt>
+                <dd class="cache-val-badge">
+                  <span class="pill pill-subtle" id="tel-cuda-graph">检测中</span>
+                </dd>
+                <span class="cache-sub mono" id="tel-vit-sub">最近视觉 —</span>
+              </div>
+            </dl>
+          </article>
+        </div>
       </section>
 
-      <section class="gpu-section" aria-label="Dual RTX 3060 GPU telemetry">
+      <section class="telemetry-section" aria-label="双卡 RTX 3060 监控">
         <div class="section-bar">
-          <h2>Dual RTX 3060 12 GB — sm_86 Tensor Core Array</h2>
-          <span class="section-meta mono">24 GB Total · 23.30 GiB Usable · 720 GB/s Aggregate GDDR6 · EP=2 / TP=2</span>
+          <h2>双卡 RTX 3060 监控</h2>
+          <span class="section-meta mono">总显存 24 GB · 可用 23.30 GiB · 双卡 EP=2 / TP=2 并行</span>
         </div>
         <div class="gpu-grid" id="tel-gpu-grid"></div>
       </section>
 
-      <section class="host-section" aria-label="Host CPU, memory, and NVMe storage health">
+      <section class="telemetry-section" aria-label="主机硬件健康">
         <div class="section-bar">
-          <h2>Host Workstation Health — Tier 1 DDR4 &amp; Tier 2 Gen4 NVMe</h2>
-          <span class="section-meta mono">Zero-Offload MoE · Pinned RAM Engram/Embed/ViT · io_uring Radix L2</span>
+          <h2>主机硬件健康</h2>
+          <span class="section-meta mono">处理器 · 64 GB DDR4 一级内存 · 1 TB Gen4 NVMe 二级缓存</span>
         </div>
         <div class="host-grid">
+          <!-- CPU Card -->
           <article class="panel host-card" id="card-cpu">
             <div class="panel-head">
               <div>
-                <span class="eyebrow">PROCESSOR</span>
+                <span class="eyebrow">处理器</span>
                 <h3 class="card-title" id="tel-cpu-model">AMD Ryzen 7 5700X</h3>
               </div>
-              <span class="pill pill-subtle mono" id="tel-cpu-boost-badge">CLOCK —</span>
+              <span class="pill pill-subtle" id="tel-cpu-boost-badge">睿频检测中</span>
             </div>
+
             <div class="cpu-metrics-row">
               <div class="mini-stat">
-                <span class="k">Total Load</span>
-                <strong class="mono stat-lg" id="tel-cpu-total">0.0%</strong>
+                <span class="k">总占用率</span>
+                <strong class="mono stat-lg" id="tel-cpu-total">—</strong>
               </div>
               <div class="mini-stat">
-                <span class="k">Clock</span>
+                <span class="k">实时主频</span>
                 <strong class="mono stat-lg" id="tel-cpu-clock">—</strong>
               </div>
               <div class="mini-stat">
-                <span class="k">k10temp</span>
+                <span class="k">核心温度</span>
                 <strong class="mono stat-lg" id="tel-cpu-temp">—</strong>
               </div>
             </div>
+
             <div class="threads-header">
-              <span class="k">16-Thread Utilization (T00–T15)</span>
-              <span class="mono k" id="tel-cpu-loadavg">Load: —</span>
+              <span class="k">16 线程实时负载 (T0–T15)</span>
+              <span class="mono k" id="tel-cpu-loadavg">1/5/15m 负载 —</span>
             </div>
-            <div class="threads-grid" id="tel-cpu-threads" role="img" aria-label="16 CPU thread utilization bars"></div>
+            <div class="threads-grid" id="tel-cpu-threads" role="img" aria-label="16 线程处理器占用率柱状图"></div>
             <p class="sensor-note" id="tel-cpu-threads-note" hidden></p>
           </article>
 
+          <!-- RAM Card -->
           <article class="panel host-card" id="card-ram">
             <div class="panel-head">
               <div>
-                <span class="eyebrow">SYSTEM MEMORY · 64 GB DDR4-3200</span>
-                <h3 class="card-title mono" id="tel-ram-summary">0.0 / 64.0 GiB</h3>
+                <span class="eyebrow">系统内存 · 64 GB DDR4</span>
+                <h3 class="card-title mono" id="tel-ram-summary">— / 64.0 GiB</h3>
               </div>
-              <span class="pill pill-indigo mono" id="tel-ram-pinned">Pinned 0 GiB</span>
+              <span class="pill pill-indigo mono" id="tel-ram-pinned">锁页 — GiB</span>
             </div>
+
             <div class="stacked-bar-wrap">
-              <div class="stacked-bar ram-bar" role="img" aria-label="RAM allocation breakdown">
+              <div class="stacked-bar ram-bar" role="img" aria-label="系统内存分层占用条">
                 <span class="seg seg-engram" id="ram-seg-engram"></span>
                 <span class="seg seg-embed" id="ram-seg-embed"></span>
                 <span class="seg seg-cold" id="ram-seg-cold"></span>
                 <span class="seg seg-os" id="ram-seg-os"></span>
               </div>
             </div>
+
             <ul class="legend-grid" role="list">
-              <li><span class="swatch seg-engram"></span><span>Engram Table</span><strong class="mono" id="ram-leg-engram">0 GiB</strong></li>
-              <li><span class="swatch seg-embed"></span><span>Embed + ViT</span><strong class="mono" id="ram-leg-embed">0 GiB</strong></li>
-              <li><span class="swatch seg-cold"></span><span>Cold KV + Radix</span><strong class="mono" id="ram-leg-cold">0 GiB</strong></li>
-              <li><span class="swatch seg-os"></span><span>OS &amp; Buffers</span><strong class="mono" id="ram-leg-os">0 GiB</strong></li>
-              <li><span class="swatch seg-free"></span><span>Free RAM</span><strong class="mono" id="ram-leg-free">0 GiB</strong></li>
-              <li><span class="swatch seg-swap"></span><span>Swap Used</span><strong class="mono" id="tel-ram-swap">—</strong></li>
+              <li><span class="swatch seg-engram"></span><span>Engram 查表</span><strong class="mono" id="ram-leg-engram">—</strong></li>
+              <li><span class="swatch seg-embed"></span><span>词表与视觉塔</span><strong class="mono" id="ram-leg-embed">—</strong></li>
+              <li><span class="swatch seg-cold"></span><span>冷 KV 与 Radix</span><strong class="mono" id="ram-leg-cold">—</strong></li>
+              <li><span class="swatch seg-os"></span><span>系统占用</span><strong class="mono" id="ram-leg-os">—</strong></li>
+              <li><span class="swatch seg-free"></span><span>空闲内存</span><strong class="mono" id="ram-leg-free">—</strong></li>
+              <li><span class="swatch seg-swap"></span><span>Swap 交换区</span><strong class="mono" id="tel-ram-swap">—</strong></li>
             </ul>
-            <div class="micro-footer ram-footer">
-              <span class="k">Tier 1 Pinned DDR4-3200</span>
-              <span class="mono v">0.00 GiB VRAM Embed · ViT · Engram</span>
-            </div>
           </article>
 
+          <!-- NVMe Card -->
           <article class="panel host-card" id="card-nvme">
             <div class="panel-head">
               <div>
-                <span class="eyebrow">STORAGE · 1 TB GEN4 NVME</span>
-                <h3 class="card-title">PCIe 4.0 ×4 Direct</h3>
+                <span class="eyebrow">NVMe 固态硬盘</span>
+                <h3 class="card-title">PCIe 4.0 ×4 高速存储</h3>
               </div>
               <span class="pill pill-subtle mono" id="tel-nvme-temp-badge">
                 <span id="tel-nvme-temp">—</span>
               </span>
             </div>
+
             <div class="nvme-io-row">
               <div class="io-box">
-                <span class="k">Read</span>
-                <strong class="mono" id="tel-nvme-read">0.0 MB/s</strong>
+                <span class="k">实时读取</span>
+                <strong class="mono" id="tel-nvme-read">—</strong>
               </div>
               <div class="io-box">
-                <span class="k">Write</span>
-                <strong class="mono" id="tel-nvme-write">0.0 MB/s</strong>
+                <span class="k">实时写入</span>
+                <strong class="mono" id="tel-nvme-write">—</strong>
               </div>
               <div class="io-box">
-                <span class="k">IOPS</span>
-                <strong class="mono" id="tel-nvme-iops">0</strong>
+                <span class="k">实时 IOPS</span>
+                <strong class="mono" id="tel-nvme-iops">—</strong>
               </div>
             </div>
+
             <div class="meter-block">
               <div class="meter-label">
-                <label for="tel-nvme-cap-bar">Capacity (Used / Free)</label>
+                <label for="tel-nvme-cap-bar">磁盘容量占用</label>
                 <span class="mono" id="tel-nvme-cap">—</span>
               </div>
               <progress id="tel-nvme-cap-bar" class="meter meter-cyan" max="100" value="0"></progress>
             </div>
+
             <div class="meter-block">
               <div class="meter-label">
-                <label for="tel-nvme-uring-bar">io_uring Cache Hit Rate</label>
+                <label for="tel-nvme-uring-bar">io_uring 缓存命中率</label>
                 <span class="mono" id="tel-nvme-uring">—</span>
               </div>
               <progress id="tel-nvme-uring-bar" class="meter meter-violet" max="100" value="0"></progress>
             </div>
+
             <div class="micro-footer">
-              <span class="k">Radix L2 Snapshot Store</span>
-              <span class="mono v" id="tel-nvme-radix-l2">0.0 / 256 GB</span>
+              <span class="k">Radix L2 磁盘快照</span>
+              <span class="mono v" id="tel-nvme-radix-l2">— / 256 GB</span>
             </div>
           </article>
         </div>
       </section>
     `;
 
-    // Query banner refs
+    // Row 1 refs
+    this.engineUptimeEl = this.q('#tel-engine-uptime');
     this.decodeTpsEl = this.q('#tel-decode-tps');
     this.perSlotTpsEl = this.q('#tel-per-slot-tps');
     this.rawTpsEl = this.q('#tel-raw-tps');
-    this.batchSlotsPillEl = this.q('#tel-batch-slots');
-    this.queuedPillEl = this.q('#tel-queued-pill');
     this.allreduceEl = this.q('#tel-allreduce');
-    this.cudaGraphEl = this.q('#tel-cuda-graph');
+    this.batchSummaryEl = this.q('#tel-batch-slots');
+    this.queuedSummaryEl = this.q('#tel-queued-summary');
+    this.batchPipsEl = this.q('#tel-batch-pips');
     this.sparkSvg = this.q<SVGSVGElement>('#tel-spark-svg');
     this.sparkStatsEl = this.q('#tel-spark-stats');
 
     this.prefillTpsEl = this.q('#tel-prefill-tps');
+    this.mtpStepsEl = this.q('#tel-mtp-steps');
     this.lastTtftEl = this.q('#tel-last-ttft');
     this.avgTtftEl = this.q('#tel-avg-ttft');
-    this.vitEncodeEl = this.q('#tel-vit-encode');
-    this.activeReqsEl = this.q('#tel-active-reqs');
-    this.batchPipsEl = this.q('#tel-batch-pips');
-    this.batchQueueValEl = this.q('#tel-batch-queue');
-
+    this.mtpSpeedupEl = this.q('#tel-mtp-speedup');
+    this.mtpEffTokEl = this.q('#tel-mtp-eff');
     this.mtpAcceptEl = this.q('#tel-mtp-accept');
     this.mtpBar = this.q<HTMLProgressElement>('#tel-mtp-bar');
-    this.mtpEffTokEl = this.q('#tel-mtp-eff');
-    this.mtpSpeedupEl = this.q('#tel-mtp-speedup');
-    this.mtpStepsEl = this.q('#tel-mtp-steps');
 
-    this.ctxUsageEl = this.q('#tel-ctx-usage');
     this.ctxPctEl = this.q('#tel-ctx-pct');
+    this.ctxUsageEl = this.q('#tel-ctx-usage');
     this.ctxBar = this.q<HTMLProgressElement>('#tel-ctx-bar');
     this.qsaHitEl = this.q('#tel-qsa-hit');
+    this.qsaSubEl = this.q('#tel-qsa-sub');
     this.radixHitEl = this.q('#tel-radix-hit');
-    this.engramLatencyEl = this.q('#tel-engram-us');
+    this.radixSubEl = this.q('#tel-radix-sub');
+    this.engramUsEl = this.q('#tel-engram-us');
+    this.engramSubEl = this.q('#tel-engram-sub');
+    this.cudaGraphEl = this.q('#tel-cuda-graph');
+    this.vitSubEl = this.q('#tel-vit-sub');
 
-    // Build 2 GPU cards
+    // Row 2 GPU cards
     const gpuGrid = this.q('#tel-gpu-grid');
     this.gpuRefs = [0, 1].map((idx) => this.createGpuCard(gpuGrid, idx));
 
-    // CPU refs
+    // Row 3 CPU refs
     this.cpuModelEl = this.q('#tel-cpu-model');
+    this.cpuBoostBadgeEl = this.q('#tel-cpu-boost-badge');
     this.cpuTotalEl = this.q('#tel-cpu-total');
     this.cpuClockEl = this.q('#tel-cpu-clock');
-    this.cpuBoostBadgeEl = this.q('#tel-cpu-boost-badge');
     this.cpuTempEl = this.q('#tel-cpu-temp');
     this.cpuLoadAvgEl = this.q('#tel-cpu-loadavg');
     this.cpuThreadsNoteEl = this.q('#tel-cpu-threads-note');
@@ -428,10 +486,10 @@ export class TelemetryView {
       `;
       threadsGrid.appendChild(col);
       this.cpuThreadBars.push(col.querySelector('.thread-fill') as HTMLElement);
-      this.cpuThreadVals.push(col);
+      this.cpuThreadCols.push(col);
     }
 
-    // RAM refs
+    // Row 3 RAM refs
     this.ramSummaryEl = this.q('#tel-ram-summary');
     this.ramPinnedEl = this.q('#tel-ram-pinned');
     this.ramSwapEl = this.q('#tel-ram-swap');
@@ -445,7 +503,7 @@ export class TelemetryView {
     this.ramLegOs = this.q('#ram-leg-os');
     this.ramLegFree = this.q('#ram-leg-free');
 
-    // NVMe refs
+    // Row 3 NVMe refs
     this.nvmeTempEl = this.q('#tel-nvme-temp');
     this.nvmeTempBadgeEl = this.q('#tel-nvme-temp-badge');
     this.nvmeReadEl = this.q('#tel-nvme-read');
@@ -456,6 +514,8 @@ export class TelemetryView {
     this.nvmeUringEl = this.q('#tel-nvme-uring');
     this.nvmeUringBar = this.q<HTMLProgressElement>('#tel-nvme-uring-bar');
     this.nvmeRadixL2El = this.q('#tel-nvme-radix-l2');
+
+    renderTpsSparkline(this.sparkSvg, []);
   }
 
   private createGpuCard(parent: HTMLElement, idx: number): GpuDomRefs {
@@ -467,62 +527,53 @@ export class TelemetryView {
         <div class="gpu-title-row">
           <h3 class="gpu-title" data-ref="title">GPU ${idx} · RTX 3060</h3>
           <span class="chip-tag mono" data-ref="codename">${idx === 0 ? 'GA104' : 'GA106'}</span>
-          <span class="mono bus-id" data-ref="pciBus">0000:0${idx === 0 ? '8' : '9'}:00.0</span>
         </div>
-        <div class="gpu-badges">
-          <span class="pill pill-subtle mono" data-ref="pcieLink">PCIe 4.0 ×8</span>
-          <span class="pill pill-subtle mono" data-ref="pstate">P0</span>
-          <span class="pill pill-emerald mono throttle-pill" data-ref="throttle">✓ NO THROTTLE</span>
-        </div>
+        <span class="mono bus-id" data-ref="pciBus">0000:0${idx === 0 ? '8' : '9'}:00.0</span>
       </div>
 
-      <div class="gpu-gauges">
-        <div class="gauge-item">
-          <div class="gauge-top">
-            <label for="${uid}-util" class="k">GPU Util</label>
-            <strong class="mono gauge-num" data-ref="utilVal">0%</strong>
+      <!-- Primary Layer: Util / Temp (4-tier) / Power + VRAM Bar -->
+      <div class="gpu-primary-meters">
+        <div class="gpu-kpi">
+          <div class="gpu-kpi-top">
+            <label for="${uid}-util" class="k">GPU 利用率</label>
+            <strong class="mono gpu-kpi-val" data-ref="utilVal">—</strong>
           </div>
           <progress id="${uid}-util" class="meter meter-cyan" max="100" value="0" data-ref="utilBar"></progress>
         </div>
 
-        <div class="gauge-item">
-          <div class="gauge-top">
-            <label for="${uid}-temp" class="k">Temp</label>
+        <div class="gpu-kpi">
+          <div class="gpu-kpi-top">
+            <label for="${uid}-temp" class="k">核心温度</label>
             <span class="temp-readout">
-              <strong class="mono gauge-num" data-ref="tempVal">0°C</strong>
-              <span class="temp-tag" data-ref="tempBadge">COOL</span>
+              <strong class="mono gpu-kpi-val" data-ref="tempVal">—</strong>
+              <span class="temp-tag" data-state="cool" data-ref="tempBadge">低温</span>
             </span>
           </div>
-          <progress id="${uid}-temp" class="meter meter-emerald" max="95" value="0" data-ref="tempBar"></progress>
+          <progress id="${uid}-temp" class="meter meter-cyan" max="95" value="0" data-ref="tempBar"></progress>
         </div>
 
-        <div class="gauge-item">
-          <div class="gauge-top">
-            <label for="${uid}-pwr" class="k">Power</label>
-            <strong class="mono gauge-num" data-ref="powerVal">0/170W</strong>
+        <div class="gpu-kpi">
+          <div class="gpu-kpi-top">
+            <label for="${uid}-pwr" class="k">实时功耗</label>
+            <span class="power-readout mono">
+              <strong class="gpu-kpi-val" data-ref="powerVal">—</strong>
+              <span class="k" data-ref="powerLimit">/ 170W</span>
+            </span>
           </div>
           <progress id="${uid}-pwr" class="meter meter-amber" max="170" value="0" data-ref="powerBar"></progress>
-        </div>
-
-        <div class="gauge-item">
-          <div class="gauge-top">
-            <label for="${uid}-fan" class="k">Fan</label>
-            <strong class="mono gauge-num" data-ref="fanVal">0%</strong>
-          </div>
-          <progress id="${uid}-fan" class="meter meter-slate" max="100" value="0" data-ref="fanBar"></progress>
         </div>
       </div>
 
       <div class="vram-section">
         <div class="meter-label">
-          <span>VRAM Allocation <span class="k">(11.65 GiB usable cap)</span></span>
+          <span>显存占用 <span class="k">（11.65 GiB 可用上限）</span></span>
           <span class="mono">
-            <strong data-ref="vramSummary">0.00 / 11.65 GiB</strong>
+            <strong data-ref="vramSummary">— / 11.65 GiB</strong>
             <span class="k" data-ref="vramPct">(0%)</span>
           </span>
         </div>
         <div class="stacked-bar-wrap">
-          <div class="stacked-bar vram-bar" role="img" aria-label="GPU ${idx} VRAM breakdown">
+          <div class="stacked-bar vram-bar" role="img" aria-label="GPU ${idx} 显存占用明细">
             <span class="seg seg-moe" data-ref="segMoe"></span>
             <span class="seg seg-dense" data-ref="segDense"></span>
             <span class="seg seg-mtp" data-ref="segMtp"></span>
@@ -530,23 +581,40 @@ export class TelemetryView {
             <span class="seg seg-state" data-ref="segState"></span>
             <span class="seg seg-arena" data-ref="segArena"></span>
           </div>
-          <span class="vram-safe-marker" title="11.10 GiB Safe Ceiling (95.3%)" aria-hidden="true"></span>
+          <span class="vram-safe-marker" title="11.10 GiB 安全水位线" aria-hidden="true"></span>
         </div>
         <ul class="vram-legend" role="list">
-          <li><span class="swatch seg-moe"></span><span>MoE</span><span class="mono" data-ref="legMoe">0G</span></li>
-          <li><span class="swatch seg-dense"></span><span>Dense</span><span class="mono" data-ref="legDense">0M</span></li>
-          <li><span class="swatch seg-mtp"></span><span>MTP+Head</span><span class="mono" data-ref="legMtp">0M</span></li>
-          <li><span class="swatch seg-kv"></span><span>Hot KV</span><span class="mono" data-ref="legKv">0M</span></li>
-          <li><span class="swatch seg-state"></span><span>State+Idx</span><span class="mono" data-ref="legState">0M</span></li>
-          <li><span class="swatch seg-arena"></span><span>Arena</span><span class="mono" data-ref="legArena">0M</span></li>
+          <li><span class="swatch seg-moe"></span><span>MoE 专家</span><span class="mono" data-ref="legMoe">—</span></li>
+          <li><span class="swatch seg-dense"></span><span>稠密层</span><span class="mono" data-ref="legDense">—</span></li>
+          <li><span class="swatch seg-mtp"></span><span>MTP/词头</span><span class="mono" data-ref="legMtp">—</span></li>
+          <li><span class="swatch seg-kv"></span><span>热 KV</span><span class="mono" data-ref="legKv">—</span></li>
+          <li><span class="swatch seg-state"></span><span>状态/索引</span><span class="mono" data-ref="legState">—</span></li>
+          <li><span class="swatch seg-arena"></span><span>工作区</span><span class="mono" data-ref="legArena">—</span></li>
         </ul>
       </div>
 
-      <dl class="gpu-clocks">
-        <div><dt>SM Clock</dt><dd class="mono" data-ref="smClock">0 MHz</dd></div>
-        <div><dt>Mem Clock</dt><dd class="mono" data-ref="memClock">0 MHz</dd></div>
-        <div><dt>Mem Util</dt><dd class="mono" data-ref="memUtil">0%</dd></div>
-        <div><dt>PCIe TX / RX</dt><dd class="mono" data-ref="pcieBw">0 / 0 MB/s</dd></div>
+      <!-- Secondary Layer: Clean 4-Cell Grid -->
+      <dl class="gpu-secondary-grid">
+        <div class="gpu-sec-cell">
+          <dt>风扇转速</dt>
+          <dd class="mono" data-ref="fanVal">—</dd>
+        </div>
+        <div class="gpu-sec-cell">
+          <dt>核心 / 显存频率</dt>
+          <dd class="mono" data-ref="clocksVal">—</dd>
+          <span class="gpu-sec-sub mono" data-ref="memUtilVal">显存控制器 —</span>
+        </div>
+        <div class="gpu-sec-cell">
+          <dt>PCIe 链路 &amp; 状态</dt>
+          <dd class="mono" data-ref="pcieLinkVal">—</dd>
+          <span class="gpu-sec-sub mono" data-ref="pcieBwVal">TX/RX —</span>
+        </div>
+        <div class="gpu-sec-cell">
+          <dt>降频告警</dt>
+          <dd>
+            <span class="pill pill-emerald throttle-pill" data-ref="throttle">✓ 无降频</span>
+          </dd>
+        </div>
       </dl>
     `;
     parent.appendChild(card);
@@ -559,18 +627,14 @@ export class TelemetryView {
       title: ref('title'),
       codename: ref('codename'),
       pciBus: ref('pciBus'),
-      pcieLink: ref('pcieLink'),
-      pstate: ref('pstate'),
-      throttleBadge: ref('throttle'),
       utilVal: ref('utilVal'),
       utilBar: ref<HTMLProgressElement>('utilBar'),
       tempVal: ref('tempVal'),
       tempBadge: ref('tempBadge'),
       tempBar: ref<HTMLProgressElement>('tempBar'),
       powerVal: ref('powerVal'),
+      powerLimitEl: ref('powerLimit'),
       powerBar: ref<HTMLProgressElement>('powerBar'),
-      fanVal: ref('fanVal'),
-      fanBar: ref<HTMLProgressElement>('fanBar'),
       vramSummary: ref('vramSummary'),
       vramPct: ref('vramPct'),
       segMoe: ref('segMoe'),
@@ -585,23 +649,28 @@ export class TelemetryView {
       legKv: ref('legKv'),
       legState: ref('legState'),
       legArena: ref('legArena'),
-      smClock: ref('smClock'),
-      memClock: ref('memClock'),
-      memUtil: ref('memUtil'),
-      pcieBw: ref('pcieBw'),
+      fanVal: ref('fanVal'),
+      clocksVal: ref('clocksVal'),
+      memUtilVal: ref('memUtilVal'),
+      pcieLinkVal: ref('pcieLinkVal'),
+      pcieBwVal: ref('pcieBwVal'),
+      throttleBadge: ref('throttle'),
     };
   }
 
   private q<T extends Element = HTMLElement>(selector: string): T {
     const el = this.container.querySelector(selector);
-    if (!el) throw new Error(`Missing telemetry DOM element: ${selector}`);
+    if (!el) throw new Error(`缺少监控视图 DOM 元素: ${selector}`);
     return el as T;
   }
 
   update(snap: NormalizedTelemetry, history: TpsHistoryPoint[]): void {
     const { engine, inference, tiers, host } = snap;
 
-    // Banner: Decode Hero (Aggregate vs Per-Slot TPS + Live Continuous Batching Slots)
+    const profileZh = engine.profile === 'fidelity' ? '高保真 W8' : '极速 W4';
+    this.engineUptimeEl.textContent = `${profileZh} · KV ${engine.kvMode} · ${fmtUptime(engine.uptimeSec)}`;
+
+    // Row 1 Card 1: Decode TPS + Slots + Sparkline
     const aggTps = inference.aggregateDecodeTps || inference.decodeTps;
     const slotTps =
       inference.perSlotDecodeTps > 0
@@ -609,50 +678,18 @@ export class TelemetryView {
         : engine.activeBatchSize > 0
           ? aggTps / engine.activeBatchSize
           : aggTps;
+
     this.decodeTpsEl.textContent = aggTps.toFixed(1);
     this.perSlotTpsEl.textContent = `${slotTps.toFixed(1)} tok/s`;
-    this.rawTpsEl.textContent = `${inference.rawTpsNoMtp.toFixed(1)}`;
-
-    this.batchSlotsPillEl.textContent = `${engine.activeBatchSize} / ${engine.maxBatchSize} SLOTS`;
-    this.batchSlotsPillEl.className =
-      engine.activeBatchSize >= 2
-        ? 'pill pill-emerald mono'
-        : engine.activeBatchSize === 1
-          ? 'pill pill-cyan mono'
-          : 'pill pill-subtle mono';
-
-    if (engine.queuedRequests > 0) {
-      this.queuedPillEl.hidden = false;
-      this.queuedPillEl.textContent = `+${engine.queuedRequests} QUEUED`;
-    } else {
-      this.queuedPillEl.hidden = true;
-    }
+    this.rawTpsEl.textContent = `${inference.rawTpsNoMtp.toFixed(1)} tok/s`;
 
     const transportLabel = engine.p2pEnabled ? 'P2P' : 'Pinned-WC';
-    this.allreduceEl.textContent = `${inference.allreduceAvgUs.toFixed(2)} µs ${transportLabel}`;
-    this.cudaGraphEl.textContent = engine.cudaGraphActive ? '✓ GRAPH ON' : '○ GRAPH OFF';
-    this.cudaGraphEl.className = engine.cudaGraphActive
-      ? 'pill pill-emerald mono'
-      : 'pill pill-subtle mono';
+    this.allreduceEl.textContent = `双卡通信 ${inference.allreduceAvgUs.toFixed(2)} µs (${transportLabel})`;
 
-    const stats = renderTpsSparkline(this.sparkSvg, history);
-    this.sparkStatsEl.textContent = `min ${stats.min.toFixed(0)} · avg ${stats.avg.toFixed(0)} · pk ${stats.peak.toFixed(0)}`;
-
-    // Prefill & Continuous Batching Slots
-    this.prefillTpsEl.textContent = fmtInt(inference.prefillTps);
-    this.lastTtftEl.textContent = `${inference.lastTtftMs.toFixed(0)} ms`;
-    this.avgTtftEl.textContent = `${inference.avgTtftMs.toFixed(0)} ms`;
-    this.vitEncodeEl.textContent = `${tiers.vitLastEncodeMs.toFixed(0)} ms · ${tiers.vitStreamH2dMs.toFixed(1)} ms H2D`;
-    this.activeReqsEl.textContent =
-      engine.queuedRequests > 0
-        ? `${engine.activeBatchSize}/${engine.maxBatchSize} · +${engine.queuedRequests} q`
-        : `${engine.activeBatchSize}/${engine.maxBatchSize} · ${fmtUptime(engine.uptimeSec)}`;
-    this.activeReqsEl.className =
-      engine.activeBatchSize >= 2
-        ? 'pill pill-emerald mono'
-        : engine.queuedRequests > 0
-          ? 'pill pill-amber mono'
-          : 'pill pill-subtle mono';
+    this.batchSummaryEl.textContent = `并发槽位 ${engine.activeBatchSize} / ${engine.maxBatchSize}`;
+    this.queuedSummaryEl.textContent = `排队 ${engine.queuedRequests}`;
+    this.queuedSummaryEl.className =
+      engine.queuedRequests > 0 ? 'slots-queue slots-queue-warn' : 'slots-queue';
 
     if (this.batchPipsEl.childElementCount !== engine.maxBatchSize) {
       this.batchPipsEl.innerHTML = '';
@@ -667,60 +704,78 @@ export class TelemetryView {
       const pip = this.batchPipsEl.children[i] as HTMLElement;
       pip.dataset.active = i < engine.activeBatchSize ? 'true' : 'false';
     }
-    this.batchQueueValEl.textContent = `Queued: ${engine.queuedRequests}`;
-    this.batchQueueValEl.className =
-      engine.queuedRequests > 0 ? 'mono batch-queue-warn' : 'mono k';
 
-    // MTP
-    const acceptPct = inference.mtpAcceptRate * 100;
-    this.mtpAcceptEl.textContent = `${acceptPct.toFixed(1)}%`;
-    this.mtpBar.value = acceptPct;
-    this.mtpEffTokEl.textContent = `${inference.mtpAvgAcceptedTokens.toFixed(2)} / ${engine.mtpSteps + 1}`;
-    this.mtpSpeedupEl.textContent = `${inference.mtpSpeedup.toFixed(2)}×`;
-    this.mtpStepsEl.textContent = engine.mtpSteps > 0 ? `K=${engine.mtpSteps}` : 'MTP OFF';
+    const stats = renderTpsSparkline(this.sparkSvg, history);
+    this.sparkStatsEl.textContent = `最小 ${stats.min.toFixed(0)} · 均值 ${stats.avg.toFixed(0)} · 峰值 ${stats.peak.toFixed(0)}`;
+
+    // Row 1 Card 2: Prefill / TTFT / MTP
+    this.prefillTpsEl.textContent = fmtInt(inference.prefillTps);
+    this.mtpStepsEl.textContent = engine.mtpSteps > 0 ? `MTP K=${engine.mtpSteps}` : 'MTP 已关闭';
     this.mtpStepsEl.className = engine.mtpSteps > 0 ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
 
-    // 256K Context & 3-Tier Memory
+    this.lastTtftEl.textContent = fmtLatencyMs(inference.lastTtftMs);
+    this.avgTtftEl.textContent = fmtLatencyMs(inference.avgTtftMs);
+
+    const acceptPct = inference.mtpAcceptRate * 100;
+    this.mtpSpeedupEl.textContent = `${inference.mtpSpeedup.toFixed(2)}×`;
+    this.mtpEffTokEl.textContent = `每步 ${inference.mtpAvgAcceptedTokens.toFixed(2)} / ${engine.mtpSteps + 1} tok`;
+    this.mtpAcceptEl.textContent = `${acceptPct.toFixed(1)}%`;
+    this.mtpBar.value = acceptPct;
+
+    // Row 1 Card 3: 256K Context & 3-Tier Cache (2x2 Grid)
     const ctxPct = (inference.activeContextLen / engine.maxContext) * 100;
-    this.ctxUsageEl.textContent = `${fmtInt(inference.activeContextLen)} / ${fmtInt(engine.maxContext)}`;
     this.ctxPctEl.textContent = `${ctxPct.toFixed(1)}%`;
+    this.ctxUsageEl.textContent = `${fmtInt(inference.activeContextLen)} / ${fmtInt(engine.maxContext)}`;
     this.ctxBar.max = engine.maxContext;
     this.ctxBar.value = Math.min(engine.maxContext, inference.activeContextLen);
-    this.qsaHitEl.textContent = `${(tiers.qsaHotKvHitRate * 100).toFixed(1)}% · ${tiers.qsaMissFetchAvgUs.toFixed(1)} µs`;
-    this.radixHitEl.textContent = `${(tiers.radixPrefixHitRate * 100).toFixed(1)}% · ${host.radixL2UsedGb.toFixed(1)} GB L2`;
-    this.engramLatencyEl.textContent = `${tiers.engramLookupAvgUs.toFixed(1)} µs · ${(tiers.engramCacheHitRate * 100).toFixed(1)}%`;
 
-    // Dual GPUs
+    this.qsaHitEl.textContent = `${(tiers.qsaHotKvHitRate * 100).toFixed(1)}%`;
+    this.qsaSubEl.textContent = `未命中拉取 ${tiers.qsaMissFetchAvgUs.toFixed(1)} µs`;
+
+    this.radixHitEl.textContent = `${(tiers.radixPrefixHitRate * 100).toFixed(1)}%`;
+    this.radixSubEl.textContent = `L2 快照 ${host.radixL2UsedGb.toFixed(1)} GB`;
+
+    this.engramUsEl.textContent = `${tiers.engramLookupAvgUs.toFixed(1)} µs`;
+    this.engramSubEl.textContent = `缓存命中 ${(tiers.engramCacheHitRate * 100).toFixed(1)}%`;
+
+    this.cudaGraphEl.textContent = engine.cudaGraphActive ? '● CUDA Graph 已启用' : '○ CUDA Graph 未启用';
+    this.cudaGraphEl.className = engine.cudaGraphActive ? 'pill pill-emerald' : 'pill pill-subtle';
+    this.vitSubEl.textContent =
+      tiers.vitLastEncodeMs > 0
+        ? `最近视觉 ${tiers.vitLastEncodeMs.toFixed(0)} ms`
+        : '最近视觉 0 ms（待机）';
+
+    // Row 2: Dual GPUs
     snap.gpus.forEach((gpu, idx) => {
       if (this.gpuRefs[idx]) {
         this.updateGpuCard(this.gpuRefs[idx], gpu);
       }
     });
 
-    // CPU
+    // Row 3 Card 1: CPU
     this.cpuModelEl.textContent = host.cpuModel;
     this.cpuTotalEl.textContent = `${host.cpuUtilPct.toFixed(1)}%`;
     this.cpuClockEl.textContent = host.cpuClockGhz !== null ? `${host.cpuClockGhz.toFixed(2)} GHz` : '—';
     this.cpuTempEl.textContent = host.cpuTempC !== null ? `${host.cpuTempC.toFixed(1)} °C` : '—';
 
-    if (host.cpbDisabledWarning) {
-      this.cpuBoostBadgeEl.textContent = '⚠ CPB OFF · 3.6 GHz BASE';
-      this.cpuBoostBadgeEl.className = 'pill pill-amber mono';
+    if (host.cpbDisabledWarning || host.cpbEnabled === false) {
+      this.cpuBoostBadgeEl.textContent = '⚠ 睿频已关闭';
+      this.cpuBoostBadgeEl.className = 'pill pill-amber';
     } else if (host.cpbEnabled === true) {
-      this.cpuBoostBadgeEl.textContent = '✓ CPB BOOST ON';
-      this.cpuBoostBadgeEl.className = 'pill pill-emerald mono';
+      this.cpuBoostBadgeEl.textContent = '● 睿频已开启';
+      this.cpuBoostBadgeEl.className = 'pill pill-emerald';
     } else if (host.cpuClockGhz !== null) {
       this.cpuBoostBadgeEl.textContent = `${host.cpuClockGhz.toFixed(2)} GHz`;
       this.cpuBoostBadgeEl.className = 'pill pill-subtle mono';
     } else {
-      this.cpuBoostBadgeEl.textContent = 'CPUFREQ N/A';
-      this.cpuBoostBadgeEl.className = 'pill pill-subtle mono';
+      this.cpuBoostBadgeEl.textContent = '睿频状态未知';
+      this.cpuBoostBadgeEl.className = 'pill pill-subtle';
     }
 
     if (host.loadAvg) {
-      this.cpuLoadAvgEl.textContent = `Load ${host.loadAvg[0].toFixed(2)} / ${host.loadAvg[1].toFixed(2)} / ${host.loadAvg[2].toFixed(2)}`;
+      this.cpuLoadAvgEl.textContent = `1/5/15m ${host.loadAvg[0].toFixed(2)} / ${host.loadAvg[1].toFixed(2)} / ${host.loadAvg[2].toFixed(2)}`;
     } else {
-      this.cpuLoadAvgEl.textContent = 'Load avg —';
+      this.cpuLoadAvgEl.textContent = '1/5/15m 负载 —';
     }
 
     if (host.cpuThreadsPct && host.cpuThreadsPct.length > 0) {
@@ -730,24 +785,24 @@ export class TelemetryView {
         const bar = this.cpuThreadBars[i];
         bar.style.height = `${Math.max(4, Math.min(100, val))}%`;
         bar.dataset.level = val >= 85 ? 'hot' : val >= 60 ? 'warm' : 'ok';
-        this.cpuThreadVals[i].title = `Thread ${i}: ${val.toFixed(1)}%`;
+        this.cpuThreadCols[i].title = `线程 T${i}: ${val.toFixed(1)}%`;
       }
     } else {
       this.cpuThreadsNoteEl.hidden = false;
-      this.cpuThreadsNoteEl.textContent = 'Per-thread /proc/stat array not reported by backend; showing aggregate CPU load.';
+      this.cpuThreadsNoteEl.textContent = '后端暂未上报逐线程占用，当前按总占用展示。';
       for (let i = 0; i < 16; i += 1) {
         const bar = this.cpuThreadBars[i];
         bar.style.height = `${Math.max(4, Math.min(100, host.cpuUtilPct))}%`;
         bar.dataset.level = 'muted';
-        this.cpuThreadVals[i].title = `Aggregate CPU: ${host.cpuUtilPct.toFixed(1)}%`;
+        this.cpuThreadCols[i].title = `总体占用: ${host.cpuUtilPct.toFixed(1)}%`;
       }
     }
 
-    // RAM
+    // Row 3 Card 2: RAM
     const ramTotalGib = mbToGib(host.ramTotalMb);
     const ramUsedGib = mbToGib(host.ramUsedMb);
     this.ramSummaryEl.textContent = `${ramUsedGib.toFixed(1)} / ${ramTotalGib.toFixed(1)} GiB`;
-    this.ramPinnedEl.textContent = `Pinned ${mbToGib(host.pinnedRamMb).toFixed(1)} GiB`;
+    this.ramPinnedEl.textContent = `锁页 ${mbToGib(host.pinnedRamMb).toFixed(1)} GiB`;
 
     const rb = host.ramBreakdown;
     const pctOfRam = (mb: number) => `${Math.max(0, Math.min(100, (mb / host.ramTotalMb) * 100)).toFixed(2)}%`;
@@ -764,11 +819,11 @@ export class TelemetryView {
     this.ramSwapEl.textContent =
       host.swapUsedMb !== null && host.swapTotalMb !== null
         ? host.swapTotalMb <= 0
-          ? '0.0 GiB (off)'
-          : `${mbToGib(host.swapUsedMb).toFixed(2)} / ${mbToGib(host.swapTotalMb).toFixed(1)} GiB`
+          ? '0.0 GiB (未启用)'
+          : `${mbToGib(host.swapUsedMb).toFixed(1)} / ${mbToGib(host.swapTotalMb).toFixed(0)} GiB`
         : '—';
 
-    // NVMe
+    // Row 3 Card 3: NVMe
     if (host.nvmeTempC !== null) {
       this.nvmeTempEl.textContent = `${host.nvmeTempC.toFixed(1)} °C`;
       const hot = host.nvmeTempC >= 70;
@@ -779,7 +834,7 @@ export class TelemetryView {
           ? 'pill pill-amber mono'
           : 'pill pill-emerald mono';
     } else {
-      this.nvmeTempEl.textContent = 'TEMP —';
+      this.nvmeTempEl.textContent = '温度 —';
       this.nvmeTempBadgeEl.className = 'pill pill-subtle mono';
     }
 
@@ -789,7 +844,7 @@ export class TelemetryView {
 
     if (host.nvmeUsedGb !== null && host.nvmeTotalGb !== null) {
       const freeGb = host.nvmeFreeGb ?? Math.max(0, host.nvmeTotalGb - host.nvmeUsedGb);
-      this.nvmeCapEl.textContent = `${host.nvmeUsedGb.toFixed(0)} / ${host.nvmeTotalGb.toFixed(0)} GB (${freeGb.toFixed(0)} free)`;
+      this.nvmeCapEl.textContent = `${host.nvmeUsedGb.toFixed(0)} / ${host.nvmeTotalGb.toFixed(0)} GB（剩余 ${freeGb.toFixed(0)} GB）`;
       this.nvmeCapBar.max = host.nvmeTotalGb;
       this.nvmeCapBar.value = host.nvmeUsedGb;
     } else {
@@ -804,7 +859,7 @@ export class TelemetryView {
       this.nvmeUringBar.value = pct;
     } else {
       const fallbackPct = tiers.engramCacheHitRate * 100;
-      this.nvmeUringEl.textContent = `${fallbackPct.toFixed(1)}% (Engram)`;
+      this.nvmeUringEl.textContent = `${fallbackPct.toFixed(1)}%`;
       this.nvmeUringBar.value = fallbackPct;
     }
 
@@ -816,41 +871,23 @@ export class TelemetryView {
     ref.title.textContent = `GPU ${gpu.id} · ${shortName}`;
     ref.codename.textContent = gpu.codename;
     ref.pciBus.textContent = gpu.pciBusId;
-    ref.pcieLink.textContent = `PCIe ${gpu.pcieGen}.0 ×${gpu.pcieWidth}`;
-    ref.pstate.textContent = gpu.pstate;
 
-    if (gpu.thermalThrottle || gpu.powerThrottle || gpu.throttleLabels.length > 0) {
-      const label = gpu.throttleLabels.slice(0, 2).join(' · ') || 'THROTTLE';
-      ref.throttleBadge.textContent = `⚠ ${label}`;
-      ref.throttleBadge.className = gpu.thermalThrottle
-        ? 'pill pill-rose mono throttle-pill'
-        : 'pill pill-amber mono throttle-pill';
-    } else {
-      ref.throttleBadge.textContent = '✓ NO THROTTLE';
-      ref.throttleBadge.className = 'pill pill-emerald mono throttle-pill';
-    }
-
+    // Primary Layer
     ref.utilVal.textContent = `${gpu.gpuUtilPct.toFixed(0)}%`;
     ref.utilBar.value = gpu.gpuUtilPct;
 
+    const thermal = THERMAL_META[gpu.thermalState];
     ref.tempVal.textContent = `${gpu.tempC.toFixed(1)}°C`;
+    ref.tempVal.dataset.thermal = gpu.thermalState;
     ref.tempBadge.dataset.state = gpu.thermalState;
-    ref.tempBadge.textContent =
-      gpu.thermalState === 'hot' ? '▲ HOT' : gpu.thermalState === 'warm' ? '● WARM' : 'OK';
+    ref.tempBadge.textContent = thermal.label;
     ref.tempBar.value = Math.min(95, Math.max(0, gpu.tempC));
-    ref.tempBar.className =
-      gpu.thermalState === 'hot'
-        ? 'meter meter-rose'
-        : gpu.thermalState === 'warm'
-          ? 'meter meter-amber'
-          : 'meter meter-emerald';
+    ref.tempBar.className = thermal.meterClass;
 
-    ref.powerVal.textContent = `${gpu.powerW.toFixed(0)}/${gpu.powerLimitW.toFixed(0)}W`;
+    ref.powerVal.textContent = `${gpu.powerW.toFixed(1)}W`;
+    ref.powerLimitEl.textContent = `/ ${gpu.powerLimitW.toFixed(0)}W`;
     ref.powerBar.max = gpu.powerLimitW;
     ref.powerBar.value = Math.min(gpu.powerLimitW, gpu.powerW);
-
-    ref.fanVal.textContent = `${gpu.fanPct.toFixed(0)}%`;
-    ref.fanBar.value = gpu.fanPct;
 
     const usableGib = mbToGib(gpu.vramUsableMb);
     const usedGib = mbToGib(gpu.vramUsedMb);
@@ -893,9 +930,39 @@ export class TelemetryView {
       ref.legArena.textContent = '—';
     }
 
-    ref.smClock.textContent = `${gpu.smClockMhz} MHz`;
-    ref.memClock.textContent = `${gpu.memClockMhz} MHz`;
-    ref.memUtil.textContent = `${gpu.memUtilPct.toFixed(0)}%`;
-    ref.pcieBw.textContent = `${(gpu.pcieTxMbps / 1000).toFixed(2)} / ${(gpu.pcieRxMbps / 1000).toFixed(2)} GB/s`;
+    // Secondary Layer (4 cells)
+    ref.fanVal.textContent = `${gpu.fanPct.toFixed(0)}%`;
+    ref.clocksVal.textContent = `${gpu.smClockMhz} / ${gpu.memClockMhz} MHz`;
+    ref.memUtilVal.textContent = `显存带宽占用 ${gpu.memUtilPct.toFixed(0)}%`;
+    const isIdlePcieDownclock =
+      gpu.pcieGen < gpu.pcieMaxGen && (gpu.pstate === 'P8' || gpu.gpuUtilPct < 5);
+    if (isIdlePcieDownclock) {
+      ref.pcieLinkVal.textContent = `PCIe ${gpu.pcieGen}.0→${gpu.pcieMaxGen}.0 ×${gpu.pcieWidth} · 节能`;
+      ref.pcieLinkVal.title = `待机节能状态（${gpu.pstate}，当前 Gen${gpu.pcieGen}，满载自动升至 PCIe ${gpu.pcieMaxGen}.0 ×${gpu.pcieWidth}）`;
+    } else {
+      ref.pcieLinkVal.textContent = `PCIe ${gpu.pcieGen}.0 ×${gpu.pcieWidth} · ${gpu.pstate}`;
+      ref.pcieLinkVal.title = `当前链路 PCIe ${gpu.pcieGen}.0 ×${gpu.pcieWidth}（最大支持 Gen${gpu.pcieMaxGen}），功耗状态 ${gpu.pstate}`;
+    }
+
+    const txStr =
+      gpu.pcieTxMbps >= 1000
+        ? `${(gpu.pcieTxMbps / 1000).toFixed(2)}G`
+        : `${Math.round(gpu.pcieTxMbps)}M`;
+    const rxStr =
+      gpu.pcieRxMbps >= 1000
+        ? `${(gpu.pcieRxMbps / 1000).toFixed(2)}G`
+        : `${Math.round(gpu.pcieRxMbps)}M`;
+    ref.pcieBwVal.textContent = `↑${txStr} / ↓${rxStr} B/s`;
+
+    if (gpu.thermalThrottle || gpu.powerThrottle || gpu.throttleLabels.length > 0) {
+      const label = gpu.throttleLabels.slice(0, 2).join(' · ') || '已降频';
+      ref.throttleBadge.textContent = `⚠ ${label}`;
+      ref.throttleBadge.className = gpu.thermalThrottle
+        ? 'pill pill-rose throttle-pill'
+        : 'pill pill-amber throttle-pill';
+    } else {
+      ref.throttleBadge.textContent = '✓ 无降频';
+      ref.throttleBadge.className = 'pill pill-emerald throttle-pill';
+    }
   }
 }

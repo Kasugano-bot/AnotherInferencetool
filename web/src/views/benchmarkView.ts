@@ -1,24 +1,64 @@
-import { fetchBenchmarkResult, startBenchmark } from '../api';
+import { cancelAllRequests, fetchBenchmarkResult, startBenchmark } from '../api';
 import { renderBenchmarkChart } from '../charts';
-import type { DemoSimulator } from '../demoSim';
 import type {
   BenchmarkRequest,
   BenchmarkResult,
   BenchmarkType,
-  ConnectionMode,
   PrecisionProfile,
 } from '../types';
 
 export interface BenchmarkHostContext {
   getProfile: () => PrecisionProfile;
-  getConnectionMode: () => ConnectionMode;
-  getDemoSim: () => DemoSimulator;
-  announce: (msg: string) => void;
+  notify: (msg: string, variant?: 'info' | 'success' | 'warning' | 'danger') => void;
 }
+
+const SUITE_LABELS: Record<string, string> = {
+  decode: '解码吞吐',
+  prefill: '预填充延迟',
+  needle_256k: '256K 大海捞针',
+  vision: '视觉编码 (ViT)',
+  microbench: '底层微基准',
+};
 
 function fmtCtx(len: number): string {
   if (len >= 1024) return `${Math.round(len / 1024)}K`;
   return String(len);
+}
+
+function fmtProfile(p: string): string {
+  if (p === 'fidelity') return '高保真 W8';
+  if (p === 'speed') return '极速 W4';
+  return p;
+}
+
+function fmtElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  if (m > 0) return `${m}分${String(rem).padStart(2, '0')}秒`;
+  return `${rem}秒`;
+}
+
+function suiteName(type: string): string {
+  return SUITE_LABELS[type] ?? type;
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new DOMException('已取消压测', 'AbortError'));
+      return;
+    }
+    const id = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(id);
+      reject(new DOMException('已取消压测', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export class BenchmarkView {
@@ -28,8 +68,11 @@ export class BenchmarkView {
   private results: BenchmarkResult[] = [];
   private activeRunId: string | null = null;
   private runningSweep = false;
+  private abortController: AbortController | null = null;
+  private activeStartedAt = 0;
 
   private sweepBtn!: HTMLButtonElement;
+  private cancelBtn!: HTMLButtonElement;
   private ctxSelect!: HTMLSelectElement;
   private statusEl!: HTMLElement;
   private progressBar!: HTMLProgressElement;
@@ -49,24 +92,29 @@ export class BenchmarkView {
     this.container.innerHTML = `
       <div class="panel-head">
         <div>
-          <span class="eyebrow">BUILT-IN BENCHMARK RUNNER</span>
+          <h2 class="card-kicker">内置性能压测</h2>
           <span class="k mono bench-endpoint">POST /api/benchmark</span>
         </div>
-        <button type="button" class="btn btn-primary btn-sm" id="bench-sweep-btn">
-          ▶ Run 4K / 32K / 256K Sweep
-        </button>
+        <div class="bench-head-actions">
+          <button type="button" class="btn btn-danger btn-sm" id="bench-cancel-btn" hidden>
+            ■ 取消压测
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" id="bench-sweep-btn">
+            ▶ 4K / 32K / 256K 全量压测
+          </button>
+        </div>
       </div>
 
       <div class="bench-controls-row">
         <div class="bench-suite-pills">
-          <button type="button" class="btn btn-secondary btn-xs" data-suite="decode">Decode</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-suite="prefill">Prefill</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-suite="needle_256k">Needle 256K</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-suite="vision">ViT Vision</button>
-          <button type="button" class="btn btn-secondary btn-xs" data-suite="microbench">Microbench</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-suite="decode">解码吞吐</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-suite="prefill">预填充延迟</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-suite="needle_256k">256K 捞针</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-suite="vision">视觉编码</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-suite="microbench">底层微基准</button>
         </div>
         <div class="bench-ctx-wrap">
-          <label for="bench-ctx-select" class="k">Ctx</label>
+          <label for="bench-ctx-select" class="k">上下文</label>
           <select id="bench-ctx-select" class="select-compact mono">
             <option value="4096">4K</option>
             <option value="32768">32K</option>
@@ -78,36 +126,36 @@ export class BenchmarkView {
 
       <div class="bench-progress-wrap">
         <div class="meter-label">
-          <span class="mono" id="bench-status">Idle — ready for hardware sweep</span>
-          <span class="bench-legend mono">
-            <span class="swatch-inline swatch-cyan"></span>MTP
-            <span class="swatch-inline swatch-slate"></span>Raw
+          <span class="mono" id="bench-status">空闲 — 可启动单项或 256K 长上下文压测</span>
+          <span class="bench-legend">
+            <span class="swatch-inline swatch-cyan"></span>开启 MTP
+            <span class="swatch-inline swatch-slate"></span>原始基线
           </span>
         </div>
-        <progress id="bench-progress" class="meter meter-cyan" max="100" value="0" aria-label="Benchmark progress"></progress>
+        <progress id="bench-progress" class="meter meter-cyan" max="100" value="0" aria-label="压测执行进度"></progress>
       </div>
 
       <figure class="bench-chart-fig">
-        <svg class="bench-chart-svg" id="bench-chart-svg" role="img" aria-label="Benchmark throughput bar chart"></svg>
+        <svg class="bench-chart-svg" id="bench-chart-svg" role="img" aria-label="性能压测解码吞吐柱状图"></svg>
       </figure>
 
       <div tabindex="0" role="region" aria-labelledby="bench-table-caption" class="table-wrapper">
         <table class="bench-table">
-          <caption id="bench-table-caption" class="visually-hidden">Live benchmark sweep results</caption>
+          <caption id="bench-table-caption" class="visually-hidden">实时性能压测历史结果</caption>
           <thead>
             <tr>
-              <th scope="col">Suite / Ctx</th>
-              <th scope="col">Profile</th>
-              <th scope="col">TTFT</th>
-              <th scope="col">Prefill</th>
-              <th scope="col">Decode</th>
+              <th scope="col">压测项目</th>
+              <th scope="col">档位</th>
+              <th scope="col">首字延迟</th>
+              <th scope="col">预填充</th>
+              <th scope="col">生成速度</th>
               <th scope="col">MTP</th>
-              <th scope="col">VRAM</th>
+              <th scope="col">峰值显存</th>
             </tr>
           </thead>
           <tbody id="bench-tbody">
             <tr class="bench-empty-row">
-              <td colspan="7">No runs yet — launch the 4K / 32K / 256K sweep or a single suite above.</td>
+              <td colspan="7">暂无压测记录 — 可点击上方按钮运行单项压测或 4K / 32K / 256K 全量压测。</td>
             </tr>
           </tbody>
         </table>
@@ -115,6 +163,7 @@ export class BenchmarkView {
     `;
 
     this.sweepBtn = this.container.querySelector('#bench-sweep-btn') as HTMLButtonElement;
+    this.cancelBtn = this.container.querySelector('#bench-cancel-btn') as HTMLButtonElement;
     this.ctxSelect = this.container.querySelector('#bench-ctx-select') as HTMLSelectElement;
     this.statusEl = this.container.querySelector('#bench-status') as HTMLElement;
     this.progressBar = this.container.querySelector('#bench-progress') as HTMLProgressElement;
@@ -128,6 +177,10 @@ export class BenchmarkView {
   private bindEvents(): void {
     this.sweepBtn.addEventListener('click', () => {
       void this.runQuickSweep();
+    });
+
+    this.cancelBtn.addEventListener('click', () => {
+      void this.cancelActiveBenchmark();
     });
 
     for (const btn of this.suiteButtons) {
@@ -150,14 +203,37 @@ export class BenchmarkView {
     this.upsertResult(res);
     if (res.run_id === this.activeRunId) {
       this.progressBar.value = Math.min(100, Math.max(0, res.progress_pct));
-      this.statusEl.textContent = `${res.type.toUpperCase()} (${fmtCtx(res.prompt_len)}) · ${res.status} · ${res.progress_pct.toFixed(0)}%`;
+      const elapsedSec = this.activeStartedAt > 0 ? (Date.now() - this.activeStartedAt) / 1000 : 0;
+      const statusText =
+        res.status === 'completed'
+          ? '已完成'
+          : res.status === 'failed'
+            ? '失败'
+            : `运行中 · ${res.progress_pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
+      this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · ${statusText}`;
+    }
+  }
+
+  private async cancelActiveBenchmark(): Promise<void> {
+    if (!this.runningSweep) return;
+    this.abortController?.abort();
+    this.activeRunId = null;
+    this.statusEl.textContent = '已手动取消压测，正在通知后端释放资源…';
+    try {
+      await cancelAllRequests();
+      this.statusEl.textContent = '已手动取消压测并释放后端槽位';
+      this.host.notify('已手动取消压测并请求后端中止任务', 'warning');
+    } catch {
+      this.statusEl.textContent = '已停止前端压测轮询';
+      this.host.notify('已停止前端压测监听', 'warning');
     }
   }
 
   public async runQuickSweep(): Promise<void> {
     if (this.runningSweep) return;
     this.runningSweep = true;
-    this.setControlsDisabled(true);
+    this.abortController = new AbortController();
+    this.setControlsRunning(true);
     const profile = this.host.getProfile();
 
     const sweepPlan: BenchmarkRequest[] = [
@@ -166,83 +242,104 @@ export class BenchmarkView {
       { type: 'needle_256k', prompt_len: 262144, gen_len: 128, profile, mtp_steps: 3 },
     ];
 
-    this.host.announce('Started 4K, 32K, and 256K benchmark sweep');
+    this.host.notify(`已启动 4K / 32K / 256K 全量压测（${fmtProfile(profile)}）`, 'info');
     try {
       for (let i = 0; i < sweepPlan.length; i += 1) {
         const item = sweepPlan[i];
-        this.statusEl.textContent = `Sweep ${i + 1}/${sweepPlan.length}: ${item.type.toUpperCase()} @ ${fmtCtx(item.prompt_len)}`;
-        await this.executeBenchmark(item);
+        this.statusEl.textContent = `阶段 ${i + 1}/${sweepPlan.length}：${suiteName(item.type)} @ ${fmtCtx(item.prompt_len)}`;
+        await this.executeBenchmark(item, this.abortController.signal);
       }
-      this.statusEl.textContent = `Sweep complete (${sweepPlan.length} stages · ${profile})`;
+      this.statusEl.textContent = `全量压测已完成（共 ${sweepPlan.length} 项 · ${fmtProfile(profile)}）`;
       this.progressBar.value = 100;
-      this.host.announce('4K, 32K, and 256K benchmark sweep completed');
+      this.host.notify('4K / 32K / 256K 全量压测已全部完成', 'success');
     } catch (err) {
-      this.statusEl.textContent = `⚠ ${err instanceof Error ? err.message : String(err)}`;
+      if ((err as Error).name !== 'AbortError') {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.statusEl.textContent = `⚠ 压测异常：${msg}`;
+        this.host.notify(`压测异常：${msg}`, 'danger');
+      }
     } finally {
       this.runningSweep = false;
-      this.setControlsDisabled(false);
+      this.abortController = null;
+      this.activeRunId = null;
+      this.setControlsRunning(false);
     }
   }
 
   private async runSingle(req: BenchmarkRequest): Promise<void> {
     if (this.runningSweep) return;
     this.runningSweep = true;
-    this.setControlsDisabled(true);
+    this.abortController = new AbortController();
+    this.setControlsRunning(true);
     try {
-      await this.executeBenchmark(req);
-      this.statusEl.textContent = `Completed ${req.type.toUpperCase()} @ ${fmtCtx(req.prompt_len)}`;
+      await this.executeBenchmark(req, this.abortController.signal);
+      this.statusEl.textContent = `已完成 ${suiteName(req.type)} @ ${fmtCtx(req.prompt_len)}`;
       this.progressBar.value = 100;
+      this.host.notify(`${suiteName(req.type)} (${fmtCtx(req.prompt_len)}) 压测完成`, 'success');
     } catch (err) {
-      this.statusEl.textContent = `⚠ ${err instanceof Error ? err.message : String(err)}`;
+      if ((err as Error).name !== 'AbortError') {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.statusEl.textContent = `⚠ 压测异常：${msg}`;
+        this.host.notify(`压测异常：${msg}`, 'danger');
+      }
     } finally {
       this.runningSweep = false;
-      this.setControlsDisabled(false);
+      this.abortController = null;
+      this.activeRunId = null;
+      this.setControlsRunning(false);
     }
   }
 
-  private async executeBenchmark(req: BenchmarkRequest): Promise<void> {
-    if (this.host.getConnectionMode() === 'demo') {
-      const runId = `demo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      this.activeRunId = runId;
-      for (const pct of [25, 60, 100]) {
-        const res = this.host.getDemoSim().simulateBenchmarkResult(req, runId, pct);
-        this.upsertResult(res);
-        this.progressBar.value = pct;
-        this.statusEl.textContent = `${req.type.toUpperCase()} @ ${fmtCtx(req.prompt_len)} · ${pct}%`;
-        await new Promise((r) => window.setTimeout(r, 140));
-      }
-      this.activeRunId = null;
-      return;
-    }
-
+  private async executeBenchmark(req: BenchmarkRequest, signal: AbortSignal): Promise<void> {
     const started = await startBenchmark(req);
     this.activeRunId = started.run_id;
-    this.progressBar.value = 10;
+    this.activeStartedAt = Date.now();
+    this.progressBar.value = 5;
 
-    // Poll until completed or failed (also updates live from SSE event: benchmark)
-    const maxPolls = 180;
-    for (let i = 0; i < maxPolls; i += 1) {
-      await new Promise((r) => window.setTimeout(r, 320));
-      const res = await fetchBenchmarkResult(started.run_id);
-      this.upsertResult(res);
-      this.progressBar.value = Math.min(100, Math.max(5, res.progress_pct));
-      this.statusEl.textContent = `${res.type.toUpperCase()} @ ${fmtCtx(res.prompt_len)} · ${res.progress_pct.toFixed(0)}%`;
-      if (res.status === 'completed' || res.status === 'failed') {
-        this.activeRunId = null;
-        if (res.status === 'failed') {
-          throw new Error(res.error || 'Benchmark failed');
+    // 持续轮询直至长上下文压测（含 256K）自然结束或手动取消，不再设置 57.6s 截断上限
+    let consecutiveErrors = 0;
+    while (!signal.aborted) {
+      await sleepAbortable(600, signal);
+      try {
+        const res = await fetchBenchmarkResult(started.run_id, signal);
+        consecutiveErrors = 0;
+        this.upsertResult(res);
+        this.progressBar.value = Math.min(100, Math.max(5, res.progress_pct));
+        const elapsedSec = (Date.now() - this.activeStartedAt) / 1000;
+        this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · ${res.progress_pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
+
+        if (res.status === 'completed') {
+          this.activeRunId = null;
+          return;
         }
-        return;
+        if (res.status === 'failed') {
+          this.activeRunId = null;
+          throw new Error(res.error || '后端返回压测失败');
+        }
+      } catch (err) {
+        if ((err as Error).name === 'AbortError') {
+          throw err;
+        }
+        consecutiveErrors += 1;
+        const elapsedSec = (Date.now() - this.activeStartedAt) / 1000;
+        this.statusEl.textContent = `网络短暂波动（重试第 ${consecutiveErrors} 次）· 已耗时 ${fmtElapsed(elapsedSec)}`;
+        if (consecutiveErrors >= 20) {
+          throw new Error('连续多次无法查询压测进度，请检查后端连接');
+        }
+        await sleepAbortable(1200, signal);
       }
     }
-    this.activeRunId = null;
+
+    throw new DOMException('已取消压测', 'AbortError');
   }
 
-  private setControlsDisabled(disabled: boolean): void {
-    this.sweepBtn.disabled = disabled;
-    this.ctxSelect.disabled = disabled;
+  private setControlsRunning(running: boolean): void {
+    this.sweepBtn.disabled = running;
+    this.sweepBtn.hidden = running;
+    this.cancelBtn.hidden = !running;
+    this.ctxSelect.disabled = running;
     for (const btn of this.suiteButtons) {
-      btn.disabled = disabled;
+      btn.disabled = running;
     }
   }
 
@@ -265,27 +362,26 @@ export class BenchmarkView {
       const tr = document.createElement('tr');
       const suiteLabel =
         r.type === 'needle_256k'
-          ? `Needle 256K${r.needle_accuracy > 0 ? ` (${(r.needle_accuracy * 100).toFixed(0)}%)` : ''}`
-          : `${r.type.toUpperCase()} · ${fmtCtx(r.prompt_len)}`;
+          ? `256K 捞针${r.needle_accuracy > 0 ? ` (${(r.needle_accuracy * 100).toFixed(0)}%)` : ''}`
+          : `${suiteName(r.type)} · ${fmtCtx(r.prompt_len)}`;
       const peakGib = Math.max(r.peak_vram_gpu0_mb, r.peak_vram_gpu1_mb) / 1024;
-      const mtpText =
-        r.mtp_accept_rate > 0 ? `${(r.mtp_accept_rate * 100).toFixed(0)}%` : '—';
+      const mtpText = r.mtp_accept_rate > 0 ? `${(r.mtp_accept_rate * 100).toFixed(0)}%` : '—';
 
       const ttftText =
         r.ttft_ms <= 0
-          ? '…'
-          : r.ttft_ms >= 10_000
-            ? `${(r.ttft_ms / 1000).toFixed(1)} s`
-            : `${Math.round(r.ttft_ms).toLocaleString('en-US')} ms`;
+          ? '运行中'
+          : r.ttft_ms >= 1000
+            ? `${(r.ttft_ms / 1000).toFixed(2)} s`
+            : `${Math.round(r.ttft_ms).toLocaleString('zh-CN')} ms`;
 
       tr.innerHTML = `
-        <th scope="row" class="mono">${suiteLabel}</th>
-        <td class="mono">${r.profile}</td>
+        <th scope="row">${suiteLabel}</th>
+        <td class="mono">${fmtProfile(String(r.profile))}</td>
         <td class="mono">${ttftText}</td>
-        <td class="mono">${r.prefill_tps > 0 ? `${Math.round(r.prefill_tps).toLocaleString('en-US')}` : '…'}</td>
-        <td class="mono accent-cyan">${r.decode_tps > 0 ? `${r.decode_tps.toFixed(1)}` : '…'}</td>
+        <td class="mono">${r.prefill_tps > 0 ? Math.round(r.prefill_tps).toLocaleString('zh-CN') : '…'}</td>
+        <td class="mono accent-cyan">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) : '…'}</td>
         <td class="mono">${mtpText}</td>
-        <td class="mono">${peakGib > 0 ? `${peakGib.toFixed(2)}G` : '…'}</td>
+        <td class="mono">${peakGib > 0 ? `${peakGib.toFixed(2)} GiB` : '…'}</td>
       `;
       this.tbodyEl.appendChild(tr);
     }

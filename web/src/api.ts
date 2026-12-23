@@ -2,6 +2,7 @@ import { normalizeTelemetry } from './normalize';
 import type {
   BenchmarkRequest,
   BenchmarkResult,
+  CancelAllResponse,
   ChatResponseMetrics,
   ConnectionMode,
   GenerationSettings,
@@ -25,7 +26,7 @@ export class TelemetryStreamClient {
   private retryTimer: number | null = null;
   private watchdogTimer: number | null = null;
   private retryAttempt = 0;
-  private consecutivePollFailures = 0;
+  private pollInFlight = false;
   private lastEventMs = 0;
   private stopped = false;
   private mode: ConnectionMode = 'reconnecting';
@@ -38,8 +39,21 @@ export class TelemetryStreamClient {
   start(): void {
     this.stopped = false;
     this.retryAttempt = 0;
-    this.consecutivePollFailures = 0;
     this.connectSSE();
+  }
+
+  reconnectNow(): void {
+    this.stopped = false;
+    this.retryAttempt = 0;
+    this.closeSSE();
+    this.stopPolling();
+    this.clearTimers();
+    this.connectSSE();
+    void this.pollOnce();
+  }
+
+  async refreshOnce(): Promise<void> {
+    await this.pollOnce();
   }
 
   stop(): void {
@@ -78,7 +92,9 @@ export class TelemetryStreamClient {
     if (this.stopped) return;
     this.closeSSE();
     this.clearTimers();
-    this.setMode('reconnecting', 'Connecting to /api/telemetry/stream');
+    if (this.mode !== 'polling') {
+      this.setMode('reconnecting', '正在连接 /api/telemetry/stream');
+    }
 
     try {
       const es = new EventSource('/api/telemetry/stream');
@@ -89,12 +105,11 @@ export class TelemetryStreamClient {
           const parsed = JSON.parse(rawData) as RawTelemetrySnapshot;
           this.lastEventMs = Date.now();
           this.retryAttempt = 0;
-          this.consecutivePollFailures = 0;
           this.stopPolling();
-          this.setMode('live-sse');
+          this.setMode('live-sse', '已建立 SSE 实时遥测流');
           this.callbacks.onSnapshot(normalizeTelemetry(parsed));
         } catch {
-          // Ignore malformed chunk
+          // 忽略异常分片
         }
       };
 
@@ -108,7 +123,7 @@ export class TelemetryStreamClient {
           this.lastEventMs = Date.now();
           this.callbacks.onBenchmarkEvent(parsed);
         } catch {
-          // Ignore malformed chunk
+          // 忽略异常分片
         }
       });
 
@@ -125,52 +140,61 @@ export class TelemetryStreamClient {
       es.onerror = () => {
         if (this.stopped) return;
         this.closeSSE();
-        this.setMode('reconnecting', 'SSE interrupted — falling back to HTTP polling');
+        if (this.mode !== 'polling') {
+          this.setMode('reconnecting', 'SSE 通道中断，正在自动重连并尝试轮询');
+        }
         this.startPolling();
         this.scheduleReconnect();
       };
 
       this.watchdogTimer = window.setInterval(() => {
         if (this.stopped) return;
-        if (this.mode === 'live-sse' && Date.now() - this.lastEventMs > 5000) {
+        if (this.mode === 'live-sse' && Date.now() - this.lastEventMs > 5500) {
           this.closeSSE();
-          this.setMode('reconnecting', 'SSE stalled — polling fallback');
+          this.setMode('reconnecting', 'SSE 长时间无新数据，切换轮询并重连');
           this.startPolling();
           this.scheduleReconnect();
         }
       }, 2000);
     } catch {
+      this.setMode('reconnecting', '无法创建 SSE 连接，正在轮询重试');
       this.startPolling();
       this.scheduleReconnect();
     }
   }
 
+  private async pollOnce(): Promise<void> {
+    if (this.stopped || this.pollInFlight) return;
+    this.pollInFlight = true;
+    try {
+      const res = await fetch('/api/telemetry', {
+        headers: { Accept: 'application/json' },
+        cache: 'no-store',
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const json = (await res.json()) as RawTelemetrySnapshot;
+      if (this.stopped) return;
+      if (this.mode !== 'live-sse') {
+        this.setMode('polling', 'HTTP 轮询模式（后台持续重连 SSE）');
+      }
+      this.callbacks.onSnapshot(normalizeTelemetry(json));
+    } catch {
+      if (this.stopped) return;
+      // 永不降级为假数据，也永不停止重连，确保切档位等短暂抖动后自动恢复
+      if (this.mode !== 'live-sse') {
+        this.setMode('reconnecting', '后端暂时无响应，持续自动重试连接中');
+      }
+    } finally {
+      this.pollInFlight = false;
+    }
+  }
+
   private startPolling(): void {
     if (this.pollTimer !== null || this.stopped) return;
-    const pollOnce = async () => {
-      if (this.stopped) return;
-      try {
-        const res = await fetch('/api/telemetry', {
-          headers: { Accept: 'application/json' },
-          cache: 'no-store',
-        });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const json = (await res.json()) as RawTelemetrySnapshot;
-        this.consecutivePollFailures = 0;
-        this.setMode('polling', 'Fallback HTTP polling');
-        this.callbacks.onSnapshot(normalizeTelemetry(json));
-      } catch {
-        this.consecutivePollFailures += 1;
-        if (this.consecutivePollFailures >= 2) {
-          this.stop();
-          this.setMode('demo', 'Backend unreachable — switched to Demo Preview');
-        }
-      }
-    };
-    void pollOnce();
+    void this.pollOnce();
     this.pollTimer = window.setInterval(() => {
-      void pollOnce();
-    }, 1000);
+      void this.pollOnce();
+    }, 1200);
   }
 
   private stopPolling(): void {
@@ -182,7 +206,7 @@ export class TelemetryStreamClient {
 
   private scheduleReconnect(): void {
     if (this.stopped || this.retryTimer !== null) return;
-    const delayMs = Math.min(8000, 1200 * Math.pow(1.6, this.retryAttempt));
+    const delayMs = Math.min(8000, Math.round(1500 * Math.pow(1.5, Math.min(this.retryAttempt, 5))));
     this.retryAttempt += 1;
     this.retryTimer = window.setTimeout(() => {
       this.retryTimer = null;
@@ -199,9 +223,27 @@ export async function switchProfile(req: ProfileSwitchRequest): Promise<ProfileS
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(text || `Profile switch failed (HTTP ${res.status})`);
+    throw new Error(text || `档位切换失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as ProfileSwitchResponse;
+}
+
+export async function cancelAllRequests(): Promise<CancelAllResponse> {
+  const res = await fetch('/api/requests/cancel-all', {
+    method: 'POST',
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(text || `中止全部请求失败（HTTP ${res.status}）`);
+  }
+  const text = await res.text().catch(() => '');
+  if (!text.trim()) return { status: 'ok' };
+  try {
+    return JSON.parse(text) as CancelAllResponse;
+  } catch {
+    return { status: 'ok', message: text };
+  }
 }
 
 export async function startBenchmark(
@@ -214,18 +256,22 @@ export async function startBenchmark(
   });
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(text || `Benchmark trigger failed (HTTP ${res.status})`);
+    throw new Error(text || `压测启动失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as { run_id: string; status: string };
 }
 
-export async function fetchBenchmarkResult(runId: string): Promise<BenchmarkResult> {
+export async function fetchBenchmarkResult(
+  runId: string,
+  signal?: AbortSignal
+): Promise<BenchmarkResult> {
   const res = await fetch(`/api/benchmark/${encodeURIComponent(runId)}`, {
     headers: { Accept: 'application/json' },
     cache: 'no-store',
+    signal,
   });
   if (!res.ok) {
-    throw new Error(`Benchmark status failed (HTTP ${res.status})`);
+    throw new Error(`获取压测状态失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as BenchmarkResult;
 }
@@ -249,39 +295,6 @@ export interface StreamChatCallbacks {
     metrics: ChatResponseMetrics;
   }) => void;
 }
-
-const DEMO_TOOLS = [
-  {
-    type: 'function',
-    function: {
-      name: 'query_gpu_telemetry',
-      description: 'Read live dual-RTX-3060 VRAM, power, and temperature snapshot.',
-      parameters: {
-        type: 'object',
-        properties: {
-          gpu_ids: { type: 'array', items: { type: 'integer' } },
-          include_vram_breakdown: { type: 'boolean' },
-        },
-        required: ['gpu_ids'],
-      },
-    },
-  },
-  {
-    type: 'function',
-    function: {
-      name: 'run_context_probe',
-      description: 'Inspect QSA hot KV cache hit rate and Radix prefix cache residency.',
-      parameters: {
-        type: 'object',
-        properties: {
-          context_tokens: { type: 'integer' },
-          tier: { type: 'string', enum: ['hot_vram', 'cold_ram', 'radix_nvme'] },
-        },
-        required: ['context_tokens'],
-      },
-    },
-  },
-];
 
 function buildApiMessages(history: ChatTurnInput[], systemPrompt: string) {
   const messages: Array<Record<string, unknown>> = [];
@@ -397,12 +410,10 @@ export async function streamChatCompletion(
     top_p: settings.topP,
     top_k: settings.topK,
     mtp_steps: settings.mtpEnabled ? 3 : 0,
+    reasoning_effort: settings.reasoningEffort,
+    enable_thinking: settings.reasoningEffort !== 'off',
     messages: buildApiMessages(history, settings.systemPrompt),
   };
-
-  if (settings.enableTools) {
-    body.tools = DEMO_TOOLS;
-  }
 
   const res = await fetch('/v1/chat/completions', {
     method: 'POST',
@@ -413,11 +424,11 @@ export async function streamChatCompletion(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
-    throw new Error(errText || `Inference request failed (HTTP ${res.status})`);
+    throw new Error(errText || `推理请求失败（HTTP ${res.status}）`);
   }
 
   if (!res.body) {
-    throw new Error('Streaming response body unavailable');
+    throw new Error('后端未返回流式响应体');
   }
 
   const reader = res.body.getReader();
@@ -430,6 +441,7 @@ export async function streamChatCompletion(
 
   let serverUsage: { prompt_tokens?: number; completion_tokens?: number } | null = null;
   let serverMetrics: Record<string, unknown> | null = null;
+  let streamError: string | null = null;
 
   const getToolList = () =>
     Array.from(toolMap.entries())
@@ -443,6 +455,12 @@ export async function streamChatCompletion(
     try {
       payload = JSON.parse(trimmed) as Record<string, unknown>;
     } catch {
+      return;
+    }
+
+    if (payload.error && typeof payload.error === 'object') {
+      const errObj = payload.error as { message?: unknown };
+      streamError = typeof errObj.message === 'string' ? errObj.message : '流式生成返回异常';
       return;
     }
 
@@ -520,6 +538,10 @@ export async function streamChatCompletion(
       }
       newlineIdx = buffer.indexOf('\n');
     }
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
   }
 
   const tail = splitter.flush();

@@ -4,8 +4,8 @@ export function renderTpsSparkline(
   svg: SVGSVGElement,
   points: TpsHistoryPoint[]
 ): { min: number; avg: number; peak: number } {
-  const width = 460;
-  const height = 104;
+  const width = 440;
+  const height = 96;
   const padL = 34;
   const padR = 8;
   const padT = 10;
@@ -14,6 +14,13 @@ export function renderTpsSparkline(
   const plotH = height - padT - padB;
 
   if (points.length === 0) {
+    svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    svg.innerHTML = `
+      <title>最近 60 秒解码吞吐趋势图</title>
+      <text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#8698b0" font-size="11">
+        等待实时遥测采样…
+      </text>
+    `;
     return { min: 0, avg: 0, peak: 0 };
   }
 
@@ -55,10 +62,10 @@ export function renderTpsSparkline(
 
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svg.innerHTML = `
-    <title>Rolling 60-second Decode TPS sparkline</title>
+    <title>最近 60 秒实时生成速度 (Decode TPS) 趋势折线图</title>
     <defs>
       <linearGradient id="ait-tps-grad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.34" />
+        <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32" />
         <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
       </linearGradient>
     </defs>
@@ -71,12 +78,12 @@ export function renderTpsSparkline(
       <text x="${padL - 5}" y="${Number(gridTopY) + 3}" text-anchor="end">${maxY}</text>
       <text x="${padL - 5}" y="${Number(gridMidY) + 3}" text-anchor="end">${midY}</text>
       <text x="${padL - 5}" y="${Number(baselineY) + 3}" text-anchor="end">0</text>
-      <text x="${padL}" y="${height - 4}" text-anchor="start">-60s</text>
-      <text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle">-30s</text>
-      <text x="${width - padR}" y="${height - 4}" text-anchor="end">now</text>
+      <text x="${padL}" y="${height - 4}" text-anchor="start">-60秒</text>
+      <text x="${(padL + plotW / 2).toFixed(1)}" y="${height - 4}" text-anchor="middle">-30秒</text>
+      <text x="${width - padR}" y="${height - 4}" text-anchor="end">现在</text>
     </g>
     <path d="${areaPath}" fill="url(#ait-tps-grad)" />
-    <path d="${rawLine}" fill="none" stroke="#8294ab" stroke-width="1.4" stroke-dasharray="4 3" />
+    <path d="${rawLine}" fill="none" stroke="#8294ab" stroke-width="1.35" stroke-dasharray="4 3" />
     <path d="${decodeLine}" fill="none" stroke="#38bdf8" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" />
     <circle cx="${lastX}" cy="${lastY}" r="3.4" fill="#38bdf8" stroke="#090c10" stroke-width="1.5" />
   `;
@@ -85,16 +92,18 @@ export function renderTpsSparkline(
 }
 
 export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResult[]): void {
-  const completed = results.filter((r) => r.status === 'completed' && (r.decode_tps > 0 || r.prefill_tps > 0));
+  const completed = results.filter(
+    (r) => r.status === 'completed' && (r.decode_tps > 0 || r.prefill_tps > 0)
+  );
   const width = 460;
-  const height = 136;
+  const height = 132;
 
   if (completed.length === 0) {
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
     svg.innerHTML = `
-      <title>Benchmark throughput comparison chart</title>
-      <text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#8294ab" font-size="12" font-family="var(--font-mono)">
-        Run 4K / 32K / 256K sweep to plot live TPS bars
+      <title>性能压测吞吐对比图</title>
+      <text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#8698b0" font-size="12">
+        运行单项或 4K / 32K / 256K 压测后，将在此展示实时 TPS 对比图
       </text>
     `;
     return;
@@ -111,7 +120,7 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
   const maxTps = Math.max(
     100,
     Math.ceil(
-      Math.max(...slice.map((r) => Math.max(r.decode_tps, r.raw_tps_no_mtp))) * 1.18 / 50
+      (Math.max(...slice.map((r) => Math.max(r.decode_tps, r.raw_tps_no_mtp))) * 1.18) / 50
     ) * 50
   );
 
@@ -119,8 +128,7 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
   const barW = Math.min(22, Math.max(10, groupW * 0.28));
   const gap = 4;
 
-  const formatCtx = (n: number) =>
-    n >= 1024 ? `${Math.round(n / 1024)}K` : `${n}`;
+  const formatCtx = (n: number) => (n >= 1024 ? `${Math.round(n / 1024)}K` : `${n}`);
 
   const barsSvg = slice
     .map((r, idx) => {
@@ -133,19 +141,19 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
       const xMtp = cx + gap / 2;
       const label =
         r.type === 'needle_256k'
-          ? '256K NDL'
+          ? '256K 捞针'
           : r.type === 'vision'
-            ? 'ViT'
+            ? '视觉编码'
             : r.type === 'microbench'
-              ? 'µBench'
-              : `${formatCtx(r.prompt_len)} ${r.type === 'prefill' ? 'PF' : 'DEC'}`;
+              ? '底层微基准'
+              : `${formatCtx(r.prompt_len)} ${r.type === 'prefill' ? '预填充' : '解码'}`;
 
       return `
         <g>
           <rect x="${xRaw.toFixed(1)}" y="${yRaw.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hRaw).toFixed(1)}" rx="2" fill="#4f6078" />
           <rect x="${xMtp.toFixed(1)}" y="${yMtp.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hMtp).toFixed(1)}" rx="2" fill="#38bdf8" />
           <text x="${(xMtp + barW / 2).toFixed(1)}" y="${Math.max(11, yMtp - 4).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="9.5" font-family="var(--font-mono)">${r.decode_tps.toFixed(0)}</text>
-          <text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5" font-family="var(--font-mono)">${label}</text>
+          <text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${label}</text>
         </g>
       `;
     })
@@ -156,7 +164,7 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
 
   svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
   svg.innerHTML = `
-    <title>Benchmark Decode TPS with MTP versus raw baseline</title>
+    <title>性能压测开启 MTP 与原始基线解码速度对比</title>
     <g class="spark-grid">
       <line x1="${padL}" y1="${padT}" x2="${width - padR}" y2="${padT}" />
       <line x1="${padL}" y1="${midY.toFixed(1)}" x2="${width - padR}" y2="${midY.toFixed(1)}" />
