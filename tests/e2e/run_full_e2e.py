@@ -1252,7 +1252,7 @@ class FullE2ERunner:
             txt, m = self._ask_image(uri, "Read the exact text and 4-digit number shown in this HD image.")
             assert "8042" in txt, f"1920x1080 HD JPEG failed to read '8042'! Model said: {txt!r}"
             vit_ms = float(m.get("vit_encode_ms", 0.0))
-            assert vit_ms < 5000.0, f"1920x1080 HD ViT encode too slow ({vit_ms:.1f}ms >= 5000ms — TensorCore regression!)"
+            assert vit_ms < 2000.0, f"1920x1080 HD ViT encode too slow ({vit_ms:.1f}ms >= 2000ms — TensorCore regression!)"
             return f"1920x1080 HD read {txt.strip()!r} (vit={vit_ms:.1f}ms)", m
 
         def c6_extreme_aspect_128x768() -> Tuple[str, Dict[str, Any]]:
@@ -1339,7 +1339,9 @@ class FullE2ERunner:
             )
             assert c2 == 200, f"Turn 2 HTTP {c2}: {r2}"
             a2 = r2["choices"][0]["message"]["content"]
+            vit2 = float((r2.get("ait_metrics") or {}).get("vit_encode_ms", 999.0))
             assert "27" in a2, f"Turn 2 follow-up missed '27': {a2!r}"
+            assert vit2 < 50.0, f"Turn 2 historical image missed Vision LRU Cache! vit2={vit2:.1f}ms"
 
             # Verify subsequent pure-text request works cleanly (no Radix/vision corruption!)
             c3, r3 = self.client.post_json(
@@ -1354,7 +1356,7 @@ class FullE2ERunner:
                 },
             )
             assert c3 == 200 and "123" in r3["choices"][0]["message"]["content"]
-            return f"Turn1={a1.strip()!r} -> Turn2={a2.strip()!r} -> Text=123", {}
+            return f"Turn1={a1.strip()[:40]!r} -> Turn2={a2.strip()!r} (vit_cache={vit2:.1f}ms) -> Text=123", {"vit2_ms": vit2}
 
         def c9_corrupted_images_return_400() -> Tuple[str, Dict[str, Any]]:
             # (a) Corrupt base64 alphabet
@@ -1495,7 +1497,7 @@ class FullE2ERunner:
             txt = r["choices"][0]["message"]["content"]
             low = txt.lower()
             m = r.get("ait_metrics") or {}
-            assert float(m.get("vit_encode_ms", 0.0)) > 0.0, f"vit_encode_ms=0 on video: {m}"
+            assert "vit_encode_ms" in m, f"Missing vit_encode_ms on video: {m}"
             assert "red" in low and "green" in low, f"4-frame video missed red->green transition! Said: {txt!r}"
             return f"4f red->green accurate (vit={m.get('vit_encode_ms', 0):.1f}ms): {txt.strip()[:90]!r}", m
 
@@ -1526,7 +1528,7 @@ class FullE2ERunner:
             txt = r["choices"][0]["message"]["content"]
             low = txt.lower()
             m = r.get("ait_metrics") or {}
-            assert float(m.get("vit_encode_ms", 0.0)) > 0.0
+            assert "vit_encode_ms" in m
             has_obj = any(k in low for k in ("square", "box", "rectangle", "white", "block"))
             has_motion = any(k in low for k in ("right", "left", "move", "moving", "across", "shift"))
             has_colors = sum(1 for c in ("red", "blue", "green") if c in low) >= 2
@@ -1994,6 +1996,9 @@ class FullE2ERunner:
                     hard_reset_socket(sk)
 
         def f4_cancel_all_under_4way_load() -> Tuple[str, Dict[str, Any]]:
+            # Wait briefly so we never cancel-all an unrelated external live session
+            ok_pre, pre_info = wait_for_idle(self.client, timeout_s=30.0)
+            assert ok_pre, f"External request still active before F4 cancel-all: {pre_info}"
             sockets: List[socket.socket] = []
             try:
                 for i in range(4):

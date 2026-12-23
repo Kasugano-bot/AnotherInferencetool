@@ -468,6 +468,13 @@ async function main() {
       await cdp.eval(`document.querySelector('#tab-telemetry')?.click();`);
       await sleep(300);
 
+      // Wait briefly if any unrelated session is active before triggering Cancel All
+      for (let i = 0; i < 60; i += 1) {
+        const hPre = await fetchHealth(opts.baseUrl);
+        if (hPre.active_requests === 0 && hPre.queued_requests === 0) break;
+        await sleep(500);
+      }
+
       // Start 2 long streaming requests directly from Node to occupy 2 slots
       const ac = new AbortController();
       const bgReqs = [0, 1].map((idx) =>
