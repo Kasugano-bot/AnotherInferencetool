@@ -977,15 +977,25 @@ export class TelemetryView {
         : `${Math.round(gpu.pcieRxMbps)}M`;
     ref.pcieBwVal.textContent = `↑${txStr} / ↓${rxStr} B/s`;
 
-    if (gpu.thermalThrottle || gpu.powerThrottle || gpu.throttleLabels.length > 0) {
-      const label = gpu.throttleLabels.slice(0, 2).join(' · ') || '已降频';
+    if (gpu.throttleSeverity === 'info') {
+      ref.throttleBadge.textContent = '● 满载 TDP 墙';
+      ref.throttleBadge.className = 'pill pill-cyan throttle-pill';
+      ref.throttleBadge.title = `显卡已达 ${gpu.powerLimitW.toFixed(0)}W 满载功耗上限（GPU Boost 正常工作状态，非故障）`;
+    } else if (gpu.throttleSeverity === 'critical') {
+      const label =
+        gpu.throttleLabels.filter((l) => l !== '满载 TDP 墙').slice(0, 2).join(' · ') || '温控/硬件降频';
       ref.throttleBadge.textContent = `⚠ ${label}`;
-      ref.throttleBadge.className = gpu.thermalThrottle
-        ? 'pill pill-rose throttle-pill'
-        : 'pill pill-amber throttle-pill';
+      ref.throttleBadge.className = 'pill pill-rose throttle-pill';
+      ref.throttleBadge.title = `检测到温控或硬件降频告警：${gpu.throttleLabels.join(' / ')}`;
+    } else if (gpu.throttleSeverity === 'warn') {
+      const label = gpu.throttleLabels.slice(0, 2).join(' · ') || '频率受限';
+      ref.throttleBadge.textContent = `⚠ ${label}`;
+      ref.throttleBadge.className = 'pill pill-amber throttle-pill';
+      ref.throttleBadge.title = `检测到频率或功耗限制：${gpu.throttleLabels.join(' / ')}`;
     } else {
       ref.throttleBadge.textContent = '✓ 无降频';
       ref.throttleBadge.className = 'pill pill-emerald throttle-pill';
+      ref.throttleBadge.title = '当前显卡无温控或硬件降频';
     }
   }
 }

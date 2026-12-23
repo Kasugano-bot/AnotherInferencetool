@@ -27,7 +27,9 @@ function translateThrottleReason(upper: string): string {
   if (upper.includes('SW_THERM')) return '软件温控降频';
   if (upper.includes('THERM')) return '温控降频';
   if (upper.includes('HW_POWER')) return '硬件功耗保护';
-  if (upper.includes('SW_POWER') || upper.includes('POWER')) return '功耗受限';
+  if (upper.includes('HW_SLOWDOWN')) return '硬件降频';
+  if (upper.includes('SW_POWER')) return '满载 TDP 墙';
+  if (upper.includes('POWER')) return '功耗受限';
   if (upper.includes('SYNC_BOOST')) return '同步睿频受限';
   if (upper.includes('APP_CLOCK')) return '应用频率限制';
   return upper.replace(/_/g, ' ');
@@ -36,10 +38,14 @@ function translateThrottleReason(upper: string): string {
 function parseThrottleFlags(raw: RawGpuTelemetry): {
   thermal: boolean;
   power: boolean;
+  severity: 'none' | 'info' | 'warn' | 'critical';
   labels: string[];
 } {
   let thermal = Boolean(raw.thermal_throttle);
   let power = Boolean(raw.power_throttle);
+  let hwFault = false;
+  let swPowerCap = false;
+  let otherReason = false;
   const labels: string[] = [];
   const pushUnique = (label: string) => {
     if (!labels.includes(label)) labels.push(label);
@@ -49,15 +55,30 @@ function parseThrottleFlags(raw: RawGpuTelemetry): {
     for (const reason of raw.throttle_reasons) {
       const upper = String(reason).toUpperCase();
       if (!upper || upper === 'NONE' || upper === 'OK' || upper === 'GPU_IDLE') continue;
-      if (upper.includes('THERM')) thermal = true;
-      if (upper.includes('POWER')) power = true;
+      if (upper.includes('THERM')) {
+        thermal = true;
+      } else if (upper.includes('HW_POWER') || upper.includes('HW_SLOWDOWN')) {
+        hwFault = true;
+        if (upper.includes('POWER')) power = true;
+      } else if (upper.includes('SW_POWER')) {
+        swPowerCap = true;
+        power = true;
+      } else {
+        otherReason = true;
+        if (upper.includes('POWER')) power = true;
+      }
       pushUnique(translateThrottleReason(upper));
     }
   } else if (typeof raw.throttle_reasons === 'number' && raw.throttle_reasons > 0) {
     const mask = raw.throttle_reasons;
     if (mask & 0x04) {
+      swPowerCap = true;
       power = true;
-      pushUnique('功耗受限');
+      pushUnique('满载 TDP 墙');
+    }
+    if (mask & 0x08) {
+      hwFault = true;
+      pushUnique('硬件降频');
     }
     if (mask & 0x20) {
       thermal = true;
@@ -68,14 +89,27 @@ function parseThrottleFlags(raw: RawGpuTelemetry): {
       pushUnique('硬件温控降频');
     }
     if (mask & 0x80) {
+      hwFault = true;
       power = true;
       pushUnique('硬件功耗保护');
     }
   }
 
   if (thermal && !labels.some((l) => l.includes('温控'))) pushUnique('温控降频');
-  if (power && !labels.some((l) => l.includes('功耗'))) pushUnique('功耗受限');
-  return { thermal, power, labels };
+  if (power && !swPowerCap && !labels.some((l) => l.includes('功耗') || l.includes('TDP'))) {
+    pushUnique('功耗受限');
+  }
+
+  let severity: 'none' | 'info' | 'warn' | 'critical' = 'none';
+  if (thermal || hwFault) {
+    severity = 'critical';
+  } else if (otherReason || (power && !swPowerCap)) {
+    severity = 'warn';
+  } else if (swPowerCap) {
+    severity = 'info';
+  }
+
+  return { thermal, power, severity, labels };
 }
 
 function classifyThermalTier(tempC: number): ThermalTier {
@@ -145,6 +179,7 @@ function normalizeGpu(raw: RawGpuTelemetry, idx: number): NormalizedGpu {
     pcieWidth: Math.round(optPos(raw.pcie_width) ?? 8),
     thermalThrottle: throttle.thermal,
     powerThrottle: throttle.power,
+    throttleSeverity: throttle.severity,
     throttleLabels: throttle.labels,
     breakdown,
   };

@@ -161,6 +161,7 @@ export interface NormalizedGpu {
   pcieWidth: number;
   thermalThrottle: boolean;
   powerThrottle: boolean;
+  throttleSeverity: 'none' | 'info' | 'warn' | 'critical';
   throttleLabels: string[];
   breakdown: GpuVramBreakdown;
 }
