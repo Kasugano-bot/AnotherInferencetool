@@ -19,6 +19,7 @@
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -429,10 +430,11 @@ struct SlotState {
   std::chrono::steady_clock::time_point first_tok_time;
 
   std::vector<int32_t> context;
+  std::vector<int32_t> radix_key_tokens;
   int32_t prompt_len = 0;
   int32_t prefill_pos = 0;
-  int32_t snapshot_target_len = -1;
-  bool radix_snapshot_saved = false;
+  std::vector<int32_t> snapshot_targets;
+  size_t next_snapshot_idx = 0;
   int32_t prefix_hit_tokens = 0;
 
   std::vector<int32_t> prompt_pos_3xT;
@@ -460,10 +462,11 @@ struct SlotState {
     phase = Phase::Free;
     req.reset();
     context.clear();
+    radix_key_tokens.clear();
     prompt_len = 0;
     prefill_pos = 0;
-    snapshot_target_len = -1;
-    radix_snapshot_saved = false;
+    snapshot_targets.clear();
+    next_snapshot_idx = 0;
     prefix_hit_tokens = 0;
     prompt_pos_3xT.clear();
     mrope_delta = 0;
@@ -535,6 +538,108 @@ struct ModelRunner::Impl {
   host::VisionPreprocessor vision_preproc;
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
+
+  // Thread-safe Host LRU Cache for Vision Embeddings (max 64 items / 256 MiB):
+  // Multi-turn Codex / DeepSeek Harness screenshot sessions reuse historical image embeddings
+  // in 0.0 ms without re-running the 27-layer ViT!
+  struct VisionCacheKey {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint64_t byte_len = 0;
+    uint8_t kind = 0;
+    uint32_t fps_bits = 0;
+    int32_t max_frames = 0;
+    int64_t max_pixels = 0;
+    bool operator==(const VisionCacheKey& o) const {
+      return h1 == o.h1 && h2 == o.h2 && byte_len == o.byte_len && kind == o.kind &&
+             fps_bits == o.fps_bits && max_frames == o.max_frames && max_pixels == o.max_pixels;
+    }
+  };
+  struct VisionCacheKeyHash {
+    size_t operator()(const VisionCacheKey& k) const {
+      return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ULL) ^ k.byte_len ^
+                                 (static_cast<uint64_t>(k.kind) << 56));
+    }
+  };
+  struct VisionCacheEntry {
+    VisionCacheKey key;
+    std::array<int32_t, 3> grid_thw = {0, 0, 0};
+    std::vector<uint16_t> embeddings_bf16;
+  };
+  std::mutex vis_cache_mu;
+  std::list<VisionCacheEntry> vis_cache_lru;
+  std::unordered_map<VisionCacheKey, std::list<VisionCacheEntry>::iterator, VisionCacheKeyHash>
+      vis_cache_map;
+  size_t vis_cache_bytes = 0;
+  static constexpr size_t kMaxVisCacheEntries = 64;
+  static constexpr size_t kMaxVisCacheBytes = 256ULL * 1024 * 1024;
+
+  VisionCacheKey make_vis_cache_key(const host::MediaInput& mi) const {
+    VisionCacheKey k{};
+    k.byte_len = mi.raw_bytes.size();
+    k.kind = static_cast<uint8_t>(mi.kind);
+    std::memcpy(&k.fps_bits, &mi.video_fps, sizeof(uint32_t));
+    k.max_frames = mi.max_frames;
+    const bool is_vid = (mi.kind == host::MediaInput::Kind::VideoBytes ||
+                         mi.kind == host::MediaInput::Kind::VideoFile);
+    k.max_pixels = is_vid ? std::min<int64_t>(model_cfg.vision.video_max_pixels, 4194304LL)
+                          : std::min<int64_t>(model_cfg.vision.image_max_pixels, 3145728LL);
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    const uint8_t* p = mi.raw_bytes.data();
+    const size_t n = mi.raw_bytes.size();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      h1 = (h1 ^ w) * 1099511628211ULL;
+      h2 = ((h2 << 7) | (h2 >> 57)) ^ (w * 0xbf58476d1ce4e5b9ULL);
+    }
+    for (; i < n; ++i) {
+      h1 = (h1 ^ p[i]) * 1099511628211ULL;
+      h2 = (h2 * 31ULL) ^ p[i];
+    }
+    k.h1 = h1;
+    k.h2 = h2;
+    return k;
+  }
+
+  bool vis_cache_lookup(const VisionCacheKey& k,
+                        std::array<int32_t, 3>& out_grid,
+                        std::vector<uint16_t>& out_emb) {
+    std::lock_guard<std::mutex> lock(vis_cache_mu);
+    auto it = vis_cache_map.find(k);
+    if (it == vis_cache_map.end()) return false;
+    vis_cache_lru.splice(vis_cache_lru.begin(), vis_cache_lru, it->second);
+    out_grid = it->second->grid_thw;
+    out_emb = it->second->embeddings_bf16;
+    return true;
+  }
+
+  void vis_cache_insert(const VisionCacheKey& k,
+                        const std::array<int32_t, 3>& grid,
+                        std::vector<uint16_t> emb) {
+    const size_t entry_bytes = emb.size() * sizeof(uint16_t);
+    if (entry_bytes == 0 || entry_bytes > kMaxVisCacheBytes) return;
+    std::lock_guard<std::mutex> lock(vis_cache_mu);
+    auto it = vis_cache_map.find(k);
+    if (it != vis_cache_map.end()) {
+      vis_cache_bytes -= it->second->embeddings_bf16.size() * sizeof(uint16_t);
+      vis_cache_lru.erase(it->second);
+      vis_cache_map.erase(it);
+    }
+    while ((vis_cache_lru.size() >= kMaxVisCacheEntries ||
+            vis_cache_bytes + entry_bytes > kMaxVisCacheBytes) &&
+           !vis_cache_lru.empty()) {
+      const auto& back = vis_cache_lru.back();
+      vis_cache_bytes -= back.embeddings_bf16.size() * sizeof(uint16_t);
+      vis_cache_map.erase(back.key);
+      vis_cache_lru.pop_back();
+    }
+    vis_cache_lru.push_front(VisionCacheEntry{k, grid, std::move(emb)});
+    vis_cache_map[k] = vis_cache_lru.begin();
+    vis_cache_bytes += entry_bytes;
+  }
 
   PinnedHostPool::Allocation host_embed_pinned;
   const uint16_t* embed_table_bf16 = nullptr;
@@ -4527,21 +4632,37 @@ struct ModelRunner::Impl {
 
     reset_slot_device_states(sid);
 
-    // 1. Native Multimodal Vision Streaming (ArenaScope releases immediately after encode!)
-    //    Reuse precomputed BF16 patches from HTTP worker thread when provided (avoids double
-    //    JPEG/PNG/FFmpeg decode on the GPU scheduler thread!).
+    // 1. Prepare multimodal metadata & deterministic content hashes BEFORE Radix lookup so:
+    //    - Multimodal prompts build collision-free negative content-hash keys for Radix Prefix Cache!
+    //    - Images completely covered by a Radix prefix hit skip GPU ViT completely (0.0 ms, 0 RAM)!
+    //    - Uncovered historical screenshots still hit the Host Vision Embedding LRU Cache in 0.0 ms!
     std::vector<int32_t> img_grids;
     std::vector<int32_t> vid_grids;
-    if ((!greq.precomputed_patches_bf16.empty() || !greq.media_inputs.empty()) &&
-        rt_cfg.enable_vision) {
-      host::PreparedVisionBatch vbatch;
+    host::PreparedVisionBatch vbatch;
+    const bool has_vision =
+        (!greq.precomputed_patches_bf16.empty() || !greq.media_inputs.empty()) &&
+        rt_cfg.enable_vision;
+    const auto& vcfg = model_cfg.vision;
+    const int32_t patch_dim =
+        vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    const int32_t merge_area = std::max<int32_t>(1, vcfg.spatial_merge_size * vcfg.spatial_merge_size);
+    const int32_t out_h = vcfg.out_hidden_size;
+
+    size_t num_vis_items = 0;
+    std::vector<VisionCacheKey> item_keys;
+    std::vector<uint64_t> item_hash64;
+    std::vector<int32_t> item_patch_start;
+    std::vector<int32_t> item_patch_count;
+    std::vector<int32_t> item_vis_start;
+    std::vector<int32_t> item_vis_count;
+
+    if (has_vision) {
+      if (sl.req && sl.req->is_cancelled()) return Status::ok();
       Status st = Status::ok();
       if (!greq.precomputed_patches_bf16.empty()) {
-        const auto& vcfg = model_cfg.vision;
-        const int32_t patch_dim = vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size *
-                                  vcfg.patch_size;
         const int64_t num_patches =
-            static_cast<int64_t>(greq.precomputed_patches_bf16.size()) / std::max<int32_t>(1, patch_dim);
+            static_cast<int64_t>(greq.precomputed_patches_bf16.size()) /
+            std::max<int32_t>(1, patch_dim);
         vbatch.patches_bf16 = TensorView::make_contiguous(
             const_cast<uint16_t*>(greq.precomputed_patches_bf16.data()), {num_patches, patch_dim},
             DType::BF16, MemorySpace::Host, -1);
@@ -4554,42 +4675,103 @@ struct ModelRunner::Impl {
         st = vision_preproc.preprocess(greq.media_inputs, vbatch);
         if (!st) return st;
       }
-      for (size_t i = 0; i < greq.media_inputs.size() && i * 3 + 2 < vbatch.grid_thw.size(); ++i) {
-        const bool is_vid = (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
+
+      num_vis_items = std::min(greq.media_inputs.size(), vbatch.grid_thw.size() / 3);
+      if (num_vis_items == 0 && vbatch.grid_thw.size() >= 3) {
+        num_vis_items = vbatch.grid_thw.size() / 3;
+      }
+      item_keys.resize(num_vis_items);
+      item_hash64.assign(num_vis_items, 0);
+      item_patch_start.assign(num_vis_items, 0);
+      item_patch_count.assign(num_vis_items, 0);
+      item_vis_start.assign(num_vis_items, 0);
+      item_vis_count.assign(num_vis_items, 0);
+
+      int32_t patch_cursor = 0;
+      int32_t vis_tok_cursor = 0;
+      const auto* patch_bytes_base = static_cast<const uint8_t*>(vbatch.patches_bf16.data);
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t gt = vbatch.grid_thw[i * 3];
+        const int32_t gh = vbatch.grid_thw[i * 3 + 1];
+        const int32_t gw = vbatch.grid_thw[i * 3 + 2];
+        const int32_t pcnt = gt * gh * gw;
+        const int32_t vcnt = pcnt / merge_area;
+        item_patch_start[i] = patch_cursor;
+        item_patch_count[i] = pcnt;
+        item_vis_start[i] = vis_tok_cursor;
+        item_vis_count[i] = vcnt;
+        patch_cursor += pcnt;
+        vis_tok_cursor += vcnt;
+
+        const bool is_vid = (i < greq.media_inputs.size()) &&
+                            (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
                              greq.media_inputs[i].kind == host::MediaInput::Kind::VideoFile);
         auto& dst = is_vid ? vid_grids : img_grids;
-        dst.push_back(vbatch.grid_thw[i * 3]);
-        dst.push_back(vbatch.grid_thw[i * 3 + 1]);
-        dst.push_back(vbatch.grid_thw[i * 3 + 2]);
-      }
-      ArenaScope vit_out_scope0(gpus[0].arena);
-      ArenaScope vit_out_scope1(gpus[1].arena);
-      DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
-      CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
-      TensorView vis_emb0, vis_emb1;
-      st = vision_streamer.encode(vbatch, arenas, streams, comm, vis_emb0, vis_emb1,
-                                  sl.vit_encode_ms, sl.vit_h2d_ms);
-      if (!st) return st;
-      {
-        std::lock_guard<std::mutex> slock(stats_mu);
-        last_vit_encode_ms = sl.vit_encode_ms;
-        last_vit_stream_h2d_ms = sl.vit_h2d_ms;
-      }
-      publish_telemetry();
-      if (!vis_emb0.empty()) {
-        sl.h_vis_embeddings.resize(vis_emb0.nbytes() / sizeof(uint16_t));
-        st = cuda_memcpy_async(sl.h_vis_embeddings.data(), vis_emb0.data, vis_emb0.nbytes(),
-                               MemorySpace::Host, MemorySpace::Device,
-                               gpus[0].compute_stream.native_handle());
-        if (!st) return st;
-        st = gpus[0].compute_stream.synchronize();
-        if (!st) return st;
+        dst.push_back(gt);
+        dst.push_back(gh);
+        dst.push_back(gw);
+
+        uint64_t mh = 0x517cc1b727220a95ULL;
+        if (i < greq.media_inputs.size() && !greq.media_inputs[i].raw_bytes.empty()) {
+          item_keys[i] = make_vis_cache_key(greq.media_inputs[i]);
+          mh = item_keys[i].h1 ^ (item_keys[i].h2 * 0x9e3779b97f4a7c15ULL) ^
+               (item_keys[i].byte_len * 0xbf58476d1ce4e5b9ULL);
+        } else if (patch_bytes_base && pcnt > 0) {
+          const uint8_t* p = patch_bytes_base +
+                             static_cast<size_t>(item_patch_start[i]) *
+                                 static_cast<size_t>(patch_dim) * sizeof(uint16_t);
+          const size_t nbytes =
+              static_cast<size_t>(pcnt) * static_cast<size_t>(patch_dim) * sizeof(uint16_t);
+          uint64_t h1 = 14695981039346656037ULL;
+          size_t off = 0;
+          for (; off + 8 <= nbytes; off += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, p + off, 8);
+            h1 = (h1 ^ w) * 1099511628211ULL;
+          }
+          for (; off < nbytes; ++off) h1 = (h1 ^ p[off]) * 1099511628211ULL;
+          mh = h1;
+        }
+        mh ^= (static_cast<uint64_t>(gt) << 40) ^ (static_cast<uint64_t>(gh) << 20) ^
+              static_cast<uint64_t>(gw) ^ (is_vid ? 0xA5A5A5A5A5A5A5A5ULL : 0ULL);
+        item_hash64[i] = mh;
       }
     }
 
-    // 2. Compute exact 3D mRoPE position IDs for full prompt
+    // 2. Build prompt context, deterministic multimodal Radix key tokens, & 3D mRoPE IDs
     sl.context = greq.prompt_tokens;
     sl.prompt_len = static_cast<int32_t>(greq.prompt_tokens.size());
+    sl.radix_key_tokens = greq.prompt_tokens;
+    if (has_vision && num_vis_items > 0) {
+      auto mix64 = [](uint64_t a, uint64_t b) -> uint64_t {
+        uint64_t x = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        x ^= (x >> 30);
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= (x >> 27);
+        x *= 0x94d049bb133111ebULL;
+        x ^= (x >> 31);
+        return x;
+      };
+      size_t cur_item = 0;
+      int32_t local_vis_idx = 0;
+      for (int32_t pos = 0; pos < sl.prompt_len; ++pos) {
+        const int32_t tid = sl.context[static_cast<size_t>(pos)];
+        if (tid == model_cfg.image_token_id || tid == model_cfg.video_token_id) {
+          while (cur_item < num_vis_items && local_vis_idx >= item_vis_count[cur_item]) {
+            local_vis_idx -= item_vis_count[cur_item];
+            ++cur_item;
+          }
+          const uint64_t mh =
+              (cur_item < num_vis_items) ? item_hash64[cur_item] : 0xDEADBEEFCAFEBABEULL;
+          const uint32_t mag = static_cast<uint32_t>(
+              (mix64(mh, static_cast<uint64_t>(local_vis_idx)) & 0x7FFFFFFEU) | 1U);
+          // Guaranteed strictly negative [-2147483647, -1] — 100% disjoint from vocab IDs [0..248319]!
+          sl.radix_key_tokens[static_cast<size_t>(pos)] = -static_cast<int32_t>(mag);
+          ++local_vis_idx;
+        }
+      }
+    }
+
     host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
                                      sl.prompt_pos_3xT, sl.mrope_delta);
 
@@ -4600,10 +4782,10 @@ struct ModelRunner::Impl {
     sl.qsa_seq_len = 0;
     sl.mtp_seq_len = 0;
 
-    // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore
+    // 3. L1/L2 Radix Prefix Cache lookup & slot-paged restore (ENABLED for both text AND multimodal!)
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
-    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.h_vis_embeddings.empty()) {
-      const auto match = radix_cache.lookup(greq.prompt_tokens.data(), sl.prompt_len - 1);
+    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64) {
+      const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), sl.prompt_len - 1);
       if (match.snapshot_id != 0 && match.matched_tokens > 0) {
         const size_t h39_b = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
         const size_t dn_ple_size = 2ULL * (gpus[0].deltanet_single_slot_bytes +
@@ -4628,49 +4810,247 @@ struct ModelRunner::Impl {
           sl.prefix_hit_tokens = match.matched_tokens;
           sl.qsa_seq_len = restored_qsa_sl;
           sl.mtp_seq_len = restored_mtp_sl;
-          if (sl.mtp_full_synced && sl.prefix_hit_tokens > 0 &&
-              sl.prefix_hit_tokens < sl.prompt_len) {
-            const int32_t bpos = sl.prefix_hit_tokens - 1;
-            const int32_t bpos3[3] = {
-                sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
-                sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
-                sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-            Status mst = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.prefix_hit_tokens,
-                                                 bpos, 1, bpos3, d_h39_slot);
-            if (!mst) return mst;
-            sl.mtp_seq_len = bpos + 1;
-          }
         }
       }
     }
 
-    // Advance vision cursors past any prefix-cached visual tokens
-    sl.vis_cursor = 0;
+    // Count visual tokens already covered by the restored Radix prefix so we skip encoding them!
+    int32_t skipped_vis_tokens = 0;
     for (int32_t i = 0; i < sl.prefix_hit_tokens; ++i) {
       const int32_t tid = greq.prompt_tokens[static_cast<size_t>(i)];
       if (tid == model_cfg.image_token_id || tid == model_cfg.video_token_id) {
-        ++sl.vis_cursor;
+        ++skipped_vis_tokens;
       }
     }
-    sl.mtp_vis_cursor = sl.vis_cursor;
-    if (sl.prefix_hit_tokens < sl.prompt_len) {
-      const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
+
+    // 4. Native Multimodal Vision Streaming ONLY for items not completely inside [0, prefix_hit_tokens)
+    sl.vit_encode_ms = 0.0;
+    sl.vit_h2d_ms = 0.0;
+    sl.h_vis_embeddings.clear();
+    if (has_vision && num_vis_items > 0) {
+      std::vector<std::vector<uint16_t>> item_embs(num_vis_items);
+      std::vector<size_t> miss_items;
+
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        if (item_vis_start[i] + item_vis_count[i] <= skipped_vis_tokens) {
+          // Entire media item is already baked into the restored Radix KV/DeltaNet state!
+          continue;
+        }
+        const int32_t gt = vbatch.grid_thw[i * 3];
+        const int32_t gh = vbatch.grid_thw[i * 3 + 1];
+        const int32_t gw = vbatch.grid_thw[i * 3 + 2];
+        const bool cacheable =
+            (i < greq.media_inputs.size() && !greq.media_inputs[i].raw_bytes.empty());
+        if (cacheable) {
+          std::array<int32_t, 3> cached_grid = {0, 0, 0};
+          if (vis_cache_lookup(item_keys[i], cached_grid, item_embs[i]) &&
+              cached_grid[0] == gt && cached_grid[1] == gh && cached_grid[2] == gw &&
+              static_cast<int32_t>(item_embs[i].size()) == item_vis_count[i] * out_h) {
+            continue;
+          }
+          item_embs[i].clear();
+        }
+        miss_items.push_back(i);
+      }
+
+      if (!miss_items.empty()) {
+        if (sl.req && sl.req->is_cancelled()) return Status::ok();
+
+        host::PreparedVisionBatch sub_batch;
+        std::vector<uint16_t> sub_patches_storage;
+        const bool encode_all = (miss_items.size() == num_vis_items);
+        if (encode_all) {
+          sub_batch = vbatch;
+        } else {
+          int32_t sub_total_patches = 0;
+          for (size_t idx : miss_items) sub_total_patches += item_patch_count[idx];
+          sub_patches_storage.resize(static_cast<size_t>(sub_total_patches) *
+                                     static_cast<size_t>(patch_dim));
+          const auto* src_p = static_cast<const uint16_t*>(vbatch.patches_bf16.data);
+          sub_batch.cu_seqlens.push_back(0);
+          int32_t run_p = 0;
+          for (size_t idx : miss_items) {
+            const int32_t gt = vbatch.grid_thw[idx * 3];
+            const int32_t gh = vbatch.grid_thw[idx * 3 + 1];
+            const int32_t gw = vbatch.grid_thw[idx * 3 + 2];
+            const int32_t pcnt = item_patch_count[idx];
+            std::memcpy(
+                sub_patches_storage.data() +
+                    static_cast<size_t>(run_p) * static_cast<size_t>(patch_dim),
+                src_p + static_cast<size_t>(item_patch_start[idx]) * static_cast<size_t>(patch_dim),
+                static_cast<size_t>(pcnt) * static_cast<size_t>(patch_dim) * sizeof(uint16_t));
+            sub_batch.grid_thw.push_back(gt);
+            sub_batch.grid_thw.push_back(gh);
+            sub_batch.grid_thw.push_back(gw);
+            const int32_t fseq = gh * gw;
+            for (int32_t t = 0; t < gt; ++t) {
+              run_p += fseq;
+              sub_batch.cu_seqlens.push_back(run_p);
+            }
+            if (fseq > sub_batch.max_seqlen) sub_batch.max_seqlen = fseq;
+            sub_batch.total_llm_visual_tokens += item_vis_count[idx];
+          }
+          sub_batch.patches_bf16 = TensorView::make_contiguous(
+              sub_patches_storage.data(), {sub_total_patches, patch_dim}, DType::BF16,
+              MemorySpace::Host, -1);
+        }
+
+        ArenaScope vit_out_scope0(gpus[0].arena);
+        ArenaScope vit_out_scope1(gpus[1].arena);
+        DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
+        CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
+        TensorView vis_emb0, vis_emb1;
+        Status st = vision_streamer.encode(sub_batch, arenas, streams, comm, vis_emb0, vis_emb1,
+                                           sl.vit_encode_ms, sl.vit_h2d_ms);
+        if (!st) return st;
+
+        std::vector<uint16_t> miss_host_emb;
+        if (!vis_emb0.empty()) {
+          miss_host_emb.resize(vis_emb0.nbytes() / sizeof(uint16_t));
+          st = cuda_memcpy_async(miss_host_emb.data(), vis_emb0.data, vis_emb0.nbytes(),
+                                 MemorySpace::Host, MemorySpace::Device,
+                                 gpus[0].compute_stream.native_handle());
+          if (!st) return st;
+          st = gpus[0].compute_stream.synchronize();
+          if (!st) return st;
+        }
+
+        size_t elem_off = 0;
+        for (size_t idx : miss_items) {
+          const size_t n_elems =
+              static_cast<size_t>(item_vis_count[idx]) * static_cast<size_t>(out_h);
+          if (elem_off + n_elems <= miss_host_emb.size()) {
+            item_embs[idx].assign(miss_host_emb.begin() + static_cast<ptrdiff_t>(elem_off),
+                                  miss_host_emb.begin() + static_cast<ptrdiff_t>(elem_off + n_elems));
+            if (idx < greq.media_inputs.size() && !greq.media_inputs[idx].raw_bytes.empty()) {
+              const std::array<int32_t, 3> g3 = {vbatch.grid_thw[idx * 3],
+                                                 vbatch.grid_thw[idx * 3 + 1],
+                                                 vbatch.grid_thw[idx * 3 + 2]};
+              vis_cache_insert(item_keys[idx], g3, item_embs[idx]);
+            }
+          }
+          elem_off += n_elems;
+        }
+      }
+
+      // Splice ONLY remaining uncached visual tokens [skipped_vis_tokens .. total_vis) in reading order
+      size_t rem_vis_elems = 0;
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t item_end = item_vis_start[i] + item_vis_count[i];
+        if (item_end <= skipped_vis_tokens) continue;
+        const int32_t trim = std::max<int32_t>(0, skipped_vis_tokens - item_vis_start[i]);
+        const size_t trim_elems = static_cast<size_t>(trim) * static_cast<size_t>(out_h);
+        if (trim_elems < item_embs[i].size()) {
+          rem_vis_elems += (item_embs[i].size() - trim_elems);
+        }
+      }
+      sl.h_vis_embeddings.reserve(rem_vis_elems);
+      for (size_t i = 0; i < num_vis_items; ++i) {
+        const int32_t item_end = item_vis_start[i] + item_vis_count[i];
+        if (item_end <= skipped_vis_tokens) continue;
+        const int32_t trim = std::max<int32_t>(0, skipped_vis_tokens - item_vis_start[i]);
+        const size_t trim_elems = static_cast<size_t>(trim) * static_cast<size_t>(out_h);
+        if (trim_elems < item_embs[i].size()) {
+          sl.h_vis_embeddings.insert(sl.h_vis_embeddings.end(),
+                                     item_embs[i].begin() + static_cast<ptrdiff_t>(trim_elems),
+                                     item_embs[i].end());
+        }
+      }
+
+      {
+        std::lock_guard<std::mutex> slock(stats_mu);
+        last_vit_encode_ms = sl.vit_encode_ms;
+        last_vit_stream_h2d_ms = sl.vit_h2d_ms;
+      }
+      publish_telemetry();
+    }
+
+    // Cursors index into `sl.h_vis_embeddings` starting directly at `sl.prefix_hit_tokens`!
+    sl.vis_cursor = 0;
+    sl.mtp_vis_cursor = 0;
+    if (sl.prefix_hit_tokens > 0 && sl.prefix_hit_tokens < sl.prompt_len) {
+      if (sl.mtp_full_synced) {
+        const int32_t bpos = sl.prefix_hit_tokens - 1;
+        const int32_t bpos3[3] = {
+            sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
+            sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
+            sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+        Status mst = prefill_mtp_layer_chunk(
+            sid, sl.context.data() + sl.prefix_hit_tokens, bpos, 1, bpos3, d_h39_slot,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+            sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+        if (!mst) return mst;
+        sl.mtp_seq_len = bpos + 1;
+      } else {
+        const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
+        if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
+          ++sl.mtp_vis_cursor;
+        }
+      }
+    } else if (sl.prefix_hit_tokens == 0 && sl.prompt_len > 0) {
+      const int32_t first_tid = greq.prompt_tokens[0];
       if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
         ++sl.mtp_vis_cursor;
       }
     }
 
+    // 5. Plan Radix snapshot checkpoints:
+    //    (a) Leading System+Tools prefix boundary (reused across brand-new sessions on Turn 1!)
+    //    (b) Final prompt prefix (`prompt_len - 1`, capped to hot GPU slots in tiered >84K mode)
     sl.prefill_pos = sl.prefix_hit_tokens;
-    const int32_t snap_len = sl.prompt_len - 1;
-    const bool is_tiered_kv =
-        (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
-    const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
-    const int32_t snap_blks = (snap_len + blk_sz - 1) / blk_sz;
-    const bool should_snapshot =
-        (rt_cfg.enable_radix_cache && sl.prompt_len >= 64 && sl.prefix_hit_tokens < snap_len &&
-         sl.h_vis_embeddings.empty() && (!is_tiered_kv || snap_blks <= gpus[0].qsa_gpu_slots));
-    sl.snapshot_target_len = should_snapshot ? snap_len : -1;
-    sl.radix_snapshot_saved = false;
+    sl.snapshot_targets.clear();
+    sl.next_snapshot_idx = 0;
+
+    if (rt_cfg.enable_radix_cache && sl.prompt_len >= 64) {
+      const bool is_tiered_kv =
+          (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
+      const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+      const int32_t max_hot_tokens =
+          is_tiered_kv ? std::max<int32_t>(0, (gpus[0].qsa_gpu_slots - 1) * blk_sz) : sl.prompt_len;
+
+      int32_t final_snap_len = sl.prompt_len - 1;
+      if (is_tiered_kv) {
+        const int32_t snap_blks = (final_snap_len + blk_sz - 1) / blk_sz;
+        if (snap_blks > gpus[0].qsa_gpu_slots) {
+          final_snap_len = std::min<int32_t>(final_snap_len, max_hot_tokens);
+        }
+      }
+
+      // Detect end of consecutive leading `<|im_start|>system\n...<|im_end|>\n` blocks
+      // (Qwen4 tokenizer IDs: <|im_start|>=248045, "system"=8678, "\n"=198, <|im_end|>=248046).
+      constexpr int32_t kImStart = 248045;
+      constexpr int32_t kImEnd = 248046;
+      constexpr int32_t kRoleSystem = 8678;
+      constexpr int32_t kNewline = 198;
+      int32_t sys_prefix_len = 0;
+      int32_t scan = 0;
+      while (scan + 3 < sl.prompt_len &&
+             sl.context[static_cast<size_t>(scan)] == kImStart &&
+             sl.context[static_cast<size_t>(scan + 1)] == kRoleSystem) {
+        int32_t end_pos = scan + 2;
+        while (end_pos < sl.prompt_len && sl.context[static_cast<size_t>(end_pos)] != kImEnd) {
+          ++end_pos;
+        }
+        if (end_pos >= sl.prompt_len) break;
+        scan = end_pos + 1;
+        if (scan < sl.prompt_len && sl.context[static_cast<size_t>(scan)] == kNewline) {
+          ++scan;
+        }
+        sys_prefix_len = scan;
+      }
+
+      if (sys_prefix_len >= 256 && sl.prefix_hit_tokens < sys_prefix_len &&
+          sys_prefix_len < final_snap_len) {
+        const int32_t sys_blks = (sys_prefix_len + blk_sz - 1) / blk_sz;
+        if (!is_tiered_kv || sys_blks <= gpus[0].qsa_gpu_slots - 1) {
+          sl.snapshot_targets.push_back(sys_prefix_len);
+        }
+      }
+      if (final_snap_len >= 64 && sl.prefix_hit_tokens < final_snap_len) {
+        sl.snapshot_targets.push_back(final_snap_len);
+      }
+    }
+
     sl.initialized = true;
     return Status::ok();
   }
@@ -4779,14 +5159,16 @@ struct ModelRunner::Impl {
       return Status::ok();
     };
 
-    const bool waiting_for_snap = (sl.snapshot_target_len > 0 && !sl.radix_snapshot_saved);
-    const int32_t target_end = waiting_for_snap ? sl.snapshot_target_len : sl.prompt_len;
+    const bool waiting_for_snap = (sl.next_snapshot_idx < sl.snapshot_targets.size());
+    const int32_t cur_snap_target =
+        waiting_for_snap ? sl.snapshot_targets[sl.next_snapshot_idx] : -1;
+    const int32_t target_end = waiting_for_snap ? cur_snap_target : sl.prompt_len;
     const int32_t cur_len = std::min<int32_t>(max_chunk, target_end - sl.prefill_pos);
 
     if (cur_len > 0) {
-      const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == sl.snapshot_target_len);
+      const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == cur_snap_target);
       const bool reaches_end = (!waiting_for_snap && sl.prefill_pos + cur_len == sl.prompt_len);
-      const int32_t mtp_end = waiting_for_snap ? (sl.snapshot_target_len - 1) : (sl.prompt_len - 1);
+      const int32_t mtp_end = waiting_for_snap ? (cur_snap_target - 1) : (sl.prompt_len - 1);
       Status st = exec_one_slice(sl.prefill_pos, cur_len, mtp_end,
                                  /*need_final_logits=*/reaches_end,
                                  /*need_final_h39=*/(reaches_snap || reaches_end));
@@ -4795,29 +5177,34 @@ struct ModelRunner::Impl {
       if (reaches_snap) {
         std::vector<uint8_t> dn_ple_buf;
         std::vector<uint8_t> qsa_buf;
-        if (pack_radix_snapshot(sid, sl.snapshot_target_len, sl.mtp_seq_len, d_h39_slot,
+        if (pack_radix_snapshot(sid, cur_snap_target, sl.mtp_seq_len, d_h39_slot,
                                 dn_ple_buf, qsa_buf)) {
-          radix_cache.insert_snapshot(sl.req->req.prompt_tokens.data(), sl.snapshot_target_len,
+          radix_cache.insert_snapshot(sl.radix_key_tokens.data(), cur_snap_target,
                                       dn_ple_buf.data(), dn_ple_buf.size(), qsa_buf.data(),
                                       qsa_buf.size());
         }
-        if (sl.mtp_full_synced && sl.snapshot_target_len > 0) {
-          const int32_t bpos = sl.snapshot_target_len - 1;
+        if (sl.mtp_full_synced && cur_snap_target > 0 && cur_snap_target < sl.prompt_len) {
+          const int32_t bpos = cur_snap_target - 1;
           const int32_t bpos3[3] = {
               sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-          st = prefill_mtp_layer_chunk(sid, sl.context.data() + sl.snapshot_target_len, bpos, 1,
-                                       bpos3, d_h39_slot);
+          st = prefill_mtp_layer_chunk(
+              sid, sl.context.data() + cur_snap_target, bpos, 1, bpos3, d_h39_slot,
+              sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+              sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
           if (!st) return st;
           sl.mtp_seq_len = bpos + 1;
         }
-        sl.radix_snapshot_saved = true;
+        ++sl.next_snapshot_idx;
 
-        // Immediately run the final 1 prompt token [prompt_len - 1] in the same turn (<3 ms!)
-        st = exec_one_slice(sl.snapshot_target_len, 1, sl.snapshot_target_len,
-                            /*need_final_logits=*/true, /*need_final_h39=*/true);
-        if (!st) return st;
+        // If this was the final prompt_len-1 snapshot, immediately run the final 1 prompt token (<3 ms!)
+        if (sl.next_snapshot_idx == sl.snapshot_targets.size() &&
+            cur_snap_target == sl.prompt_len - 1) {
+          st = exec_one_slice(cur_snap_target, 1, cur_snap_target,
+                              /*need_final_logits=*/true, /*need_final_h39=*/true);
+          if (!st) return st;
+        }
       }
     }
 
@@ -4835,9 +5222,7 @@ struct ModelRunner::Impl {
       Status st = apply_slot_penalties(sl, logits_1, dev0.compute_stream.native_handle());
       if (!st) return st;
       auto sp = sl.req->req.sampling;
-      if (sp.temperature > 0.0f) {
-        sp.seed ^= (static_cast<uint64_t>(sid + 1) * 0xbf58476d1ce4e5b9ULL);
-      }
+      // Deterministic per-token RNG seed strictly from (base_seed, token_pos=0); NO slot_id mixing!
       st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
                                        dev0.compute_stream.native_handle());
       if (!st) return st;
@@ -4966,7 +5351,9 @@ struct ModelRunner::Impl {
     auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
     auto sp = greq.sampling;
     if (sp.temperature > 0.0f) {
-      sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL);
+      // Exact linear offset matching sample_tokens_kernel(seed + b * kGoldenRatio):
+      // token position `generated_count + b` gets IDENTICAL seed across B=1, MTP K=3, and B=2..4!
+      sp.seed = greq.sampling.seed + static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
     }
 
     std::vector<int32_t> accepted;
@@ -5158,8 +5545,8 @@ struct ModelRunner::Impl {
         const auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
         auto sp = sl.req->req.sampling;
         if (sp.temperature > 0.0f) {
-          sp.seed ^= (static_cast<uint64_t>(sl.generated_count + 1) * 0x9e3779b97f4a7c15ULL) ^
-                     (static_cast<uint64_t>(sl.slot_id + 1) * 0xbf58476d1ce4e5b9ULL);
+          sp.seed = sl.req->req.sampling.seed +
+                    static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
         }
         TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
         st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);

@@ -374,20 +374,6 @@ __global__ void finalize_splitk_deterministic_kernel(
   dst_bf16[idx] = f32_to_bf16(v);
 }
 
-__global__ void finalize_splitk_f32_to_bf16_kernel(
-    const float* __restrict__ src_f32,
-    const __nv_bfloat16* __restrict__ bias,
-    __nv_bfloat16* __restrict__ dst_bf16,
-    int32_t M,
-    int32_t N) {
-  const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int64_t total = static_cast<int64_t>(M) * N;
-  if (idx >= total) return;
-  float v = src_f32[idx];
-  if (bias) v += bf16_to_f32(bias[idx % N]);
-  dst_bf16[idx] = f32_to_bf16(v);
-}
-
 // Fused HC-4 W4A16 Up Projection + Sigmoid*H_norm + Stream Mean (M = 1..4, ZERO HBM up[8192] buf!)
 template <int kM, int kWarps = 8>
 __global__ void hc_w4a16_up_mix_reduce_kernel(
@@ -2441,27 +2427,27 @@ __global__ void moe_prefix_sum_and_tiles_kernel(
 __global__ void moe_scatter_sort_gather_kernel(
     const __nv_bfloat16* __restrict__ hidden,  // [M, H]
     const int32_t* __restrict__ topk_ids,      // [M, top_k]
-    const float* __restrict__ topk_weights,    // [M, top_k]
     int32_t M,
     int32_t top_k,
     int32_t H,
     int32_t expert_start,
     int32_t num_local_experts,
     int32_t* __restrict__ write_cursors,
-    int32_t* __restrict__ sorted_tok_idx,      // [total_local]
-    float* __restrict__ sorted_weights,        // [total_local]
+    int32_t* __restrict__ pair_to_sorted,      // [M * top_k], -1 if non-local
     __nv_bfloat16* __restrict__ gathered_in) { // [total_local, H]
   const int32_t pair = blockIdx.x;
   if (pair >= M * top_k) return;
   const int32_t le = topk_ids[pair] - expert_start;
-  if (le < 0 || le >= num_local_experts) return;
+  if (le < 0 || le >= num_local_experts) {
+    if (threadIdx.x == 0) pair_to_sorted[pair] = -1;
+    return;
+  }
 
   __shared__ int32_t s_pos;
   if (threadIdx.x == 0) {
     int32_t pos = atomicAdd(&write_cursors[le], 1);
     s_pos = pos;
-    sorted_tok_idx[pos] = pair / top_k;
-    sorted_weights[pos] = topk_weights[pair];
+    pair_to_sorted[pair] = pos;
   }
   __syncthreads();
 
@@ -2667,22 +2653,29 @@ __global__ void moe_sorted_silu_mul_kernel(
   act_out[idx] = f32_to_bf16(silu_f32(g) * u);
 }
 
-__global__ void moe_weighted_scatter_add_kernel(
+// 100% Deterministic canonical k=0..top_k-1 gather-reduce (ZERO float atomicAdd, ZERO out_f32 memset!)
+__global__ void moe_deterministic_gather_reduce_kernel(
     const __nv_bfloat16* __restrict__ down_sorted,
-    const int32_t* __restrict__ sorted_tok_idx,
-    const float* __restrict__ sorted_weights,
-    const int32_t* __restrict__ total_rows_ptr,
-    float* __restrict__ out_f32,
+    const int32_t* __restrict__ pair_to_sorted,  // [M, top_k], -1 if non-local
+    const float* __restrict__ topk_weights,      // [M, top_k]
+    __nv_bfloat16* __restrict__ out_bf16,        // [M, H]
+    int32_t M,
+    int32_t top_k,
     int32_t H) {
-  const int32_t total_rows = *total_rows_ptr;
-  const int64_t total = static_cast<int64_t>(total_rows) * H;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int64_t total = static_cast<int64_t>(M) * H;
   if (idx >= total) return;
-  const int32_t pos = static_cast<int32_t>(idx / H);
+  const int32_t tok = static_cast<int32_t>(idx / H);
   const int32_t d = static_cast<int32_t>(idx % H);
-  const int32_t tok = sorted_tok_idx[pos];
-  const float w = sorted_weights[pos];
-  atomicAdd(&out_f32[static_cast<int64_t>(tok) * H + d], bf16_to_f32(down_sorted[idx]) * w);
+  const int64_t base = static_cast<int64_t>(tok) * top_k;
+  float acc = 0.0f;
+  for (int32_t k = 0; k < top_k; ++k) {
+    const int32_t pos = pair_to_sorted[base + k];
+    if (pos >= 0) {
+      acc += bf16_to_f32(down_sorted[static_cast<int64_t>(pos) * H + d]) * topk_weights[base + k];
+    }
+  }
+  out_bf16[idx] = f32_to_bf16(acc);
 }
 
 // ===========================================================================
@@ -3236,9 +3229,7 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
     int32_t* tile_rstart = reinterpret_cast<int32_t*>(alloc(max_tiles * sizeof(int32_t)));
     int32_t* tile_rcnt = reinterpret_cast<int32_t*>(alloc(max_tiles * sizeof(int32_t)));
     int32_t* num_tiles = reinterpret_cast<int32_t*>(alloc(sizeof(int32_t)));
-    int32_t* sorted_tok = reinterpret_cast<int32_t*>(alloc(max_pairs * sizeof(int32_t)));
-    float* sorted_w = reinterpret_cast<float*>(alloc(max_pairs * sizeof(float)));
-    float* out_f32 = reinterpret_cast<float*>(alloc(static_cast<size_t>(M) * H * sizeof(float)));
+    int32_t* pair_to_sorted = reinterpret_cast<int32_t*>(alloc(max_pairs * sizeof(int32_t)));
     __nv_bfloat16* gathered_in = reinterpret_cast<__nv_bfloat16*>(
         alloc(static_cast<size_t>(max_pairs) * H * sizeof(__nv_bfloat16)));
     __nv_bfloat16* gate_up_out = reinterpret_cast<__nv_bfloat16*>(
@@ -3254,7 +3245,6 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
     __nv_bfloat16* out_slice = out_partial_bf16.as<__nv_bfloat16>() + static_cast<int64_t>(m0) * H;
 
     AIT_CUDA_CHECK(cudaMemsetAsync(counts, 0, E_local * sizeof(int32_t), stream));
-    AIT_CUDA_CHECK(cudaMemsetAsync(out_f32, 0, static_cast<size_t>(M) * H * sizeof(float), stream));
 
     // 1. Counting sort histogram + prefix sum + tile schedule (ZERO host sync!)
     moe_count_local_experts_kernel<<<(max_pairs + 255) / 256, 256, 0, stream>>>(
@@ -3262,8 +3252,8 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
     moe_prefix_sum_and_tiles_kernel<<<1, 1, 0, stream>>>(
         counts, offsets, cursors, tile_exp, tile_rstart, tile_rcnt, num_tiles, E_local, kBmTile);
     moe_scatter_sort_gather_kernel<<<max_pairs, 256, 0, stream>>>(
-        h_slice, ids_slice, w_slice, M, top_k, H, weights.expert_start, E_local,
-        cursors, sorted_tok, sorted_w, gathered_in);
+        h_slice, ids_slice, M, top_k, H, weights.expert_start, E_local,
+        cursors, pair_to_sorted, gathered_in);
 
     // 2. Grouped Gate+Up Marlin W4A16 Tensor Core GEMM
     {
@@ -3308,14 +3298,11 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
       }
     }
 
-    // 5. Weighted scatter-add into FP32 output -> convert BF16
+    // 5. 100% Deterministic canonical k=0..top_k-1 gather-reduce directly into BF16 output!
     {
-      int64_t max_elems = static_cast<int64_t>(max_pairs) * H;
-      moe_weighted_scatter_add_kernel<<<static_cast<int>((max_elems + 255) / 256), 256, 0, stream>>>(
-          down_out, sorted_tok, sorted_w, offsets + E_local, out_f32, H);
-      int64_t out_elems = static_cast<int64_t>(M) * H;
-      finalize_splitk_f32_to_bf16_kernel<<<static_cast<int>((out_elems + 255) / 256), 256, 0, stream>>>(
-          out_f32, nullptr, out_slice, M, H);
+      const int64_t out_elems = static_cast<int64_t>(M) * H;
+      moe_deterministic_gather_reduce_kernel<<<static_cast<int>((out_elems + 255) / 256), 256, 0, stream>>>(
+          down_out, pair_to_sorted, w_slice, out_slice, M, top_k, H);
     }
     auto st = cuda_status(cudaGetLastError(), "marlin_moe_prefill_grouped_chunk");
     if (!st) return st;

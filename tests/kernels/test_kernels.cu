@@ -1313,6 +1313,35 @@ void test_vit_kernels() {
     assert_cos("ViT Varlen FlashAttention (cu=[0,16,40], D=72)", from_bf16_vec(dout.copy_to()), ref, 0.9999);
   }
 
+  // 6a-2. Tiled cuBLAS Tensor Core Varlen FlashAttention (L>64: cu=[0,144,464] & single L=576) vs scalar!
+  {
+    const int H = 16, Dh = 72;
+    const float scale = 1.0f / std::sqrt(float(Dh));
+    for (const std::vector<int32_t>& cu : std::vector<std::vector<int32_t>>{{0, 144, 464}, {0, 576}}) {
+      const int P = cu.back();
+      int32_t max_l = 0;
+      for (size_t s = 0; s + 1 < cu.size(); ++s) max_l = std::max(max_l, cu[s + 1] - cu[s]);
+      auto q = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1121 + P, 0.3f));
+      auto k = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1122 + P, 0.3f));
+      auto v = to_bf16_vec(rand_vec(size_t(P) * H * Dh, 1123 + P, 0.3f));
+      DevBuf<uint16_t> dq(q.size()), dk(k.size()), dv(v.size()), dout_tc(q.size()), dout_sc(q.size());
+      DevBuf<int32_t> dcu(cu.size());
+      dq.copy_from(q); dk.copy_from(k); dv.copy_from(v); dcu.copy_from(cu);
+      auto vq = TensorView::make_contiguous(dq.ptr, {P, H, Dh}, DType::BF16);
+      auto vk = TensorView::make_contiguous(dk.ptr, {P, H, Dh}, DType::BF16);
+      auto vv = TensorView::make_contiguous(dv.ptr, {P, H, Dh}, DType::BF16);
+      auto vcu = TensorView::make_contiguous(dcu.ptr, {static_cast<int64_t>(cu.size())}, DType::INT32);
+      auto vo_tc = TensorView::make_contiguous(dout_tc.ptr, {P, H, Dh}, DType::BF16);
+      auto vo_sc = TensorView::make_contiguous(dout_sc.ptr, {P, H, Dh}, DType::BF16);
+      CHECK_OK(kernels::vit::vit_varlen_flash_attn_bf16(vq, vk, vv, vcu, max_l, vo_tc, scale, true, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::vit::vit_varlen_flash_attn_bf16(vq, vk, vv, vcu, max_l, vo_sc, scale, true, nullptr, 0, cs));
+      CHECK_OK(strm.synchronize());
+      char label[80];
+      std::snprintf(label, sizeof(label), "ViT TensorCore cuBLAS Attn vs Scalar (P=%d)", P);
+      assert_cos(label, from_bf16_vec(dout_tc.copy_to()), from_bf16_vec(dout_sc.copy_to()), 0.9999);
+    }
+  }
+
   // 6b. Bilinear PosEmbed + Axial 2D RoPE + Pre-Shuffle Spatial Merger (grid=[1,4,4], P=16 -> 4 tokens!)
   {
     const int P = 16, D = 1152, H = 16, Dh = 72;

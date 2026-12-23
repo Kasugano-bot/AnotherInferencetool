@@ -443,6 +443,16 @@ struct VisionStreamer::Impl {
       const float softmax_scale = 1.0f / std::sqrt(static_cast<float>(Dh));
       const int64_t hidden_numel = static_cast<int64_t>(num_patches) * static_cast<int64_t>(D);
 
+      // Reserve remaining free DeviceArena space (up to 192 MiB) for tiled Tensor Core ViT attention!
+      // Reclaimed automatically when `blocks_scope` exits before Spatial Merger.
+      const size_t used_now = arena.checkpoint().offset;
+      const size_t rem_arena = (arena.capacity_bytes() > used_now + 4096ULL)
+                                   ? ((arena.capacity_bytes() - used_now - 4096ULL) & ~255ULL)
+                                   : 0ULL;
+      const size_t attn_ws_bytes = std::min<size_t>(rem_arena, 192ULL * 1024 * 1024);
+      void* attn_ws_ptr =
+          (attn_ws_bytes >= 2ULL * 1024 * 1024) ? arena.alloc(attn_ws_bytes, 256) : nullptr;
+
       StagedBlock staged[2];
       if (depth > 0) {
         staged[0] = stage_block_async(0, 0);
@@ -475,8 +485,8 @@ struct VisionStreamer::Impl {
         st = kernels::vit::vit_rotary_2d_bf16(d_q, d_k, d_grid, d_cos_sin, cstream);
         if (!st) return st;
         st = kernels::vit::vit_varlen_flash_attn_bf16(d_q, d_k, d_v, d_cu, sub_max_seqlen,
-                                                      d_attn_out, softmax_scale, true, nullptr,
-                                                      0, cstream);
+                                                      d_attn_out, softmax_scale, true, attn_ws_ptr,
+                                                      attn_ws_bytes, cstream);
         if (!st) return st;
         st = kernels::vit::vit_linear_bf16(d_attn_out, blk.proj_w, blk.proj_b, d_norm, true,
                                            cstream);
@@ -688,33 +698,13 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     return Status::error("VisionStreamer: failed to allocate output visual embeddings");
   }
 
-  // DP=2 zero-comm parallel split when batch has >= 2 frames/items (videos & multi-image).
+  // Balanced DP=2 zero-comm parallel split when batch has >= 2 frames/items (videos & multi-image).
+  // Uses Longest-Processing-Time (LPT) partitioning by seq_len^2 so heterogeneous multi-image
+  // turns (e.g. small icon + 1080p screenshot) NEVER strand one GPU idle at 0%!
   const int32_t num_seqs = static_cast<int32_t>(batch.cu_seqlens.size()) - 1;
   if (num_seqs >= 2 && total_items >= 1) {
-    const int32_t split_seq = num_seqs / 2;
-    const int32_t split_patch = batch.cu_seqlens[static_cast<size_t>(split_seq)];
-    const int32_t n_patches[2] = {split_patch, total_patches - split_patch};
-    const int32_t n_vis_toks[2] = {n_patches[0] / merge_area, n_patches[1] / merge_area};
-
-    std::vector<int32_t> cu_part[2];
-    cu_part[0].assign(batch.cu_seqlens.begin(), batch.cu_seqlens.begin() + split_seq + 1);
-    cu_part[1].push_back(0);
-    for (int32_t s = split_seq + 1; s <= num_seqs; ++s) {
-      cu_part[1].push_back(batch.cu_seqlens[static_cast<size_t>(s)] - split_patch);
-    }
-
-    Status st_gpu[2];
-    double h2d_gpu[2] = {0.0, 0.0};
-    const uint8_t* base_patches = static_cast<const uint8_t*>(batch.patches_bf16.data);
-    const size_t patch_stride_bytes = static_cast<size_t>(patch_dim) * 2ULL;
-
-    std::vector<uint16_t> cs_part[2];
-    cs_part[0].assign(cos_sin_all.begin(),
-                      cos_sin_all.begin() + static_cast<ptrdiff_t>(n_patches[0]) * 2 * head_dim);
-    cs_part[1].assign(cos_sin_all.begin() + static_cast<ptrdiff_t>(n_patches[0]) * 2 * head_dim,
-                      cos_sin_all.end());
-
     std::vector<int32_t> all_frame_grids;
+    all_frame_grids.reserve(static_cast<size_t>(num_seqs) * 3ULL);
     for (int32_t i = 0; i < total_items; ++i) {
       for (int32_t t = 0; t < batch.grid_thw[static_cast<size_t>(i * 3)]; ++t) {
         all_frame_grids.push_back(1);
@@ -722,65 +712,153 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
         all_frame_grids.push_back(batch.grid_thw[static_cast<size_t>(i * 3 + 2)]);
       }
     }
+
+    // LPT greedy bin-packing over O(L^2) attention work
+    std::vector<int32_t> order(static_cast<size_t>(num_seqs));
+    for (int32_t s = 0; s < num_seqs; ++s) order[static_cast<size_t>(s)] = s;
+    std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
+      const int32_t la = batch.cu_seqlens[static_cast<size_t>(a + 1)] -
+                         batch.cu_seqlens[static_cast<size_t>(a)];
+      const int32_t lb = batch.cu_seqlens[static_cast<size_t>(b + 1)] -
+                         batch.cu_seqlens[static_cast<size_t>(b)];
+      return la > lb;
+    });
+
+    std::vector<int32_t> gpu_seqs[2];
+    uint64_t gpu_work[2] = {0, 0};
+    for (int32_t s : order) {
+      const uint64_t len = static_cast<uint64_t>(batch.cu_seqlens[static_cast<size_t>(s + 1)] -
+                                                 batch.cu_seqlens[static_cast<size_t>(s)]);
+      const uint64_t w = len * len;
+      const int target_g = (gpu_work[0] <= gpu_work[1]) ? 0 : 1;
+      gpu_seqs[target_g].push_back(s);
+      gpu_work[target_g] += w;
+    }
+    for (int g = 0; g < 2; ++g) {
+      std::sort(gpu_seqs[g].begin(), gpu_seqs[g].end());
+    }
+
+    const uint8_t* base_patches = static_cast<const uint8_t*>(batch.patches_bf16.data);
+    const size_t patch_stride_bytes = static_cast<size_t>(patch_dim) * 2ULL;
+    const size_t cs_stride_elems = 2ULL * static_cast<size_t>(head_dim);
+
+    std::vector<uint8_t> packed_patches[2];
+    std::vector<uint16_t> cs_part[2];
     std::vector<int32_t> grid_part[2];
-    grid_part[0].assign(all_frame_grids.begin(),
-                        all_frame_grids.begin() + static_cast<ptrdiff_t>(split_seq * 3));
-    grid_part[1].assign(all_frame_grids.begin() + static_cast<ptrdiff_t>(split_seq * 3),
-                        all_frame_grids.end());
+    std::vector<int32_t> cu_part[2];
+    int32_t n_patches[2] = {0, 0};
+    int32_t n_vis_toks[2] = {0, 0};
+    int32_t max_seq_g[2] = {0, 0};
 
+    for (int g = 0; g < 2; ++g) {
+      cu_part[g].push_back(0);
+      for (int32_t s : gpu_seqs[g]) {
+        const int32_t p0 = batch.cu_seqlens[static_cast<size_t>(s)];
+        const int32_t p1 = batch.cu_seqlens[static_cast<size_t>(s + 1)];
+        const int32_t len = p1 - p0;
+        n_patches[g] += len;
+        if (len > max_seq_g[g]) max_seq_g[g] = len;
+        cu_part[g].push_back(n_patches[g]);
+      }
+      n_vis_toks[g] = n_patches[g] / merge_area;
+      packed_patches[g].resize(static_cast<size_t>(n_patches[g]) * patch_stride_bytes);
+      cs_part[g].resize(static_cast<size_t>(n_patches[g]) * cs_stride_elems);
+      grid_part[g].reserve(gpu_seqs[g].size() * 3ULL);
+      size_t p_cur = 0;
+      for (int32_t s : gpu_seqs[g]) {
+        const int32_t p0 = batch.cu_seqlens[static_cast<size_t>(s)];
+        const int32_t p1 = batch.cu_seqlens[static_cast<size_t>(s + 1)];
+        const size_t len = static_cast<size_t>(p1 - p0);
+        std::memcpy(packed_patches[g].data() + p_cur * patch_stride_bytes,
+                    base_patches + static_cast<size_t>(p0) * patch_stride_bytes,
+                    len * patch_stride_bytes);
+        std::memcpy(cs_part[g].data() + p_cur * cs_stride_elems,
+                    cos_sin_all.data() + static_cast<size_t>(p0) * cs_stride_elems,
+                    len * cs_stride_elems * sizeof(uint16_t));
+        grid_part[g].push_back(all_frame_grids[static_cast<size_t>(s * 3)]);
+        grid_part[g].push_back(all_frame_grids[static_cast<size_t>(s * 3 + 1)]);
+        grid_part[g].push_back(all_frame_grids[static_cast<size_t>(s * 3 + 2)]);
+        p_cur += len;
+      }
+    }
+
+    Status st_gpu[2];
+    double h2d_gpu[2] = {0.0, 0.0};
     void* dst0 = out_llm_embeddings_gpu0.data;
-    void* dst1 = static_cast<uint8_t*>(out_llm_embeddings_gpu1.data) +
-                 static_cast<size_t>(n_vis_toks[0]) * static_cast<size_t>(vcfg.out_hidden_size) * 2;
+    void* dst1 = out_llm_embeddings_gpu1.data;
 
-    const MemorySpace patch_space =
-        (batch.patches_bf16.mem_space == MemorySpace::PinnedHost) ? MemorySpace::PinnedHost
-                                                                  : MemorySpace::Host;
     std::thread t0_worker([&]() {
-      st_gpu[0] = impl_->run_vit_slice_on_gpu(0, base_patches, patch_space, n_patches[0],
-                                              grid_part[0], cu_part[0], batch.max_seqlen,
-                                              cs_part[0], *gpu_arenas[0], *streams[0], dst0,
-                                              h2d_gpu[0]);
+      if (n_patches[0] > 0) {
+        st_gpu[0] = impl_->run_vit_slice_on_gpu(0, packed_patches[0].data(), MemorySpace::Host,
+                                                n_patches[0], grid_part[0], cu_part[0],
+                                                max_seq_g[0], cs_part[0], *gpu_arenas[0],
+                                                *streams[0], dst0, h2d_gpu[0]);
+      }
     });
     std::thread t1_worker([&]() {
-      st_gpu[1] = impl_->run_vit_slice_on_gpu(
-          1, base_patches + static_cast<size_t>(n_patches[0]) * patch_stride_bytes, patch_space,
-          n_patches[1], grid_part[1], cu_part[1], batch.max_seqlen, cs_part[1], *gpu_arenas[1],
-          *streams[1], dst1, h2d_gpu[1]);
+      if (n_patches[1] > 0) {
+        st_gpu[1] = impl_->run_vit_slice_on_gpu(1, packed_patches[1].data(), MemorySpace::Host,
+                                                n_patches[1], grid_part[1], cu_part[1],
+                                                max_seq_g[1], cs_part[1], *gpu_arenas[1],
+                                                *streams[1], dst1, h2d_gpu[1]);
+      }
     });
     t0_worker.join();
     t1_worker.join();
     if (!st_gpu[0]) return st_gpu[0];
     if (!st_gpu[1]) return st_gpu[1];
 
-    const size_t bytes0 =
-        static_cast<size_t>(n_vis_toks[0]) * static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
-    const size_t bytes1 =
-        static_cast<size_t>(n_vis_toks[1]) * static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
-    std::vector<uint8_t> bounce(bytes0 + bytes1);
+    const size_t tok_bytes = static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
+    const size_t bytes0 = static_cast<size_t>(n_vis_toks[0]) * tok_bytes;
+    const size_t bytes1 = static_cast<size_t>(n_vis_toks[1]) * tok_bytes;
+    std::vector<uint8_t> part_out[2];
+    part_out[0].resize(bytes0);
+    part_out[1].resize(bytes1);
+
+    if (bytes0 > 0) {
+      cuda_set_device(streams[0]->device_id());
+      Status mst = cuda_memcpy_async(part_out[0].data(), dst0, bytes0, MemorySpace::Host,
+                                     MemorySpace::Device, streams[0]->native_handle());
+      if (!mst) return mst;
+      mst = streams[0]->synchronize();
+      if (!mst) return mst;
+    }
+    if (bytes1 > 0) {
+      cuda_set_device(streams[1]->device_id());
+      Status mst = cuda_memcpy_async(part_out[1].data(), dst1, bytes1, MemorySpace::Host,
+                                     MemorySpace::Device, streams[1]->native_handle());
+      if (!mst) return mst;
+      mst = streams[1]->synchronize();
+      if (!mst) return mst;
+    }
+
+    // Scatter GPU 0 & GPU 1 outputs back into exact original reading order
+    std::vector<uint8_t> ordered_out(static_cast<size_t>(batch.total_llm_visual_tokens) * tok_bytes);
+    for (int g = 0; g < 2; ++g) {
+      size_t local_tok_off = 0;
+      for (int32_t s : gpu_seqs[g]) {
+        const size_t orig_tok_off =
+            static_cast<size_t>(batch.cu_seqlens[static_cast<size_t>(s)] / merge_area);
+        const size_t seq_toks =
+            static_cast<size_t>((batch.cu_seqlens[static_cast<size_t>(s + 1)] -
+                                 batch.cu_seqlens[static_cast<size_t>(s)]) /
+                                merge_area);
+        std::memcpy(ordered_out.data() + orig_tok_off * tok_bytes,
+                    part_out[g].data() + local_tok_off * tok_bytes, seq_toks * tok_bytes);
+        local_tok_off += seq_toks;
+      }
+    }
+
     cuda_set_device(streams[0]->device_id());
-    Status mst = cuda_memcpy_async(bounce.data(), dst0, bytes0, MemorySpace::Host,
-                                   MemorySpace::Device, streams[0]->native_handle());
+    Status mst = cuda_memcpy_async(out_llm_embeddings_gpu0.data, ordered_out.data(),
+                                   ordered_out.size(), MemorySpace::Device, MemorySpace::Host,
+                                   streams[0]->native_handle());
     if (!mst) return mst;
     mst = streams[0]->synchronize();
     if (!mst) return mst;
 
     cuda_set_device(streams[1]->device_id());
-    mst = cuda_memcpy_async(bounce.data() + bytes0, dst1, bytes1, MemorySpace::Host,
-                            MemorySpace::Device, streams[1]->native_handle());
-    if (!mst) return mst;
-    mst = streams[1]->synchronize();
-    if (!mst) return mst;
-
-    cuda_set_device(streams[0]->device_id());
-    mst = cuda_memcpy_async(static_cast<uint8_t*>(out_llm_embeddings_gpu0.data) + bytes0,
-                            bounce.data() + bytes0, bytes1, MemorySpace::Device, MemorySpace::Host,
-                            streams[0]->native_handle());
-    if (!mst) return mst;
-    mst = streams[0]->synchronize();
-    if (!mst) return mst;
-
-    cuda_set_device(streams[1]->device_id());
-    mst = cuda_memcpy_async(out_llm_embeddings_gpu1.data, bounce.data(), bytes0,
+    mst = cuda_memcpy_async(out_llm_embeddings_gpu1.data, ordered_out.data(), ordered_out.size(),
                             MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
     if (!mst) return mst;
     mst = streams[1]->synchronize();

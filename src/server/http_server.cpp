@@ -35,6 +35,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -622,14 +623,71 @@ struct ServerContext {
   std::string webui_dir;
 
   std::mutex preproc_mu;
+  // Per-item CPU Vision Preprocessing LRU Cache (max 64 items / 256 MiB):
+  // Multi-turn screenshot chats skip redundant JPEG/PNG/FFmpeg decode + resize + patchify completely!
+  struct PreprocCacheKey {
+    uint64_t h1 = 0;
+    uint64_t h2 = 0;
+    uint64_t byte_len = 0;
+    uint8_t kind = 0;
+    uint32_t fps_bits = 0;
+    int32_t max_frames = 0;
+    bool operator==(const PreprocCacheKey& o) const {
+      return h1 == o.h1 && h2 == o.h2 && byte_len == o.byte_len && kind == o.kind &&
+             fps_bits == o.fps_bits && max_frames == o.max_frames;
+    }
+  };
+  struct PreprocCacheKeyHash {
+    size_t operator()(const PreprocCacheKey& k) const {
+      return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9e3779b97f4a7c15ULL) ^ k.byte_len);
+    }
+  };
+  struct PreprocCacheEntry {
+    PreprocCacheKey key;
+    std::array<int32_t, 3> grid_thw = {0, 0, 0};
+    std::vector<double> video_pair_timestamps;
+    std::vector<uint16_t> patches_bf16;
+  };
+  std::list<PreprocCacheEntry> preproc_lru;
+  std::unordered_map<PreprocCacheKey, std::list<PreprocCacheEntry>::iterator, PreprocCacheKeyHash>
+      preproc_map;
+  size_t preproc_cache_bytes = 0;
+  static constexpr size_t kMaxPreprocCacheEntries = 64;
+  static constexpr size_t kMaxPreprocCacheBytes = 256ULL * 1024 * 1024;
+
+  static PreprocCacheKey make_preproc_key(const host::MediaInput& mi) {
+    PreprocCacheKey k{};
+    k.byte_len = mi.raw_bytes.size();
+    k.kind = static_cast<uint8_t>(mi.kind);
+    std::memcpy(&k.fps_bits, &mi.video_fps, sizeof(uint32_t));
+    k.max_frames = mi.max_frames;
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x9e3779b97f4a7c15ULL;
+    const uint8_t* p = mi.raw_bytes.data();
+    const size_t n = mi.raw_bytes.size();
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+      uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      h1 = (h1 ^ w) * 1099511628211ULL;
+      h2 = ((h2 << 7) | (h2 >> 57)) ^ (w * 0xbf58476d1ce4e5b9ULL);
+    }
+    for (; i < n; ++i) {
+      h1 = (h1 ^ p[i]) * 1099511628211ULL;
+      h2 = (h2 * 31ULL) ^ p[i];
+    }
+    k.h1 = h1;
+    k.h2 = h2;
+    return k;
+  }
+
   std::mutex bench_mu;
   std::unordered_map<std::string, BenchmarkResult> benchmarks;
   std::string active_bench_id;
   std::atomic<uint64_t> req_seq{1};
   std::atomic<int32_t> active_bench_jobs{0};
 
-  // Shared single-pass multimodal preprocessing on HTTP worker thread (fills greq.precomputed_*
-  // AND exact video midpoint timestamps so scheduler_loop never re-decodes images/videos!).
+  // Shared single-pass multimodal preprocessing on HTTP worker thread with per-item LRU cache!
   Status preprocess_media_once(runtime::GenerationRequest& greq,
                                host::VisionExpansionInfo& vexp) {
     vexp = host::VisionExpansionInfo{};
@@ -639,49 +697,102 @@ struct ServerContext {
       return Status::error("Multimodal vision input is disabled on this server (--no-vision)");
     }
 
-    host::PreparedVisionBatch vbatch;
-    Status vst;
-    {
-      std::lock_guard<std::mutex> lock(preproc_mu);
-      vst = vision_preproc.preprocess(greq.media_inputs, vbatch);
-      if (vst.is_ok() && !vbatch.patches_bf16.empty()) {
-        const size_t n_u16 = vbatch.patches_bf16.nbytes() / sizeof(uint16_t);
-        greq.precomputed_patches_bf16.resize(n_u16);
-        std::memcpy(greq.precomputed_patches_bf16.data(), vbatch.patches_bf16.data,
-                    vbatch.patches_bf16.nbytes());
-        greq.precomputed_grid_thw = vbatch.grid_thw;
-        greq.precomputed_cu_seqlens = vbatch.cu_seqlens;
-        greq.precomputed_max_seqlen = vbatch.max_seqlen;
-        greq.precomputed_total_vis_tokens = vbatch.total_llm_visual_tokens;
-        greq.precomputed_preproc_ms = vbatch.decode_preproc_ms;
-      }
-    }
-    if (!vst) return vst;
+    const int32_t merge_area = vexp.spatial_merge_size * vexp.spatial_merge_size;
+    const auto t0 = std::chrono::steady_clock::now();
 
-    size_t vid_idx = 0;
-    for (size_t i = 0; i < greq.media_inputs.size() && i * 3 + 2 < vbatch.grid_thw.size(); ++i) {
-      const std::array<int32_t, 3> g = {vbatch.grid_thw[i * 3], vbatch.grid_thw[i * 3 + 1],
-                                        vbatch.grid_thw[i * 3 + 2]};
-      const bool is_vid = (greq.media_inputs[i].kind == host::MediaInput::Kind::VideoBytes ||
-                           greq.media_inputs[i].kind == host::MediaInput::Kind::VideoFile);
+    greq.precomputed_patches_bf16.clear();
+    greq.precomputed_grid_thw.clear();
+    greq.precomputed_cu_seqlens.clear();
+    greq.precomputed_cu_seqlens.push_back(0);
+    greq.precomputed_max_seqlen = 0;
+    greq.precomputed_total_vis_tokens = 0;
+
+    int32_t running_patches = 0;
+    for (const auto& item : greq.media_inputs) {
+      const bool is_vid = (item.kind == host::MediaInput::Kind::VideoBytes ||
+                           item.kind == host::MediaInput::Kind::VideoFile);
+      const PreprocCacheKey key = make_preproc_key(item);
+
+      std::array<int32_t, 3> g = {0, 0, 0};
+      std::vector<double> pair_ts;
+      std::vector<uint16_t> patches;
+      bool hit = false;
+
+      {
+        std::lock_guard<std::mutex> lock(preproc_mu);
+        if (!item.raw_bytes.empty()) {
+          auto it = preproc_map.find(key);
+          if (it != preproc_map.end()) {
+            preproc_lru.splice(preproc_lru.begin(), preproc_lru, it->second);
+            g = it->second->grid_thw;
+            pair_ts = it->second->video_pair_timestamps;
+            patches = it->second->patches_bf16;
+            hit = true;
+          }
+        }
+        if (!hit) {
+          host::PreparedVisionBatch one;
+          Status vst = vision_preproc.preprocess({item}, one);
+          if (!vst) return vst;
+          if (one.grid_thw.size() >= 3) {
+            g = {one.grid_thw[0], one.grid_thw[1], one.grid_thw[2]};
+          }
+          if (!one.video_pair_timestamps.empty()) {
+            pair_ts = one.video_pair_timestamps[0];
+          }
+          if (!one.patches_bf16.empty()) {
+            const size_t n_u16 = one.patches_bf16.nbytes() / sizeof(uint16_t);
+            patches.resize(n_u16);
+            std::memcpy(patches.data(), one.patches_bf16.data, one.patches_bf16.nbytes());
+          }
+          const size_t eb = patches.size() * sizeof(uint16_t);
+          if (!item.raw_bytes.empty() && eb > 0 && eb <= kMaxPreprocCacheBytes) {
+            while ((preproc_lru.size() >= kMaxPreprocCacheEntries ||
+                    preproc_cache_bytes + eb > kMaxPreprocCacheBytes) &&
+                   !preproc_lru.empty()) {
+              const auto& bk = preproc_lru.back();
+              preproc_cache_bytes -= bk.patches_bf16.size() * sizeof(uint16_t);
+              preproc_map.erase(bk.key);
+              preproc_lru.pop_back();
+            }
+            preproc_lru.push_front(PreprocCacheEntry{key, g, pair_ts, patches});
+            preproc_map[key] = preproc_lru.begin();
+            preproc_cache_bytes += eb;
+          }
+        }
+      }
+
+      greq.precomputed_grid_thw.push_back(g[0]);
+      greq.precomputed_grid_thw.push_back(g[1]);
+      greq.precomputed_grid_thw.push_back(g[2]);
+      greq.precomputed_patches_bf16.insert(greq.precomputed_patches_bf16.end(), patches.begin(),
+                                           patches.end());
+      const int32_t frame_seqlen = g[1] * g[2];
+      for (int32_t t = 0; t < g[0]; ++t) {
+        running_patches += frame_seqlen;
+        greq.precomputed_cu_seqlens.push_back(running_patches);
+      }
+      if (frame_seqlen > greq.precomputed_max_seqlen) greq.precomputed_max_seqlen = frame_seqlen;
+      greq.precomputed_total_vis_tokens += (g[0] * g[1] * g[2]) / merge_area;
+
       if (is_vid) {
         vexp.video_grids.push_back(g);
-        if (vid_idx < vbatch.video_pair_timestamps.size() &&
-            static_cast<int32_t>(vbatch.video_pair_timestamps[vid_idx].size()) >= g[0]) {
-          vexp.video_timestamps.push_back(vbatch.video_pair_timestamps[vid_idx]);
+        if (static_cast<int32_t>(pair_ts.size()) >= g[0]) {
+          vexp.video_timestamps.push_back(std::move(pair_ts));
         } else {
           std::vector<double> ts;
-          const double fps = std::max(0.1, static_cast<double>(greq.media_inputs[i].video_fps));
+          const double fps = std::max(0.1, static_cast<double>(item.video_fps));
           for (int32_t f = 0; f < g[0]; ++f) {
             ts.push_back((static_cast<double>(2 * f) + 0.5) / fps);
           }
           vexp.video_timestamps.push_back(std::move(ts));
         }
-        ++vid_idx;
       } else {
         vexp.image_grids.push_back(g);
       }
     }
+    greq.precomputed_preproc_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return Status::ok();
   }
 
@@ -1219,6 +1330,7 @@ struct ServerContext {
     StopSequenceFilter stop_filter;
     stop_filter.init(stop_seqs);
     uint32_t completion_tokens = 0;
+    uint64_t cached_prompt_tokens = 0;
     runtime::StreamedToken last_metrics;
     std::string final_reason = "stop";
 
@@ -1247,11 +1359,17 @@ struct ServerContext {
         chunk["choices"] = std::move(choices);
 
         if (include_usage && include_usage_stream) {
+          const uint64_t prompt_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+          const uint64_t cached_toks = std::min<uint64_t>(cached_prompt_tokens, prompt_toks);
           JsonValue usage = JsonValue::object();
-          usage["prompt_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size());
+          usage["prompt_tokens"] = prompt_toks;
           usage["completion_tokens"] = static_cast<uint64_t>(completion_tokens);
-          usage["total_tokens"] =
-              static_cast<uint64_t>(greq.prompt_tokens.size() + completion_tokens);
+          usage["total_tokens"] = prompt_toks + static_cast<uint64_t>(completion_tokens);
+          JsonValue ptd = JsonValue::object();
+          ptd["cached_tokens"] = cached_toks;
+          usage["prompt_tokens_details"] = std::move(ptd);
+          usage["prompt_cache_hit_tokens"] = cached_toks;
+          usage["prompt_cache_miss_tokens"] = prompt_toks - cached_toks;
           chunk["usage"] = std::move(usage);
 
           JsonValue metrics = JsonValue::object();
@@ -1260,7 +1378,7 @@ struct ServerContext {
           metrics["decode_tps"] = last_metrics.decode_tps;
           metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
           metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;
-          metrics["prefix_cache_hit_tokens"] = last_metrics.prefix_cache_hit_tokens;
+          metrics["prefix_cache_hit_tokens"] = cached_toks;
           metrics["qsa_hot_hit_rate"] = last_metrics.qsa_hot_hit_rate;
           metrics["vit_encode_ms"] = last_metrics.vit_encode_ms;
           chunk["ait_metrics"] = metrics;
@@ -1336,6 +1454,8 @@ struct ServerContext {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         ++completion_tokens;
         last_metrics = tok;
+        cached_prompt_tokens = std::max<uint64_t>(
+            cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
         if (!emit_stream_delta(delta)) return false;
         if (stop_filter.triggered) {
@@ -1376,6 +1496,8 @@ struct ServerContext {
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         ++completion_tokens;
         last_metrics = tok;
+        cached_prompt_tokens = std::max<uint64_t>(
+            cached_prompt_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
         filtered_content += stop_filter.push(delta.content_delta);
         if (stop_filter.triggered) {
@@ -1432,10 +1554,17 @@ struct ServerContext {
       choices.push_back(std::move(c0));
       resp["choices"] = std::move(choices);
 
+      const uint64_t prompt_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+      const uint64_t cached_toks = std::min<uint64_t>(cached_prompt_tokens, prompt_toks);
       JsonValue usage = JsonValue::object();
-      usage["prompt_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size());
+      usage["prompt_tokens"] = prompt_toks;
       usage["completion_tokens"] = static_cast<uint64_t>(completion_tokens);
-      usage["total_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size() + completion_tokens);
+      usage["total_tokens"] = prompt_toks + static_cast<uint64_t>(completion_tokens);
+      JsonValue ptd = JsonValue::object();
+      ptd["cached_tokens"] = cached_toks;
+      usage["prompt_tokens_details"] = std::move(ptd);
+      usage["prompt_cache_hit_tokens"] = cached_toks;
+      usage["prompt_cache_miss_tokens"] = prompt_toks - cached_toks;
       resp["usage"] = std::move(usage);
 
       JsonValue metrics = JsonValue::object();
@@ -1444,7 +1573,7 @@ struct ServerContext {
       metrics["decode_tps"] = last_metrics.decode_tps;
       metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
       metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;
-      metrics["prefix_cache_hit_tokens"] = last_metrics.prefix_cache_hit_tokens;
+      metrics["prefix_cache_hit_tokens"] = cached_toks;
       metrics["qsa_hot_hit_rate"] = last_metrics.qsa_hot_hit_rate;
       metrics["vit_encode_ms"] = last_metrics.vit_encode_ms;
       resp["ait_metrics"] = metrics;
@@ -1827,6 +1956,7 @@ struct ServerContext {
 
     host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools_ptr);
     uint32_t completion_tokens = 0;
+    uint64_t cached_input_tokens = 0;
 
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
     auto last_write_ptr =
@@ -1843,10 +1973,15 @@ struct ServerContext {
       r["model"] = model_id;
       r["output"] = output_arr;
       if (with_usage) {
+        const uint64_t input_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+        const uint64_t cached_toks = std::min<uint64_t>(cached_input_tokens, input_toks);
         JsonValue u = JsonValue::object();
-        u["input_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size());
+        u["input_tokens"] = input_toks;
+        JsonValue itd = JsonValue::object();
+        itd["cached_tokens"] = cached_toks;
+        u["input_tokens_details"] = std::move(itd);
         u["output_tokens"] = static_cast<uint64_t>(completion_tokens);
-        u["total_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size() + completion_tokens);
+        u["total_tokens"] = input_toks + static_cast<uint64_t>(completion_tokens);
         r["usage"] = std::move(u);
       }
       return r;
@@ -2133,6 +2268,8 @@ struct ServerContext {
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         ++completion_tokens;
+        cached_input_tokens = std::max<uint64_t>(
+            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
         if (!emit_resp_delta(delta)) return false;
         if (stop_filter.triggered) return false;
@@ -2172,6 +2309,8 @@ struct ServerContext {
       std::string filtered_content;
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         ++completion_tokens;
+        cached_input_tokens = std::max<uint64_t>(
+            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
         filtered_content += stop_filter.push(delta.content_delta);
         if (stop_filter.triggered) return false;
@@ -2543,8 +2682,14 @@ struct ServerContext {
         return ok;
       };
 
-      // message_start
-      {
+      // Emit message_start lazily once prefix cache hit count is known (first token or completion)
+      uint64_t cached_input_tokens = 0;
+      bool message_started = false;
+      auto ensure_message_started = [&]() -> bool {
+        if (message_started) return true;
+        message_started = true;
+        const uint64_t input_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+        const uint64_t cached_toks = std::min<uint64_t>(cached_input_tokens, input_toks);
         JsonValue ms = JsonValue::object();
         ms["type"] = "message_start";
         JsonValue msg = JsonValue::object();
@@ -2556,12 +2701,14 @@ struct ServerContext {
         msg["stop_reason"] = JsonValue(nullptr);
         msg["stop_sequence"] = JsonValue(nullptr);
         JsonValue usage = JsonValue::object();
-        usage["input_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size());
-        usage["output_tokens"] = 0;
+        usage["input_tokens"] = input_toks;
+        usage["cache_creation_input_tokens"] = static_cast<uint64_t>(0);
+        usage["cache_read_input_tokens"] = cached_toks;
+        usage["output_tokens"] = static_cast<uint64_t>(0);
         msg["usage"] = std::move(usage);
         ms["message"] = std::move(msg);
-        if (!emit_ev("message_start", ms)) return;
-      }
+        return emit_ev("message_start", ms);
+      };
 
       int32_t next_blk_idx = 0;
       bool thinking_open = false;
@@ -2690,6 +2837,9 @@ struct ServerContext {
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         ++completion_tokens;
+        cached_input_tokens = std::max<uint64_t>(
+            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
+        if (!ensure_message_started()) return false;
         auto delta = parser.push_token(tok.token_id);
         if (!emit_anth_delta(delta)) return false;
         if (stop_filter.triggered) return false;
@@ -2708,6 +2858,7 @@ struct ServerContext {
           emit_ev("error", ev);
           return;
         }
+        if (!ensure_message_started()) return;
         auto tail = parser.finish();
         if (!stop_filter.triggered) {
           emit_anth_delta(tail);
@@ -2722,6 +2873,8 @@ struct ServerContext {
         close_block(thinking_open, thinking_blk_idx);
         close_block(text_open, text_blk_idx);
 
+        const uint64_t input_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+        const uint64_t cached_toks = std::min<uint64_t>(cached_input_tokens, input_toks);
         JsonValue md = JsonValue::object();
         md["type"] = "message_delta";
         JsonValue d = JsonValue::object();
@@ -2730,6 +2883,9 @@ struct ServerContext {
             stop_filter.triggered ? JsonValue(stop_filter.matched_stop) : JsonValue(nullptr);
         md["delta"] = std::move(d);
         JsonValue u = JsonValue::object();
+        u["input_tokens"] = input_toks;
+        u["cache_creation_input_tokens"] = static_cast<uint64_t>(0);
+        u["cache_read_input_tokens"] = cached_toks;
         u["output_tokens"] = static_cast<uint64_t>(completion_tokens);
         md["usage"] = std::move(u);
         emit_ev("message_delta", md);
@@ -2739,9 +2895,12 @@ struct ServerContext {
         emit_ev("message_stop", mstop);
       }
     } else {
+      uint64_t cached_input_tokens = 0;
       std::string filtered_content;
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         ++completion_tokens;
+        cached_input_tokens = std::max<uint64_t>(
+            cached_input_tokens, static_cast<uint64_t>(tok.prefix_cache_hit_tokens));
         auto delta = parser.push_token(tok.token_id);
         filtered_content += stop_filter.push(delta.content_delta);
         if (stop_filter.triggered) return false;
@@ -2788,6 +2947,8 @@ struct ServerContext {
         content.push_back(std::move(tu));
       }
 
+      const uint64_t input_toks = static_cast<uint64_t>(greq.prompt_tokens.size());
+      const uint64_t cached_toks = std::min<uint64_t>(cached_input_tokens, input_toks);
       JsonValue resp = JsonValue::object();
       resp["id"] = greq.request_id;
       resp["type"] = "message";
@@ -2798,7 +2959,9 @@ struct ServerContext {
       resp["stop_sequence"] =
           stop_filter.triggered ? JsonValue(stop_filter.matched_stop) : JsonValue(nullptr);
       JsonValue usage = JsonValue::object();
-      usage["input_tokens"] = static_cast<uint64_t>(greq.prompt_tokens.size());
+      usage["input_tokens"] = input_toks;
+      usage["cache_creation_input_tokens"] = static_cast<uint64_t>(0);
+      usage["cache_read_input_tokens"] = cached_toks;
       usage["output_tokens"] = static_cast<uint64_t>(completion_tokens);
       resp["usage"] = std::move(usage);
 

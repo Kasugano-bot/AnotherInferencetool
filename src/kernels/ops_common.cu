@@ -2048,7 +2048,7 @@ __global__ void sample_tokens_kernel(
     }
     float gsum = block_reduce_sum<256>(lsum);
     if (threadIdx.x == 0) {
-      float u = splitmix64_uniform01(seed ^ (static_cast<uint64_t>(b) * 0x9e3779b97f4a7c15ULL)) * gsum;
+      float u = splitmix64_uniform01(seed + static_cast<uint64_t>(b) * 0x9e3779b97f4a7c15ULL) * gsum;
       float cdf = 0.0f;
       int32_t chosen = vocab_size - 1;
       for (int32_t v = 0; v < vocab_size; ++v) {
@@ -2120,7 +2120,7 @@ __global__ void sample_tokens_kernel(
     }
     float keep_sum = 0.0f;
     for (int32_t k = 0; k < keep; ++k) keep_sum += s_tk_val[k];
-    float u = splitmix64_uniform01(seed ^ (static_cast<uint64_t>(b) * 0x9e3779b97f4a7c15ULL)) * keep_sum;
+    float u = splitmix64_uniform01(seed + static_cast<uint64_t>(b) * 0x9e3779b97f4a7c15ULL) * keep_sum;
     float run = 0.0f;
     int32_t chosen = s_tk_idx[0];
     for (int32_t k = 0; k < keep; ++k) {
