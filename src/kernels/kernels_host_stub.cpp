@@ -74,15 +74,36 @@ Status quant_bf16_to_fp8_e4m3(const TensorView&, TensorView&, TensorView&, int32
 Status quant_bf16_to_fp4_qat(const TensorView&, TensorView&, TensorView&, int32_t, void*) {
   return Status::error("CUDA disabled");
 }
+bool resolve_uva_device_ptr(int, const void*, const void** out_dev_ptr) {
+  if (out_dev_ptr) *out_dev_ptr = nullptr;
+  return false;
+}
+Status gather_embed_from_uva_bf16(const int32_t*, const void*, int32_t, int32_t,
+                                  TensorView&, void*) {
+  return Status::error("CUDA disabled");
+}
 Status apply_sampling_penalties(TensorView&, const int32_t*, const int32_t*, int32_t,
                                 float, float, float, void*) {
+  return Status::error("CUDA disabled");
+}
+Status apply_sampling_penalties_device_ctrl(TensorView&, const int32_t*, const int32_t*,
+                                            const DevicePenaltyCtrl*, int32_t, void*) {
   return Status::error("CUDA disabled");
 }
 Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
+Status sample_token_device_ctrl(const TensorView&, const DeviceSamplingCtrl*, int32_t*,
+                                int32_t*, float*, int32_t*, void*) {
+  return Status::error("CUDA disabled");
+}
 Status mtp_verify_tokens(const TensorView&, const TensorView&, const SamplingParams&,
                          TensorView&, TensorView&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status mtp_verify_tokens_rejection(const TensorView&, const TensorView&, const int32_t*,
+                                   const float*, const int32_t*, const SamplingParams&,
+                                   TensorView&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
 }  // namespace ops
