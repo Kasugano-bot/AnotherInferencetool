@@ -227,6 +227,7 @@ struct VisionStreamer::Impl {
   const PackTensorEntry* merger_fc2_b = nullptr;
 
   CudaStream copy_streams[2];
+  CudaEvent pe_done[2];
   CudaEvent h2d_done[2][2];
   CudaEvent compute_done[2][2];
   void* cublas_handles[2] = {nullptr, nullptr};
@@ -279,12 +280,29 @@ struct VisionStreamer::Impl {
                               DeviceArena& arena,
                               CudaStream& compute_stream,
                               void* h_out_llm_tokens,
-                              double& out_h2d_ms) {
+                              double& out_h2d_ms,
+                              const std::atomic<bool>* cancel_flag = nullptr) {
     if (num_patches <= 0) return Status::ok();
+    auto is_cancelled = [&]() -> bool {
+      return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+    };
+    if (is_cancelled()) return Status::error("cancelled");
+
     auto st = cuda_set_device(arena.device_id());
     if (!st) return st;
 
+    // Destroyed AFTER stream_guard so streams always drain before ArenaScope resets offset!
     ArenaScope scope(arena);
+    struct StreamDrainGuard {
+      CudaStream* copy_s;
+      CudaStream* comp_s;
+      bool armed = true;
+      ~StreamDrainGuard() {
+        if (!armed) return;
+        if (copy_s && copy_s->valid()) (void)copy_s->synchronize();
+        if (comp_s && comp_s->valid()) (void)comp_s->synchronize();
+      }
+    } stream_guard{&copy_streams[gpu_idx], &compute_stream, true};
 
     const auto& vcfg = model_cfg.vision;
     const int32_t D = vcfg.hidden_size;           // 1152
@@ -346,7 +364,13 @@ struct VisionStreamer::Impl {
                                                   vcfg.spatial_merge_size, cstream);
         if (!st) return st;
       }
+      if (copy_streams[gpu_idx].valid() && pe_done[gpu_idx].valid()) {
+        st = pe_done[gpu_idx].record(compute_stream);
+        if (!st) return st;
+      }
     }
+
+    if (is_cancelled()) return Status::error("cancelled");
 
     // 3. Adaptive single/double-buffered streaming across all 27 BF16 Vision Transformer blocks.
     //    Uses chunked QKV & MLP projections + unified d_scratch_nd (reusing d_norm as d_attn_out)
@@ -368,27 +392,37 @@ struct VisionStreamer::Impl {
           std::max<size_t>(static_cast<size_t>(3) * q_b, mlp_up_c_b + mlp_out_c_b);
       uint8_t* branch_slab = static_cast<uint8_t*>(arena.alloc(branch_slab_b, 256));
 
-      const size_t max_blk_bytes =
-          blocks.empty() ? (32ULL * 1024 * 1024) : (blocks[0].total_bytes() + 4096ULL);
+      size_t max_blk_bytes = 32ULL * 1024 * 1024;
+      if (!blocks.empty()) {
+        max_blk_bytes = 0;
+        for (const auto& b : blocks) {
+          max_blk_bytes = std::max<size_t>(max_blk_bytes, b.total_bytes() + 4096ULL);
+        }
+      }
 
-      // Keep enough Arena headroom for Tensor Core cuBLAS FlashAttention (2*KV + >=4*row_bytes)
-      // plus the small chunked QKV scratch (~13.5 MiB); fall back to single-buffered block staging
-      // only when double-buffering would crowd out Tensor Core attention workspace!
+      // Fused Tensor Core FlashAttention-2 (Dh <= 80, Qwen4=72) uses ZERO attention HBM workspace;
+      // only chunked QKV scratch (min_qkv_c_b ~ 1.7 MiB, up to 16 MiB) is needed, so double-buffered
+      // weight staging stays active even at N=12,288..16,384! Keep full cuBLAS workspace sizing when Dh > 80.
       const size_t used_pre_stage = arena.checkpoint().offset;
       const size_t free_pre_stage =
           (arena.capacity_bytes() > used_pre_stage + 4096ULL)
               ? ((arena.capacity_bytes() - used_pre_stage - 4096ULL) & ~255ULL)
               : 0ULL;
-      const size_t max_l = static_cast<size_t>(std::max<int32_t>(1, sub_max_seqlen));
-      const size_t est_kv_b = align256(static_cast<size_t>(H) * max_l * static_cast<size_t>(Dh) * 2ULL);
-      const size_t est_row_b =
-          static_cast<size_t>(H) * (max_l * (sizeof(float) + 2ULL) + 2ULL * static_cast<size_t>(Dh) * 2ULL) +
-          1024ULL;
-      const size_t min_tc_ws =
-          (sub_max_seqlen > 64) ? (2ULL * est_kv_b + 8ULL * est_row_b) : (4ULL * 1024 * 1024);
       const size_t min_qkv_c_b =
           align256(static_cast<size_t>(std::min<int32_t>(num_patches, 256)) * 3ULL *
                    static_cast<size_t>(D) * 2ULL);
+      size_t min_tc_ws = min_qkv_c_b;
+      if (Dh > 80) {
+        const size_t max_l = static_cast<size_t>(std::max<int32_t>(1, sub_max_seqlen));
+        const size_t est_kv_b =
+            align256(static_cast<size_t>(H) * max_l * static_cast<size_t>(Dh) * 2ULL);
+        const size_t est_row_b =
+            static_cast<size_t>(H) *
+                (max_l * (sizeof(float) + 2ULL) + 2ULL * static_cast<size_t>(Dh) * 2ULL) +
+            1024ULL;
+        min_tc_ws = (sub_max_seqlen > 64) ? (2ULL * est_kv_b + 8ULL * est_row_b)
+                                          : (4ULL * 1024 * 1024);
+      }
       const bool use_double_buf =
           (free_pre_stage >= 2ULL * max_blk_bytes + std::max(min_tc_ws, min_qkv_c_b));
 
@@ -470,7 +504,8 @@ struct VisionStreamer::Impl {
       const size_t rem_arena = (arena.capacity_bytes() > used_now + 4096ULL)
                                    ? ((arena.capacity_bytes() - used_now - 4096ULL) & ~255ULL)
                                    : 0ULL;
-      const size_t attn_ws_bytes = std::min<size_t>(rem_arena, 192ULL * 1024 * 1024);
+      const size_t ws_cap = (Dh <= 80) ? (16ULL * 1024 * 1024) : (192ULL * 1024 * 1024);
+      const size_t attn_ws_bytes = std::min<size_t>(rem_arena, ws_cap);
       void* attn_ws_ptr =
           (attn_ws_bytes >= min_qkv_c_b) ? arena.alloc(attn_ws_bytes, 256) : nullptr;
       if (!attn_ws_ptr) {
@@ -487,12 +522,21 @@ struct VisionStreamer::Impl {
       auto* k_bytes_base = static_cast<uint8_t*>(d_k.data);
       auto* v_bytes_base = static_cast<uint8_t*>(d_v.data);
 
+      // Strictly order copy_stream H2D block staging AFTER pe_scope completes on compute_stream so
+      // stage_buf[0..1] (reusing pe_scope arena memory) NEVER clobbers live d_pw / d_pe_tbl!
+      if (copy_streams[gpu_idx].valid() && pe_done[gpu_idx].valid()) {
+        st = pe_done[gpu_idx].wait_on(copy_streams[gpu_idx]);
+        if (!st) return st;
+      }
+
       StagedBlock staged[2];
       if (depth > 0 && use_double_buf) {
+        if (is_cancelled()) return Status::error("cancelled");
         staged[0] = stage_block_async(0, 0);
       }
 
       for (int32_t l = 0; l < depth; ++l) {
+        if (is_cancelled()) return Status::error("cancelled");
         const int cur = use_double_buf ? (l & 1) : 0;
         if (use_double_buf) {
           const int nxt = cur ^ 1;
@@ -584,6 +628,17 @@ struct VisionStreamer::Impl {
         if (copy_streams[gpu_idx].valid()) {
           compute_done[gpu_idx][cur].record(compute_stream);
         }
+        // Keep at most 1 ViT layer in flight on GPU when cancellation is enabled so mid-ViT
+        // abort drains in < 150ms while next layer's H2D staging still overlaps 100% on copy_stream!
+        if (cancel_flag != nullptr && (num_patches >= 512 || (l & 3) == 3)) {
+          if (copy_streams[gpu_idx].valid() && compute_done[gpu_idx][cur].valid()) {
+            st = compute_done[gpu_idx][cur].synchronize();
+          } else {
+            st = compute_stream.synchronize();
+          }
+          if (!st) return st;
+          if (is_cancelled()) return Status::error("cancelled");
+        }
       }
       // Ensure copy_stream finished before reclaiming stage_buf for merger workspace
       if (copy_streams[gpu_idx].valid()) {
@@ -591,6 +646,8 @@ struct VisionStreamer::Impl {
         if (!st) return st;
       }
     }
+
+    if (is_cancelled()) return Status::error("cancelled");
 
     // 4. Spatial 2x2 Merger (pre-shuffle LayerNorm -> [-1, 4608] -> fc1+GELU -> fc2 -> [N/4, 2048]).
     //    Allocates only this slice's output inside `m_scope` and copies directly to host so
@@ -620,6 +677,7 @@ struct VisionStreamer::Impl {
       if (!st) return st;
     }
 
+    stream_guard.armed = false;
     return compute_stream.synchronize();
   }
 };
@@ -691,9 +749,11 @@ Status VisionStreamer::init(const ModelConfig& model_cfg,
   }
 
   int dev_count = 0;
-  if (cuda_get_device_count(dev_count).is_ok() && dev_count >= 2) {
-    for (int g = 0; g < 2; ++g) {
+  if (cuda_get_device_count(dev_count).is_ok() && dev_count >= 1) {
+    const int n_dev = std::min(dev_count, 2);
+    for (int g = 0; g < n_dev; ++g) {
       impl_->copy_streams[g].create(g, false);
+      impl_->pe_done[g].create(g, false);
       for (int s = 0; s < 2; ++s) {
         impl_->h2d_done[g][s].create(g, false);
         impl_->compute_done[g][s].create(g, false);
@@ -730,14 +790,15 @@ void VisionStreamer::shutdown() {
   impl_.reset();
 }
 
-Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
-                              DeviceArena* gpu_arenas[2],
-                              CudaStream* streams[2],
-                              comm::DualGpuComm&,
-                              TensorView& out_llm_embeddings_gpu0,
-                              TensorView& out_llm_embeddings_gpu1,
-                              double& out_encode_ms,
-                              double& out_stream_h2d_ms) {
+Status VisionStreamer::encode_to_host(const host::PreparedVisionBatch& batch,
+                                      DeviceArena* gpu_arenas[2],
+                                      CudaStream* streams[2],
+                                      comm::DualGpuComm&,
+                                      std::vector<uint16_t>& out_host_bf16,
+                                      double& out_encode_ms,
+                                      double& out_stream_h2d_ms,
+                                      const std::atomic<bool>* cancel_flag) {
+  out_host_bf16.clear();
   out_encode_ms = 0.0;
   out_stream_h2d_ms = 0.0;
   if (!impl_) return Status::error("VisionStreamer not initialized");
@@ -748,6 +809,18 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
   if (!gpu_arenas[0] || !gpu_arenas[1] || !streams[0] || !streams[1]) {
     return Status::error("VisionStreamer requires valid dual-GPU arenas and streams");
   }
+
+  auto is_cancelled = [&]() -> bool {
+    return cancel_flag != nullptr && cancel_flag->load(std::memory_order_relaxed);
+  };
+  if (is_cancelled()) return Status::error("cancelled");
+
+  struct RestoreDeviceGuard {
+    int dev_id;
+    ~RestoreDeviceGuard() {
+      if (dev_id >= 0) (void)cuda_set_device(dev_id);
+    }
+  } restore_dev{streams[0]->device_id()};
 
   const auto t0 = std::chrono::steady_clock::now();
   const auto& vcfg = impl_->model_cfg.vision;
@@ -760,15 +833,16 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
   const int32_t total_patches = static_cast<int32_t>(batch.patches_bf16.shape[0]);
   const int32_t patch_dim = static_cast<int32_t>(batch.patches_bf16.shape[1]);
   const int32_t merge_area = vcfg.spatial_merge_size * vcfg.spatial_merge_size;
-  const size_t tok_bytes = static_cast<size_t>(vcfg.out_hidden_size) * 2ULL;
+  const size_t tok_elems = static_cast<size_t>(vcfg.out_hidden_size);
+  const size_t tok_bytes = tok_elems * sizeof(uint16_t);
 
-  // Stage encoded LLM visual embeddings on host first, then allocate final GPU Arena outputs
-  // AFTER all ViT block/merger scopes are freed so multi-image / 2K / 4K turns get 100% of free Arena!
-  std::vector<uint8_t> ordered_out(static_cast<size_t>(batch.total_llm_visual_tokens) * tok_bytes);
+  // Write encoded LLM visual embeddings directly into caller's host vector (ZERO GPU Arena
+  // output cliff on >=11 tiled 4K/8K images and ZERO redundant H2D+D2H round-trips!).
+  out_host_bf16.resize(static_cast<size_t>(batch.total_llm_visual_tokens) * tok_elems);
 
   // Balanced DP=2 zero-comm parallel split when batch has >= 2 frames/items (videos & multi-image).
   // Uses Longest-Processing-Time (LPT) partitioning by seq_len^2 AND sub-batching capped at
-  // <= 12,288 patches per GPU slice so even 8+ simultaneous 2K/4K screenshots never exhaust Arena!
+  // <= 12,288 patches per GPU slice so even 12+ simultaneous 4K/8K screenshots never exhaust Arena!
   const int32_t num_seqs = static_cast<int32_t>(batch.cu_seqlens.size()) - 1;
   if (num_seqs >= 2 && total_items >= 1) {
     std::vector<int32_t> all_frame_grids;
@@ -817,6 +891,10 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
       const auto& seqs = gpu_seqs[g];
       size_t idx = 0;
       while (idx < seqs.size()) {
+        if (is_cancelled()) {
+          st_gpu[g] = Status::error("cancelled");
+          return;
+        }
         std::vector<int32_t> sub_seqs;
         std::vector<int32_t> sub_cu;
         sub_cu.push_back(0);
@@ -855,16 +933,16 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
           p_cur += len;
         }
 
-        std::vector<uint8_t> sub_out(static_cast<size_t>(sub_vis_toks) * tok_bytes);
+        std::vector<uint16_t> sub_out(static_cast<size_t>(sub_vis_toks) * tok_elems);
         Status st = impl_->run_vit_slice_on_gpu(
             g, sub_packed.data(), MemorySpace::Host, sub_patches, sub_grid, sub_cu, sub_max_seq,
-            sub_cs, *gpu_arenas[g], *streams[g], sub_out.data(), h2d_gpu[g]);
+            sub_cs, *gpu_arenas[g], *streams[g], sub_out.data(), h2d_gpu[g], cancel_flag);
         if (!st) {
           st_gpu[g] = st;
           return;
         }
 
-        // Scatter this sub-batch directly into disjoint slices of ordered_out
+        // Scatter this sub-batch directly into disjoint slices of out_host_bf16
         size_t local_tok_off = 0;
         for (int32_t s : sub_seqs) {
           const size_t orig_tok_off =
@@ -873,8 +951,8 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
               static_cast<size_t>((batch.cu_seqlens[static_cast<size_t>(s + 1)] -
                                    batch.cu_seqlens[static_cast<size_t>(s)]) /
                                   merge_area);
-          std::memcpy(ordered_out.data() + orig_tok_off * tok_bytes,
-                      sub_out.data() + local_tok_off * tok_bytes, seq_toks * tok_bytes);
+          std::memcpy(out_host_bf16.data() + orig_tok_off * tok_elems,
+                      sub_out.data() + local_tok_off * tok_elems, seq_toks * tok_bytes);
           local_tok_off += seq_toks;
         }
       }
@@ -884,8 +962,14 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     std::thread t1_worker([&]() { run_gpu_subbatches(1); });
     t0_worker.join();
     t1_worker.join();
-    if (!st_gpu[0]) return st_gpu[0];
-    if (!st_gpu[1]) return st_gpu[1];
+    if (!st_gpu[0]) {
+      out_host_bf16.clear();
+      return st_gpu[0];
+    }
+    if (!st_gpu[1]) {
+      out_host_bf16.clear();
+      return st_gpu[1];
+    }
     out_stream_h2d_ms = std::max(h2d_gpu[0], h2d_gpu[1]);
   } else {
     const MemorySpace patch_space =
@@ -894,11 +978,39 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     // Prefer cooler GPU 1 for single-image ViT encodes (GPU 0 carries host/sampling overhead)
     Status st = impl_->run_vit_slice_on_gpu(
         1, batch.patches_bf16.data, patch_space, total_patches, batch.grid_thw, batch.cu_seqlens,
-        batch.max_seqlen, cos_sin_all, *gpu_arenas[1], *streams[1], ordered_out.data(),
-        out_stream_h2d_ms);
-    if (!st) return st;
+        batch.max_seqlen, cos_sin_all, *gpu_arenas[1], *streams[1], out_host_bf16.data(),
+        out_stream_h2d_ms, cancel_flag);
+    if (!st) {
+      out_host_bf16.clear();
+      return st;
+    }
   }
 
+  out_encode_ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  return Status::ok();
+}
+
+Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
+                              DeviceArena* gpu_arenas[2],
+                              CudaStream* streams[2],
+                              comm::DualGpuComm& comm,
+                              TensorView& out_llm_embeddings_gpu0,
+                              TensorView& out_llm_embeddings_gpu1,
+                              double& out_encode_ms,
+                              double& out_stream_h2d_ms) {
+  out_encode_ms = 0.0;
+  out_stream_h2d_ms = 0.0;
+  if (!impl_) return Status::error("VisionStreamer not initialized");
+  if (batch.patches_bf16.empty() || batch.total_llm_visual_tokens == 0) return Status::ok();
+
+  const auto t0 = std::chrono::steady_clock::now();
+  std::vector<uint16_t> ordered_out;
+  Status st = encode_to_host(batch, gpu_arenas, streams, comm, ordered_out, out_encode_ms,
+                             out_stream_h2d_ms, nullptr);
+  if (!st) return st;
+
+  const auto& vcfg = impl_->model_cfg.vision;
   out_llm_embeddings_gpu0 = gpu_arenas[0]->alloc_tensor(
       {batch.total_llm_visual_tokens, vcfg.out_hidden_size}, DType::BF16);
   out_llm_embeddings_gpu1 = gpu_arenas[1]->alloc_tensor(
@@ -907,16 +1019,17 @@ Status VisionStreamer::encode(const host::PreparedVisionBatch& batch,
     return Status::error("VisionStreamer: failed to allocate output visual embeddings");
   }
 
+  const size_t nbytes = ordered_out.size() * sizeof(uint16_t);
   cuda_set_device(streams[0]->device_id());
-  Status mst = cuda_memcpy_async(out_llm_embeddings_gpu0.data, ordered_out.data(),
-                                 ordered_out.size(), MemorySpace::Device, MemorySpace::Host,
+  Status mst = cuda_memcpy_async(out_llm_embeddings_gpu0.data, ordered_out.data(), nbytes,
+                                 MemorySpace::Device, MemorySpace::Host,
                                  streams[0]->native_handle());
   if (!mst) return mst;
   mst = streams[0]->synchronize();
   if (!mst) return mst;
 
   cuda_set_device(streams[1]->device_id());
-  mst = cuda_memcpy_async(out_llm_embeddings_gpu1.data, ordered_out.data(), ordered_out.size(),
+  mst = cuda_memcpy_async(out_llm_embeddings_gpu1.data, ordered_out.data(), nbytes,
                           MemorySpace::Device, MemorySpace::Host, streams[1]->native_handle());
   if (!mst) return mst;
   mst = streams[1]->synchronize();

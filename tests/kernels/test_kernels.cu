@@ -1138,7 +1138,47 @@ void test_qsa_sparse_attn() {
 
     char label[64];
     std::snprintf(label, sizeof(label), "QSA Sparse Decode+Gate (%s, tail=3)", kv_mode_name(mode));
-    assert_cos(label, from_bf16_vec(dout.copy_to()), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+    auto h_m1 = dout.copy_to();
+    assert_cos(label, from_bf16_vec(h_m1), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+
+    // Verify Split-KV MTP K=4 (num_q=5) bit-exactness with num_q=1, plus num_q=8 determinism & parity!
+    for (int32_t nq : {5, 8}) {
+      DevBuf<uint16_t> dqn(nq * Hq * D), dgn(nq * Hq * D), don1(nq * Hq * D), don2(nq * Hq * D);
+      std::vector<uint16_t> q_tail(q_all.begin() + (S - nq) * Hq * D, q_all.end());
+      std::vector<uint16_t> g_tail(g_all.begin() + (S - nq) * Hq * D, g_all.end());
+      dqn.copy_from(q_tail);
+      dgn.copy_from(g_tail);
+      std::vector<int32_t> sel_n(size_t(nq) * 512, -1);
+      for (int q = 0; q < nq; ++q) {
+        const int32_t q_pos = (S - nq) + q;
+        for (int b = 0; b < (q_pos + 1) / blk_sz; ++b) sel_n[size_t(q) * 512 + b] = b;
+      }
+      DevBuf<int32_t> dseln(sel_n.size());
+      dseln.copy_from(sel_n);
+      auto vqn = TensorView::make_contiguous(dqn.ptr, {nq, Hq, D}, DType::BF16);
+      auto vgn = TensorView::make_contiguous(dgn.ptr, {nq, Hq, D}, DType::BF16);
+      auto vseln = TensorView::make_contiguous(dseln.ptr, {nq, 512}, DType::INT32);
+      auto von1 = TensorView::make_contiguous(don1.ptr, {nq, Hq, D}, DType::BF16);
+      auto von2 = TensorView::make_contiguous(don2.ptr, {nq, Hq, D}, DType::BF16);
+      CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(vqn, vgn, cache, vseln, von1, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(vqn, vgn, cache, vseln, von2, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      auto h1 = don1.copy_to();
+      auto h2 = don2.copy_to();
+      if (h1 != h2) {
+        std::fprintf(stderr, "FAIL: QSA Split-KV num_q=%d (%s) non-deterministic!\n", nq, kv_mode_name(mode));
+        std::exit(1);
+      }
+      std::vector<uint16_t> last_row(h1.begin() + (nq - 1) * Hq * D, h1.end());
+      if (nq <= 5 && last_row != h_m1) {
+        std::fprintf(stderr, "FAIL: QSA Split-KV num_q=%d (%s) not bit-exact with num_q=1!\n",
+                     nq, kv_mode_name(mode));
+        std::exit(1);
+      }
+      char nlabel[96];
+      std::snprintf(nlabel, sizeof(nlabel), "QSA Split-KV num_q=%d (%s, tail=3)", nq, kv_mode_name(mode));
+      assert_cos(nlabel, from_bf16_vec(last_row), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+    }
   }
 
   // 5b. 256K Context (65,536 blocks) FP8 Indexer Top-512 Exactness & Latency Benchmark!
@@ -2412,16 +2452,17 @@ void test_continuous_batching_b1_b4() {
             TensorView::make_contiguous(d_sh_dn_s8.ptr, {H, I_sh / 128}, DType::FP16), {}, {}, {}};
       }
 
-      for (int32_t M : {2, 3, 4}) {
+      for (int32_t M : {2, 3, 4, 5, 6, 7, 8}) {
         auto x16 = to_bf16_vec(rand_vec(M * H, 8750 + M * 10 + sh_mode, 0.3f));
-        // Deliberately heavy overlap across tokens: expert 2 hit by ALL M tokens, expert 5 by 2 tokens, plus unique + remote!
+        // Deliberately heavy overlap across tokens: expert 2 hit by ALL M tokens (tests multi-hit
+        // chunking for M=5..8!), experts 14/15 hit by M/2 tokens, plus unique local + remote!
         std::vector<int32_t> ids(M * top_k);
         std::vector<float> wts(M * top_k);
         for (int m = 0; m < M; ++m) {
           ids[m * top_k + 0] = 2;              // shared across ALL M tokens!
-          ids[m * top_k + 1] = (m < 2) ? 5 : (10 + m);
-          ids[m * top_k + 2] = 6 + m;          // unique local
-          ids[m * top_k + 3] = (m % 2 == 0) ? 7 : 14;
+          ids[m * top_k + 1] = (m % 3 == 0) ? 5 : (6 + (m % 4));
+          ids[m * top_k + 2] = 10 + (m % 4);   // 2x overlap for M=5..8
+          ids[m * top_k + 3] = (m % 2 == 0) ? 14 : 15;
           ids[m * top_k + 4] = 140 + m;        // remote
           ids[m * top_k + 5] = 180 + m;        // remote
           ids[m * top_k + 6] = 200 + m;        // remote
@@ -2453,13 +2494,27 @@ void test_continuous_batching_b1_b4() {
 
         auto hb1 = dout_bat.copy_to();
         auto hb2 = dout_bat2.copy_to();
+        auto href = dout_ref.copy_to();
         if (hb1 != hb2) {
           std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) non-deterministic!\n", M, sh_mode ? "W8" : "W4");
           std::exit(1);
         }
+        if (hb1 != href) {
+          size_t diffs = 0;
+          float max_d = 0.0f;
+          for (size_t i = 0; i < hb1.size(); ++i) {
+            if (hb1[i] != href[i]) {
+              ++diffs;
+              max_d = std::max(max_d, std::fabs(bf16_bits_to_f32(hb1[i]) - bf16_bits_to_f32(href[i])));
+            }
+          }
+          std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) not bit-exact with M=1 (diffs=%zu/%zu max_d=%.6g)!\n",
+                       M, sh_mode ? "W8" : "W4", diffs, hb1.size(), max_d);
+          std::exit(1);
+        }
         char label[96];
-        std::snprintf(label, sizeof(label), "MoE Batched M=%d overlap (%s shared)", M, sh_mode ? "W8" : "W4");
-        assert_cos(label, from_bf16_vec(hb1), from_bf16_vec(dout_ref.copy_to()), 0.99999);
+        std::snprintf(label, sizeof(label), "MoE Batched M=%d overlap (%s shared, bit-exact)", M, sh_mode ? "W8" : "W4");
+        assert_cos(label, from_bf16_vec(hb1), from_bf16_vec(href), 0.99999);
       }
     }
   }
@@ -3360,7 +3415,22 @@ void test_decode_turbo_kernels() {
         auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
         CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
         CHECK_OK(strm.synchronize());
-        auto got_all = from_bf16_vec(dc.copy_to());
+        auto got_bits = dc.copy_to();
+        // Verify M=4 & M=5 (MTP K=3/K=4) are 100% bit-exact with M=1 (K=0)!
+        if (M == 4 || M == 5) {
+          DevBuf<uint16_t> dc1(static_cast<size_t>(M) * N);
+          for (int32_t m = 0; m < M; ++m) {
+            auto va1 = TensorView::make_contiguous(da.ptr + static_cast<size_t>(m) * K, {1, K}, DType::BF16);
+            auto vc1 = TensorView::make_contiguous(dc1.ptr + static_cast<size_t>(m) * N, {1, N}, DType::BF16);
+            CHECK_OK(kernels::ops::quant_linear_bf16(va1, desc, vc1, false, ws.ptr, ws.count, cs));
+          }
+          CHECK_OK(strm.synchronize());
+          if (got_bits != dc1.copy_to()) {
+            std::fprintf(stderr, "FATAL: W8A16 %s M=%d not bit-exact with M=1!\n", scase.name, M);
+            std::exit(1);
+          }
+        }
+        auto got_all = from_bf16_vec(got_bits);
         std::vector<float> got_sub(static_cast<size_t>(M) * check_n);
         for (int32_t m = 0; m < M; ++m) {
           for (int32_t n = 0; n < check_n; ++n) {

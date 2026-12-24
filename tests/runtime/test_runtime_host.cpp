@@ -38,6 +38,17 @@
 #include <zlib.h>
 #endif
 
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+#if __has_include(<jpeglib.h>)
+#include <jpeglib.h>
+#define AIT_TEST_HAS_LIBJPEG 1
+#endif
+#if __has_include(<png.h>)
+#include <png.h>
+#define AIT_TEST_HAS_LIBPNG 1
+#endif
+#endif
+
 namespace ait::server {
 int run_http_server(const RuntimeConfig& cfg,
                     runtime::ModelRunner& runner,
@@ -971,6 +982,451 @@ void test_vision_preproc_and_mrope() {
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Vision Torture Regressions: smart_resize convergence, 8K 5-tile geometry,
+//     stateless thread-safety, CMYK JPEG, EXIF 3/6/8, truncated JPEG rejection,
+//     Adam7 PNG zero stderr warnings, w%16==8 sws_scale OOB, & RGBA WebP alpha.
+// ---------------------------------------------------------------------------
+void test_vision_formats_tiling_and_safety() {
+  // 1. qwen4_smart_resize strict convergence under extreme aspect ratios & tight pixel caps
+  {
+    constexpr int32_t kFactor = 32;
+    const std::pair<int32_t, int32_t> kShapes[] = {
+        {100, 6000},  {6000, 100}, {1, 10000},   {10000, 1},  {16, 3200},
+        {3200, 16},   {64, 64},    {2560, 1440}, {3840, 2160}, {7680, 4320},
+    };
+    const int64_t kCaps[] = {1024, 4096, 65536, 200000, 1048576, 2097152, 3145728};
+    for (const auto& [h, w] : kShapes) {
+      for (int64_t cap : kCaps) {
+        const auto [rh, rw] = ait::host::qwen4_smart_resize(h, w, kFactor, 65536, cap);
+        CHECK(rh >= kFactor && rw >= kFactor);
+        CHECK(rh % kFactor == 0 && rw % kFactor == 0);
+        const int64_t eff_cap = std::max<int64_t>(cap, static_cast<int64_t>(kFactor) * kFactor);
+        CHECK(static_cast<int64_t>(rh) * static_cast<int64_t>(rw) <= eff_cap);
+      }
+    }
+  }
+
+  ait::ModelConfig mc;
+  mc.ensure_default_layer_types();
+  ait::PinnedHostPool pool;
+  ait::host::VisionPreprocessor vp;
+  CHECK(vp.init(mc.vision, pool).is_ok());
+
+  auto make_ppm = [](int32_t w, int32_t h, uint8_t r, uint8_t g, uint8_t b) {
+    const std::string hdr =
+        "P6\n" + std::to_string(w) + " " + std::to_string(h) + "\n255\n";
+    std::vector<uint8_t> bytes(hdr.size() + static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
+    std::memcpy(bytes.data(), hdr.data(), hdr.size());
+    uint8_t* p = bytes.data() + hdr.size();
+    const size_t npix = static_cast<size_t>(w) * static_cast<size_t>(h);
+    for (size_t i = 0; i < npix; ++i) {
+      p[i * 3 + 0] = r;
+      p[i * 3 + 1] = g;
+      p[i * 3 + 2] = b;
+    }
+    return bytes;
+  };
+
+  // 2. 8K (7680x4320) 5-tile geometry + zero cudaHostAlloc + copy/move safety + concurrency
+  {
+    ait::host::MediaInput img8k;
+    img8k.kind = ait::host::MediaInput::Kind::ImageBytes;
+    img8k.raw_bytes = make_ppm(7680, 4320, 200, 100, 50);
+
+    ait::host::PreparedVisionBatch b8k;
+    CHECK(vp.preprocess({img8k}, b8k).is_ok());
+    CHECK(pool.total_allocated_bytes() == 0);  // Zero cudaHostAlloc/free!
+    CHECK(b8k.grid_thw.size() == 15);          // 1 overview + 4 quadrants
+    CHECK(b8k.tile_labels.size() == 5);
+    CHECK(b8k.tile_labels[0] == "[High-res image overview]");
+    CHECK(b8k.tile_labels[1] == "[Top-left detail]");
+    CHECK(b8k.tile_labels[2] == "[Top-right detail]");
+    CHECK(b8k.tile_labels[3] == "[Bottom-left detail]");
+    CHECK(b8k.tile_labels[4] == "[Bottom-right detail]");
+    CHECK(b8k.cu_seqlens.size() == 6);
+    CHECK(b8k.cu_seqlens[0] == 0);
+    // Overview <= 4096 patches; every detail tile <= 8192 patches
+    CHECK(b8k.grid_thw[1] * b8k.grid_thw[2] <= 4096);
+    for (size_t t = 1; t < 5; ++t) {
+      CHECK(b8k.grid_thw[t * 3] == 1);
+      CHECK(b8k.grid_thw[t * 3 + 1] * b8k.grid_thw[t * 3 + 2] <= 8192);
+    }
+    CHECK(b8k.total_llm_visual_tokens == b8k.cu_seqlens.back() / 4);
+    CHECK(b8k.patches_bf16.mem_space == ait::MemorySpace::Host);
+    CHECK(b8k.patches_bf16.data == b8k.patches_bf16_owned.data());
+
+    // Copy & move semantics preserve valid self-owned TensorView pointer
+    ait::host::PreparedVisionBatch b_copy = b8k;
+    CHECK(b_copy.patches_bf16.data == b_copy.patches_bf16_owned.data());
+    CHECK(b_copy.patches_bf16.data != b8k.patches_bf16_owned.data());
+    ait::host::PreparedVisionBatch b_move = std::move(b_copy);
+    CHECK(b_move.patches_bf16.data == b_move.patches_bf16_owned.data());
+  }
+
+  // 3. Concurrent stateless thread-safe VisionPreprocessor::preprocess() across 4 threads
+  {
+    const uint8_t kColors[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
+    std::vector<std::thread> workers;
+    std::atomic<int> passed{0};
+    for (int i = 0; i < 4; ++i) {
+      workers.emplace_back([&, i]() {
+        ait::host::MediaInput mi;
+        mi.kind = ait::host::MediaInput::Kind::ImageBytes;
+        mi.raw_bytes = make_ppm(256, 256, kColors[i][0], kColors[i][1], kColors[i][2]);
+        ait::host::PreparedVisionBatch out;
+        if (!vp.preprocess({mi}, out).is_ok() || out.patches_bf16.empty()) return;
+        const uint16_t* p = out.patches_bf16.as<uint16_t>();
+        const float r = bf16_to_f32(p[0]);
+        const float g = bf16_to_f32(p[512]);
+        const float b = bf16_to_f32(p[1024]);
+        const float er = (kColors[i][0] > 128) ? 1.0f : -1.0f;
+        const float eg = (kColors[i][1] > 128) ? 1.0f : -1.0f;
+        const float eb = (kColors[i][2] > 128) ? 1.0f : -1.0f;
+        if (std::abs(r - er) < 0.1f && std::abs(g - eg) < 0.1f && std::abs(b - eb) < 0.1f) {
+          passed.fetch_add(1);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+    CHECK(passed.load() == 4);
+  }
+
+#if defined(AIT_TEST_HAS_LIBJPEG) && AIT_TEST_HAS_LIBJPEG
+  // 4. CMYK & YCCK JPEG decode -> exact RGB values
+  {
+    auto encode_cmyk_jpeg = [](int32_t w, int32_t h, uint8_t c, uint8_t m, uint8_t y, uint8_t k,
+                               J_COLOR_SPACE out_cs) {
+      jpeg_compress_struct cinfo{};
+      jpeg_error_mgr jerr{};
+      cinfo.err = jpeg_std_error(&jerr);
+      jpeg_create_compress(&cinfo);
+      unsigned char* mem_buf = nullptr;
+      unsigned long mem_sz = 0;
+      jpeg_mem_dest(&cinfo, &mem_buf, &mem_sz);
+      cinfo.image_width = static_cast<JDIMENSION>(w);
+      cinfo.image_height = static_cast<JDIMENSION>(h);
+      cinfo.input_components = 4;
+      cinfo.in_color_space = JCS_CMYK;
+      jpeg_set_defaults(&cinfo);
+      jpeg_set_colorspace(&cinfo, out_cs);
+      jpeg_set_quality(&cinfo, 98, TRUE);
+      jpeg_start_compress(&cinfo, TRUE);
+      std::vector<uint8_t> row(static_cast<size_t>(w) * 4ULL);
+      for (int32_t x = 0; x < w; ++x) {
+        row[static_cast<size_t>(x) * 4 + 0] = c;
+        row[static_cast<size_t>(x) * 4 + 1] = m;
+        row[static_cast<size_t>(x) * 4 + 2] = y;
+        row[static_cast<size_t>(x) * 4 + 3] = k;
+      }
+      while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW rp = row.data();
+        jpeg_write_scanlines(&cinfo, &rp, 1);
+      }
+      jpeg_finish_compress(&cinfo);
+      std::vector<uint8_t> res(mem_buf, mem_buf + mem_sz);
+      jpeg_destroy_compress(&cinfo);
+      std::free(mem_buf);
+      return res;
+    };
+
+    // Inverted Adobe CMYK pure red (c=255, m=0, y=0, k=255) -> RGB (255, 0, 0)
+    ait::host::MediaInput mi_cmyk;
+    mi_cmyk.kind = ait::host::MediaInput::Kind::ImageBytes;
+    mi_cmyk.raw_bytes = encode_cmyk_jpeg(256, 256, 255, 0, 0, 255, JCS_CMYK);
+    ait::host::PreparedVisionBatch bc;
+    CHECK(vp.preprocess({mi_cmyk}, bc).is_ok());
+    const uint16_t* pc = bc.patches_bf16.as<uint16_t>();
+    CHECK(bf16_to_f32(pc[0]) > 0.85f && bf16_to_f32(pc[512]) < -0.85f &&
+          bf16_to_f32(pc[1024]) < -0.85f);
+
+    // Inverted Adobe YCCK pure green (c=0, m=255, y=0, k=255) -> RGB (0, 255, 0)
+    ait::host::MediaInput mi_ycck;
+    mi_ycck.kind = ait::host::MediaInput::Kind::ImageBytes;
+    mi_ycck.raw_bytes = encode_cmyk_jpeg(256, 256, 0, 255, 0, 255, JCS_YCCK);
+    ait::host::PreparedVisionBatch by;
+    CHECK(vp.preprocess({mi_ycck}, by).is_ok());
+    const uint16_t* py = by.patches_bf16.as<uint16_t>();
+    CHECK(bf16_to_f32(py[0]) < -0.85f && bf16_to_f32(py[512]) > 0.85f &&
+          bf16_to_f32(py[1024]) < -0.85f);
+  }
+
+  // 5. EXIF Orientation 3 (180° II), 6 (90° CW MM), and 8 (90° CCW II) + Truncated JPEG rejection
+  {
+    auto build_exif_app1 = [](uint16_t orient, bool little_endian) {
+      std::vector<uint8_t> d = {'E', 'x', 'i', 'f', 0, 0};
+      auto push16 = [&](uint16_t v) {
+        if (little_endian) {
+          d.push_back(static_cast<uint8_t>(v & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+        } else {
+          d.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+          d.push_back(static_cast<uint8_t>(v & 0xFF));
+        }
+      };
+      auto push32 = [&](uint32_t v) {
+        if (little_endian) {
+          d.push_back(static_cast<uint8_t>(v & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+        } else {
+          d.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
+          d.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+          d.push_back(static_cast<uint8_t>(v & 0xFF));
+        }
+      };
+      d.push_back(little_endian ? 'I' : 'M');
+      d.push_back(little_endian ? 'I' : 'M');
+      push16(42);
+      push32(8);       // IFD0 offset
+      push16(1);       // 1 entry
+      push16(0x0112);  // Orientation tag
+      push16(3);       // SHORT
+      push32(1);       // count = 1
+      push16(orient);  // value (inline, left-justified per TIFF 6.0)
+      push16(0);
+      push32(0);       // next IFD = 0
+      return d;
+    };
+
+    auto encode_quadrant_jpeg = [&](uint16_t orient, bool le) {
+      constexpr int32_t W = 256, H = 128;
+      jpeg_compress_struct cinfo{};
+      jpeg_error_mgr jerr{};
+      cinfo.err = jpeg_std_error(&jerr);
+      jpeg_create_compress(&cinfo);
+      unsigned char* mem_buf = nullptr;
+      unsigned long mem_sz = 0;
+      jpeg_mem_dest(&cinfo, &mem_buf, &mem_sz);
+      cinfo.image_width = W;
+      cinfo.image_height = H;
+      cinfo.input_components = 3;
+      cinfo.in_color_space = JCS_RGB;
+      jpeg_set_defaults(&cinfo);
+      jpeg_set_quality(&cinfo, 98, TRUE);
+      jpeg_start_compress(&cinfo, TRUE);
+      if (orient != 0) {
+        auto app1 = build_exif_app1(orient, le);
+        jpeg_write_marker(&cinfo, JPEG_APP0 + 1, app1.data(),
+                          static_cast<unsigned int>(app1.size()));
+      }
+      // Quadrants: TL=Red, TR=Green, BL=Blue, BR=White
+      std::vector<uint8_t> row(static_cast<size_t>(W) * 3ULL);
+      for (int32_t y = 0; y < H; ++y) {
+        for (int32_t x = 0; x < W; ++x) {
+          uint8_t r = 0, g = 0, b = 0;
+          if (y < H / 2 && x < W / 2) { r = 255; }
+          else if (y < H / 2 && x >= W / 2) { g = 255; }
+          else if (y >= H / 2 && x < W / 2) { b = 255; }
+          else { r = g = b = 255; }
+          row[static_cast<size_t>(x) * 3 + 0] = r;
+          row[static_cast<size_t>(x) * 3 + 1] = g;
+          row[static_cast<size_t>(x) * 3 + 2] = b;
+        }
+        JSAMPROW rp = row.data();
+        jpeg_write_scanlines(&cinfo, &rp, 1);
+      }
+      jpeg_finish_compress(&cinfo);
+      std::vector<uint8_t> res(mem_buf, mem_buf + mem_sz);
+      jpeg_destroy_compress(&cinfo);
+      std::free(mem_buf);
+      return res;
+    };
+
+    // Orientation 3 (180°, II): landscape (gw > gh), TL becomes old BR = White (+1,+1,+1)
+    {
+      ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "",
+                               encode_quadrant_jpeg(3, true), 2.0f, 64};
+      ait::host::PreparedVisionBatch bo;
+      CHECK(vp.preprocess({mi}, bo).is_ok());
+      CHECK(bo.grid_thw[2] > bo.grid_thw[1]);
+      const uint16_t* p = bo.patches_bf16.as<uint16_t>();
+      CHECK(bf16_to_f32(p[0]) > 0.8f && bf16_to_f32(p[512]) > 0.8f && bf16_to_f32(p[1024]) > 0.8f);
+    }
+    // Orientation 6 (90° CW, MM): portrait (gh > gw), TL becomes old BL = Blue (-1,-1,+1)
+    {
+      ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "",
+                               encode_quadrant_jpeg(6, false), 2.0f, 64};
+      ait::host::PreparedVisionBatch bo;
+      CHECK(vp.preprocess({mi}, bo).is_ok());
+      CHECK(bo.grid_thw[1] > bo.grid_thw[2]);
+      const uint16_t* p = bo.patches_bf16.as<uint16_t>();
+      CHECK(bf16_to_f32(p[0]) < -0.8f && bf16_to_f32(p[512]) < -0.8f && bf16_to_f32(p[1024]) > 0.8f);
+    }
+    // Orientation 8 (90° CCW, II): portrait (gh > gw), TL becomes old TR = Green (-1,+1,-1)
+    {
+      ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "",
+                               encode_quadrant_jpeg(8, true), 2.0f, 64};
+      ait::host::PreparedVisionBatch bo;
+      CHECK(vp.preprocess({mi}, bo).is_ok());
+      CHECK(bo.grid_thw[1] > bo.grid_thw[2]);
+      const uint16_t* p = bo.patches_bf16.as<uint16_t>();
+      CHECK(bf16_to_f32(p[0]) < -0.8f && bf16_to_f32(p[512]) > 0.8f && bf16_to_f32(p[1024]) < -0.8f);
+    }
+
+    // Mid-scan truncated JPEG MUST be rejected (not silent HTTP 200 with gray garbage!)
+    {
+      auto full_jpg = encode_quadrant_jpeg(0, true);
+      CHECK(full_jpg.size() > 200);
+      full_jpg.resize(full_jpg.size() / 2);
+      ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "", full_jpg, 2.0f, 64};
+      ait::host::PreparedVisionBatch bo;
+      CHECK(!vp.preprocess({mi}, bo).is_ok());
+    }
+  }
+#endif
+
+#if defined(AIT_TEST_HAS_LIBPNG) && AIT_TEST_HAS_LIBPNG
+  // 6. Adam7 interlaced PNG decode with ZERO libpng stderr warnings
+  {
+    std::vector<uint8_t> png_bytes;
+    png_structp pw = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+    CHECK(pw != nullptr);
+    png_infop pi = png_create_info_struct(pw);
+    CHECK(pi != nullptr);
+    CHECK(setjmp(png_jmpbuf(pw)) == 0);
+    png_set_write_fn(
+        pw, &png_bytes,
+        [](png_structp p, png_bytep d, png_size_t n) {
+          auto* v = static_cast<std::vector<uint8_t>*>(png_get_io_ptr(p));
+          v->insert(v->end(), d, d + n);
+        },
+        [](png_structp) {});
+    constexpr uint32_t W = 256, H = 256;
+    png_set_IHDR(pw, pi, W, H, 8, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_ADAM7,
+                 PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    png_write_info(pw, pi);
+    std::vector<uint8_t> rgba(static_cast<size_t>(W) * static_cast<size_t>(H) * 4ULL);
+    for (size_t i = 0; i < static_cast<size_t>(W) * static_cast<size_t>(H); ++i) {
+      rgba[i * 4 + 0] = 0;
+      rgba[i * 4 + 1] = 0;
+      rgba[i * 4 + 2] = 255;
+      rgba[i * 4 + 3] = 255;
+    }
+    std::vector<png_bytep> row_ptrs(H);
+    for (uint32_t y = 0; y < H; ++y) row_ptrs[y] = rgba.data() + static_cast<size_t>(y) * W * 4ULL;
+    png_write_image(pw, row_ptrs.data());
+    png_write_end(pw, nullptr);
+    png_destroy_write_struct(&pw, &pi);
+
+    // Capture stderr via pipe while decoding Adam7 PNG to verify ZERO libpng warnings!
+    int pfd[2] = {-1, -1};
+    CHECK(::pipe(pfd) == 0);
+    std::fflush(stderr);
+    const int saved_err = ::dup(STDERR_FILENO);
+    CHECK(saved_err >= 0);
+    CHECK(::dup2(pfd[1], STDERR_FILENO) >= 0);
+    ::close(pfd[1]);
+
+    ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "", png_bytes, 2.0f, 64};
+    ait::host::PreparedVisionBatch bp;
+    const ait::Status pst = vp.preprocess({mi}, bp);
+
+    std::fflush(stderr);
+    CHECK(::dup2(saved_err, STDERR_FILENO) >= 0);
+    ::close(saved_err);
+    std::string captured_err;
+    char ebuf[256];
+    ssize_t rn = 0;
+    while ((rn = ::read(pfd[0], ebuf, sizeof(ebuf))) > 0) {
+      captured_err.append(ebuf, static_cast<size_t>(rn));
+    }
+    ::close(pfd[0]);
+
+    CHECK(pst.is_ok());
+    CHECK(captured_err.find("libpng warning") == std::string::npos);
+    const uint16_t* p = bp.patches_bf16.as<uint16_t>();
+    CHECK(bf16_to_f32(p[0]) < -0.85f && bf16_to_f32(p[512]) < -0.85f &&
+          bf16_to_f32(p[1024]) > 0.85f);
+  }
+#endif
+
+#if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
+  // 7. w%16==8 FFmpeg sws_scale zero-OOB (360x640 & 1080x1920 YUV420P) + Transparent RGBA/YUVA WebP
+  {
+    // 7a. 360x256 lossless RGBA WebP (left half opaque black, right half transparent (0,0,0,0))
+    static const uint8_t kWebpRgba360x256[] = {
+        0x52, 0x49, 0x46, 0x46, 0x2c, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56,
+        0x50, 0x38, 0x4c, 0x20, 0x00, 0x00, 0x00, 0x2f, 0x67, 0xc1, 0x3f, 0x10, 0x0f,
+        0x10, 0x11, 0xf3, 0x1f, 0x82, 0x30, 0xdb, 0x68, 0x06, 0xe7, 0x4f, 0x7b, 0xdf,
+        0x19, 0x2c, 0xa2, 0xff, 0x13, 0x70, 0x79, 0xc8, 0xf9, 0x2f, 0xff, 0x45, 0x0d,
+    };
+    // 7b. 360x256 lossy YUVA420P WebP (left half opaque black, right half transparent (0,0,0,0))
+    static const uint8_t kWebpYuva360x256[] = {
+        0x52, 0x49, 0x46, 0x46, 0x12, 0x01, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58,
+        0x0a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x67, 0x01, 0x00, 0xff, 0x00, 0x00, 0x41, 0x4c,
+        0x50, 0x48, 0x1c, 0x00, 0x00, 0x00, 0x01, 0x0f, 0x30, 0xff, 0x11, 0x11, 0x82, 0x30, 0xdb, 0x68,
+        0x06, 0xe7, 0x4f, 0x7b, 0xdf, 0x19, 0x2c, 0xa2, 0xff, 0x13, 0x70, 0x79, 0xc8, 0xf9, 0x2f, 0xff,
+        0x45, 0x0d, 0x56, 0x50, 0x38, 0x20, 0xd0, 0x00, 0x00, 0x00, 0xd0, 0x16, 0x00, 0x9d, 0x01, 0x2a,
+        0x68, 0x01, 0x00, 0x01, 0x3e, 0x31, 0x18, 0x8c, 0x44, 0xa2, 0x21, 0xa1, 0x10, 0x14, 0x00, 0x20,
+        0x03, 0x04, 0xb4, 0xb7, 0x70, 0xbb, 0xb0, 0x8d, 0xa0, 0x04, 0xf6, 0x01, 0xef, 0xb6, 0x4e, 0x43,
+        0xdf, 0x6c, 0x9c, 0x87, 0xbe, 0xd9, 0x39, 0x0f, 0x7d, 0xb2, 0x72, 0x1e, 0xfb, 0x64, 0xe4, 0x3d,
+        0xf6, 0xc9, 0xc8, 0x7b, 0xed, 0x93, 0x90, 0xf7, 0xdb, 0x27, 0x21, 0xef, 0xb6, 0x4e, 0x43, 0xdf,
+        0x6c, 0x9c, 0x87, 0xbe, 0xd9, 0x39, 0x0f, 0x7d, 0xb2, 0x72, 0x1e, 0xfb, 0x64, 0xe4, 0x3d, 0xf6,
+        0xc9, 0xc8, 0x7b, 0xed, 0x93, 0x90, 0xf7, 0xdb, 0x27, 0x21, 0xef, 0xb6, 0x4e, 0x43, 0xdf, 0x6c,
+        0x9c, 0x87, 0xbe, 0xd9, 0x39, 0x0f, 0x7d, 0xb2, 0x72, 0x1e, 0xfb, 0x64, 0xe4, 0x3d, 0xf6, 0xc9,
+        0xc8, 0x7b, 0xed, 0x93, 0x90, 0xf7, 0xdb, 0x27, 0x21, 0xef, 0xb6, 0x4e, 0x43, 0xdf, 0x6c, 0x9c,
+        0x87, 0xbe, 0xd9, 0x39, 0x0f, 0x7d, 0xb2, 0x72, 0x1e, 0xfb, 0x64, 0xe4, 0x3d, 0xf6, 0xc9, 0xc8,
+        0x7b, 0xed, 0x93, 0x90, 0xf7, 0xdb, 0x27, 0x21, 0xef, 0xb6, 0x4e, 0x43, 0xdf, 0x6c, 0x9c, 0x87,
+        0xbe, 0xd9, 0x39, 0x0f, 0x7d, 0xb2, 0x72, 0x1e, 0xfb, 0x64, 0xe4, 0x3d, 0xf6, 0xc9, 0xc8, 0x7b,
+        0xed, 0x93, 0x90, 0xf7, 0xdb, 0x27, 0x21, 0xef, 0x48, 0x00, 0xfe, 0xff, 0xf8, 0x2d, 0x90, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    for (const auto& blob : {std::vector<uint8_t>(std::begin(kWebpRgba360x256), std::end(kWebpRgba360x256)),
+                             std::vector<uint8_t>(std::begin(kWebpYuva360x256), std::end(kWebpYuva360x256))}) {
+      ait::host::MediaInput mi{ait::host::MediaInput::Kind::ImageBytes, "", blob, 2.0f, 64};
+      ait::host::PreparedVisionBatch bw;
+      CHECK(vp.preprocess({mi}, bw).is_ok());
+      CHECK(bw.grid_thw.size() == 3 && bw.grid_thw[1] == 16 && bw.grid_thw[2] == 22);
+      const uint16_t* p = bw.patches_bf16.as<uint16_t>();
+      // Leftmost patch (idx 0): opaque black -> (-1, -1, -1)
+      CHECK(bf16_to_f32(p[0]) < -0.8f && bf16_to_f32(p[512]) < -0.8f && bf16_to_f32(p[1024]) < -0.8f);
+      // Rightmost patch (bw=10, sw=1 -> idx=41): transparent composited onto pure white -> (+1, +1, +1)!
+      const uint16_t* pr = p + 41ULL * 1536ULL;
+      CHECK(bf16_to_f32(pr[0]) > 0.8f && bf16_to_f32(pr[512]) > 0.8f && bf16_to_f32(pr[1024]) > 0.8f);
+    }
+
+    // 7c. w%16==8 YUV420P video frames (360x640 & 1080x1920) via YUV4MPEG2 -> zero sws_scale OOB!
+    auto make_y4m = [](int32_t w, int32_t h, uint8_t yv, uint8_t uv, uint8_t vv, int32_t nframes) {
+      const std::string hdr = "YUV4MPEG2 W" + std::to_string(w) + " H" + std::to_string(h) +
+                              " F2:1 Ip A1:1 C420jpeg\n";
+      const size_t y_sz = static_cast<size_t>(w) * static_cast<size_t>(h);
+      const size_t c_sz = static_cast<size_t>(w / 2) * static_cast<size_t>(h / 2);
+      std::vector<uint8_t> out;
+      out.reserve(hdr.size() + static_cast<size_t>(nframes) * (6ULL + y_sz + 2ULL * c_sz));
+      out.insert(out.end(), hdr.begin(), hdr.end());
+      for (int32_t f = 0; f < nframes; ++f) {
+        const char fhdr[6] = {'F', 'R', 'A', 'M', 'E', '\n'};
+        out.insert(out.end(), fhdr, fhdr + 6);
+        out.insert(out.end(), y_sz, yv);
+        out.insert(out.end(), c_sz, uv);
+        out.insert(out.end(), c_sz, vv);
+      }
+      return out;
+    };
+
+    for (const auto& [vw, vh] : std::vector<std::pair<int32_t, int32_t>>{{360, 640}, {1080, 1920}}) {
+      ait::host::MediaInput mv;
+      mv.kind = ait::host::MediaInput::Kind::VideoBytes;
+      mv.raw_bytes = make_y4m(vw, vh, 76, 84, 255, 2);  // Solid red YUV420P
+      mv.video_fps = 2.0f;
+      mv.max_frames = 4;
+      ait::host::PreparedVisionBatch bv;
+      CHECK(vp.preprocess({mv}, bv).is_ok());
+      CHECK(bv.grid_thw.size() == 3 && bv.grid_thw[0] == 1);
+      const uint16_t* p = bv.patches_bf16.as<uint16_t>();
+      CHECK(bf16_to_f32(p[0]) > 0.7f && bf16_to_f32(p[512]) < -0.7f && bf16_to_f32(p[1024]) < -0.7f);
+    }
+  }
+#endif
+
+  vp.shutdown();
+  std::cout << "[PASS] Vision formats/tiling/safety (smart_resize + 8K 5-tile + CMYK + EXIF + Adam7 + WebP + w%16==8)\n";
+}
+
+// ---------------------------------------------------------------------------
 // 5. Qwen4Tokenizer Anti-Injection + ChatEncoder + Streaming Reasoning & Tools
 // ---------------------------------------------------------------------------
 void test_tokenizer_and_stream_parser() {
@@ -1719,6 +2175,7 @@ int main() {
   test_kv_tier_manager_multislot();
   test_radix_prefix_cache();
   test_vision_preproc_and_mrope();
+  test_vision_formats_tiling_and_safety();
   test_tokenizer_and_stream_parser();
   test_web_search_parsers_and_ssrf();
   test_telemetry_and_http_server();

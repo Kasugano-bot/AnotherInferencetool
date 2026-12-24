@@ -284,7 +284,7 @@ export interface BenchmarkRequest {
 export interface BenchmarkResult {
   run_id: string;
   type: BenchmarkType | string;
-  status: 'pending' | 'running' | 'completed' | 'failed';
+  status: 'pending' | 'running' | 'completed' | 'cancelled' | 'failed';
   profile: PrecisionProfile | string;
   progress_pct: number;
   prompt_len: number;
@@ -356,6 +356,7 @@ export interface ChatMessage {
   citations: WebCitation[];
   metrics: ChatResponseMetrics | null;
   streaming: boolean;
+  stopped?: boolean;
   error?: string;
   createdAt: number;
 }

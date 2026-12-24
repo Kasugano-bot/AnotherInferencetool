@@ -17,39 +17,84 @@ const JsonValue::Object kEmptyObject;
 
 void append_escaped_string(const std::string& s, std::string& out) {
   out.push_back('"');
-  for (unsigned char c : s) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\b':
-        out += "\\b";
-        break;
-      case '\f':
-        out += "\\f";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        if (c < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c));
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(c));
-        }
-        break;
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80U) {
+      switch (c0) {
+        case '"':
+          out += "\\\"";
+          break;
+        case '\\':
+          out += "\\\\";
+          break;
+        case '\b':
+          out += "\\b";
+          break;
+        case '\f':
+          out += "\\f";
+          break;
+        case '\n':
+          out += "\\n";
+          break;
+        case '\r':
+          out += "\\r";
+          break;
+        case '\t':
+          out += "\\t";
+          break;
+        default:
+          if (c0 < 0x20U) {
+            char buf[8];
+            std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned int>(c0));
+            out += buf;
+          } else {
+            out.push_back(static_cast<char>(c0));
+          }
+          break;
+      }
+      ++i;
+      continue;
     }
+
+    // Validate multi-byte UTF-8 sequence; replace any invalid/truncated/overlong/surrogate
+    // byte with U+FFFD ("\xEF\xBF\xBD") so serialized JSON is ALWAYS valid UTF-8.
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(s.data() + i, 2);
+        i += 2;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xE0U && c1 < 0xA0U);
+      const bool surrogate = (c0 == 0xEDU && c1 >= 0xA0U);
+      if (valid_cont && !overlong && !surrogate) {
+        out.append(s.data() + i, 3);
+        i += 3;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U) &&
+                              ((c3 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xF0U && c1 < 0x90U);
+      const bool above_max = (c0 == 0xF4U && c1 >= 0x90U);
+      if (valid_cont && !overlong && !above_max) {
+        out.append(s.data() + i, 4);
+        i += 4;
+        continue;
+      }
+    }
+
+    out.append("\xEF\xBF\xBD", 3);
+    ++i;
   }
   out.push_back('"');
 }

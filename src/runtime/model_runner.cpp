@@ -386,6 +386,7 @@ bool contains(const std::string& haystack, const char* needle) {
 struct PendingRequest {
   GenerationRequest req;
   std::chrono::steady_clock::time_point enqueue_time;
+  uint32_t bypass_count = 0;
 
   std::mutex mu;
   std::condition_variable cv;
@@ -458,7 +459,11 @@ struct SlotState {
   double ttft_ms = 0.0;
   double prefill_tps = 0.0;
   bool initialized = false;
+  bool in_thinking = false;
+  int32_t thinking_tokens_generated = 0;
   std::unordered_map<int32_t, int32_t> generated_tok_counts;
+  std::vector<int32_t> prompt_unique_tokens;
+  std::unordered_set<int32_t> prompt_unique_set;
 
   void clear_for_free() {
     phase = Phase::Free;
@@ -489,7 +494,11 @@ struct SlotState {
     ttft_ms = 0.0;
     prefill_tps = 0.0;
     initialized = false;
+    in_thinking = false;
+    thinking_tokens_generated = 0;
     generated_tok_counts.clear();
+    prompt_unique_tokens.clear();
+    prompt_unique_set.clear();
   }
 };
 
@@ -510,7 +519,7 @@ struct ModelRunner::Impl {
   ModelConfig model_cfg;
   RuntimeConfig rt_cfg;
   host::TelemetryCollector* telemetry = nullptr;
-  bool ready = false;
+  std::atomic<bool> ready{false};
   bool has_pack = false;
   bool verbose_log = false;
   bool profile_timing = false;
@@ -681,9 +690,10 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_mtp_ctrl_stage;      // MtpDraftDeviceCtrl for zero-sync K-step MTP draft
   PinnedHostPool::Allocation h_batched_meta_stage;  // [0..3]=slot_ids, [4..7]=sp, [8..11]=sl, [12..15]=delta
   PinnedHostPool::Allocation h_bt_shadow;           // [max_slots * max_blocks_per_slot] int32 race-free shadow
-  PinnedHostPool::Allocation h_pen_ids_stage;       // [4096] int32 for repetition/presence/frequency penalties
-  PinnedHostPool::Allocation h_pen_cnts_stage;      // [4096] int32 counts
-  static constexpr int32_t kMaxPenaltyTokens = 4096;
+  PinnedHostPool::Allocation h_pen_ids_stage;       // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
+  PinnedHostPool::Allocation h_pen_cnts_stage;      // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
+  static constexpr int32_t kMaxPenaltyTokens = 32768;
+  static constexpr int32_t kPenaltyExtraSlots = 64;
 
   struct QsaTailBackup {
     void* tail_bf16 = nullptr;
@@ -1108,8 +1118,8 @@ struct ModelRunner::Impl {
     d.d_draft_in = dev.arena.alloc_tensor({MV}, DType::INT32);
     d.d_acc_out = dev.arena.alloc_tensor({MV}, DType::INT32);
     d.d_num_acc_out = dev.arena.alloc_tensor({1}, DType::INT32);
-    d.d_pen_ids = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
-    d.d_pen_cnts = dev.arena.alloc_tensor({kMaxPenaltyTokens}, DType::INT32);
+    d.d_pen_ids = dev.arena.alloc_tensor({kMaxPenaltyTokens + kPenaltyExtraSlots}, DType::INT32);
+    d.d_pen_cnts = dev.arena.alloc_tensor({kMaxPenaltyTokens + kPenaltyExtraSlots}, DType::INT32);
 
     d.d_mtp_ctrl = static_cast<MtpDraftDeviceCtrl*>(dev.arena.alloc(sizeof(MtpDraftDeviceCtrl), 256));
     d.d_draft_dist_ids = static_cast<int32_t*>(dev.arena.alloc(
@@ -1604,12 +1614,13 @@ struct ModelRunner::Impl {
                         ? "p2p"
                         : "pinned_wc";
     eng.cuda_graph_active = any_cuda_graph_captured();
-    eng.ready = ready;
+    eng.ready = ready.load(std::memory_order_relaxed);
     eng.active_requests = active_requests.load();
     eng.queued_requests = queued_requests.load();
     telemetry->update_engine_state(eng);
 
     constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
     for (int g = 0; g < 2; ++g) {
       gpus[static_cast<size_t>(g)].vram_bd.arena_peak_mb =
           static_cast<double>(gpus[static_cast<size_t>(g)].arena.peak_bytes()) / kMiB;
@@ -1627,6 +1638,7 @@ struct ModelRunner::Impl {
     rbd.vit_mb = static_cast<double>(vision_streamer.pinned_ram_bytes()) / kMiB;
     rbd.cold_kv_mb = static_cast<double>(kv_tier.cold_ram_bytes()) / kMiB;
     rbd.radix_l1_mb = static_cast<double>(radix_st.l1_ram_bytes) / kMiB;
+    rbd.radix_l2_used_gb = static_cast<double>(radix_st.l2_nvme_bytes) / kGiB;
     telemetry->update_ram_breakdown(rbd);
 
     TierTelemetry tiers;
@@ -3971,11 +3983,13 @@ struct ModelRunner::Impl {
     return Status::ok();
   }
 
-  // Host-sync fallback for 1 MTP draft step when UVA embed mapping is unavailable on the host/GPU.
+  // Host-sync fallback for 1 MTP draft step when UVA embed mapping is unavailable OR penalties are active
+  // (enables exact incremental per-step penalty parity between MTP draft, MTP verify, and K=0!).
   Status execute_mtp_draft_step_fallback_on_gpu(int g,
                                                 int32_t slot_id,
                                                 int32_t mtp_cache_pos,
-                                                uint32_t step) {
+                                                uint32_t step,
+                                                SlotState* pen_sl = nullptr) {
     auto& dev = gpus[static_cast<size_t>(g)];
     void* cs = dev.compute_stream.native_handle();
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
@@ -4065,10 +4079,10 @@ struct ModelRunner::Impl {
     if (!s) return s;
 
     if (g == 0) {
-      s = kernels::ops::apply_sampling_penalties_device_ctrl(
-          d_logits, dev.dec.d_pen_ids.as<int32_t>(), dev.dec.d_pen_cnts.as<int32_t>(),
-          &dev.dec.d_mtp_ctrl->pen_ctrl, kMaxPenaltyTokens, cs);
-      if (!s) return s;
+      if (pen_sl != nullptr && pen_sl->req && has_active_penalties(pen_sl->req->req.sampling)) {
+        s = apply_slot_penalties(*pen_sl, d_logits, cs);
+        if (!s) return s;
+      }
       int32_t* dist_ids = dev.dec.d_draft_dist_ids +
                           static_cast<size_t>(step) * kernels::ops::kMaxSamplingDistK;
       float* dist_probs = dev.dec.d_draft_dist_probs +
@@ -4113,19 +4127,20 @@ struct ModelRunner::Impl {
     const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
     const size_t s_idx = static_cast<size_t>(slot_id);
     const bool stochastic = (step_sp.temperature > 1e-6f && step_sp.top_k != 1);
+    const bool has_pen = has_active_penalties(step_sp);
     const bool use_uva = (uva_embed_dev_ptr[0] != nullptr && uva_embed_dev_ptr[1] != nullptr);
-
-    // Stage penalty tokens once on host (100% parity with target verify penalties!)
-    const int32_t n_pen_uniq = stage_slot_penalties_host(sl);
+    // Use zero-sync UVA CUDA Graph fast path when no penalties are active; when penalties ARE active,
+    // use the incremental per-step draft path so draft step i includes draft_toks[0..i-1] (exact K=0 parity!).
+    const bool use_uva_fast = use_uva && !has_pen;
 
     // Populate single ~260B MtpDraftDeviceCtrl on pinned host
     auto* ctrl = static_cast<MtpDraftDeviceCtrl*>(h_mtp_ctrl_stage.host_ptr);
     *ctrl = MtpDraftDeviceCtrl{};
     ctrl->tok_seq[0] = seed_token;
-    ctrl->pen_ctrl.num_unique = n_pen_uniq;
-    ctrl->pen_ctrl.repetition_penalty = step_sp.repetition_penalty;
-    ctrl->pen_ctrl.frequency_penalty = step_sp.frequency_penalty;
-    ctrl->pen_ctrl.presence_penalty = step_sp.presence_penalty;
+    ctrl->pen_ctrl.num_unique = 0;
+    ctrl->pen_ctrl.repetition_penalty = 1.0f;
+    ctrl->pen_ctrl.frequency_penalty = 0.0f;
+    ctrl->pen_ctrl.presence_penalty = 0.0f;
     for (uint32_t step = 0; step < k_steps; ++step) {
       const int32_t cache_pos = mtp_cache_pos + static_cast<int32_t>(step);
       const int32_t pos_val = mtp_rope_base + static_cast<int32_t>(step);
@@ -4145,7 +4160,7 @@ struct ModelRunner::Impl {
 
     auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
 
-    if (use_uva) {
+    if (use_uva_fast) {
       const int32_t first_blk = mtp_cache_pos / blk_sz;
       const int32_t last_blk = (mtp_cache_pos + static_cast<int32_t>(k_steps) - 1) / blk_sz;
       const int32_t num_blks = last_blk - first_blk + 1;
@@ -4158,19 +4173,6 @@ struct ModelRunner::Impl {
           (mtp_slot_graph_ok && rt_cfg.enable_cuda_graph && !gpus[0].mtp_graph_failed[s_idx] &&
            !gpus[1].mtp_graph_failed[s_idx] && tiered_graph_safe &&
            k_steps == mtp.active_steps());
-
-      auto upload_penalties_to_gpu = [&](int g) -> Status {
-        if (n_pen_uniq <= 0) return Status::ok();
-        auto& dev = gpus[static_cast<size_t>(g)];
-        void* cs = dev.compute_stream.native_handle();
-        Status ps = cuda_memcpy_async(dev.dec.d_pen_ids.data, h_pen_ids_stage.host_ptr,
-                                      static_cast<size_t>(n_pen_uniq) * sizeof(int32_t),
-                                      MemorySpace::Device, MemorySpace::PinnedHost, cs);
-        if (!ps) return ps;
-        return cuda_memcpy_async(dev.dec.d_pen_cnts.data, h_pen_cnts_stage.host_ptr,
-                                 static_cast<size_t>(n_pen_uniq) * sizeof(int32_t),
-                                 MemorySpace::Device, MemorySpace::PinnedHost, cs);
-      };
 
       if (graph_eligible && gpus[0].mtp_graph_warmed_up[s_idx]) {
         // Re-capture cleanly if configured mtp_steps changed
@@ -4236,15 +4238,13 @@ struct ModelRunner::Impl {
             auto& mc = dev.qsa_caches[static_cast<size_t>(mtp_qsa_idx)];
             void* cs = dev.compute_stream.native_handle();
             void* xs = dev.copy_stream.native_handle();
-            Status ps = upload_penalties_to_gpu(g);
-            if (!ps) return ps;
             std::vector<int32_t> hot_slots;
             if (is_tiered) {
               if (dev.kv_copy_ev_recorded) {
                 dev.kv_copy_ev.wait_on(dev.compute_stream);
               }
               bool dummy_ev = false;
-              ps = host::kv_tier_prepare_write_slots_paged(
+              Status ps = host::kv_tier_prepare_write_slots_paged(
                   kv_tier, g, mtp_qsa_idx, mtp_refs.data(), num_blks,
                   dev.d_layer_block_tables[static_cast<size_t>(mtp_qsa_idx)], max_blocks_per_slot,
                   mc.k_pool.data, mc.v_pool.data,
@@ -4277,10 +4277,8 @@ struct ModelRunner::Impl {
 
       // Eager zero-host-sync GPU-resident K-step loop (1 run_dual_gpu + 1 sync total!)
       Status st = run_dual_gpu([&](int g) -> Status {
-        Status s = upload_penalties_to_gpu(g);
-        if (!s) return s;
-        s = execute_mtp_draft_k_steps_on_gpu(g, slot_id, mtp_cache_pos, k_steps,
-                                             /*graph_capture_mode=*/false);
+        Status s = execute_mtp_draft_k_steps_on_gpu(g, slot_id, mtp_cache_pos, k_steps,
+                                                    /*graph_capture_mode=*/false);
         if (!s) return s;
         return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
@@ -4294,27 +4292,30 @@ struct ModelRunner::Impl {
       return Status::ok();
     }
 
-    // Safe non-UVA fallback: per-step host embedding memcpy + GPU draft sampling
+    // Incremental per-step draft path (used when penalties are active OR UVA is unavailable):
+    // updates temporary generated token counts after each draft token so step i sees draft[0..i-1]!
     Status prep_st = run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       void* cs = dev.compute_stream.native_handle();
-      Status s = cuda_memcpy_async(dev.dec.d_mtp_ctrl, h_mtp_ctrl_stage.host_ptr,
-                                   sizeof(MtpDraftDeviceCtrl), MemorySpace::Device,
-                                   MemorySpace::PinnedHost, cs);
-      if (!s) return s;
-      if (n_pen_uniq > 0 && g == 0) {
-        s = cuda_memcpy_async(dev.dec.d_pen_ids.data, h_pen_ids_stage.host_ptr,
-                              static_cast<size_t>(n_pen_uniq) * sizeof(int32_t),
-                              MemorySpace::Device, MemorySpace::PinnedHost, cs);
-        if (!s) return s;
-        s = cuda_memcpy_async(dev.dec.d_pen_cnts.data, h_pen_cnts_stage.host_ptr,
-                              static_cast<size_t>(n_pen_uniq) * sizeof(int32_t),
-                              MemorySpace::Device, MemorySpace::PinnedHost, cs);
-        if (!s) return s;
-      }
-      return Status::ok();
+      return cuda_memcpy_async(dev.dec.d_mtp_ctrl, h_mtp_ctrl_stage.host_ptr,
+                               sizeof(MtpDraftDeviceCtrl), MemorySpace::Device,
+                               MemorySpace::PinnedHost, cs);
     });
     if (!prep_st) return prep_st;
+
+    struct TempDraftCountGuard {
+      std::unordered_map<int32_t, int32_t>& counts;
+      std::vector<int32_t> added;
+      ~TempDraftCountGuard() {
+        for (int32_t tid : added) {
+          auto it = counts.find(tid);
+          if (it != counts.end()) {
+            if (it->second <= 1) counts.erase(it);
+            else it->second -= 1;
+          }
+        }
+      }
+    } draft_cnt_guard{sl.generated_tok_counts, {}};
 
     int32_t cur_tok = seed_token;
     for (uint32_t step = 0; step < k_steps; ++step) {
@@ -4332,13 +4333,17 @@ struct ModelRunner::Impl {
       std::memcpy(h_pos_stage.host_ptr, pos3, sizeof(pos3));
 
       Status st = run_dual_gpu([&](int g) -> Status {
-        Status s = execute_mtp_draft_step_fallback_on_gpu(g, slot_id, cache_pos, step);
+        Status s = execute_mtp_draft_step_fallback_on_gpu(g, slot_id, cache_pos, step, &sl);
         if (!s) return s;
         return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
       if (!st) return st;
       const int32_t next_draft = h_stage_i32[17];
       out_draft_tokens.push_back(next_draft);
+      if (has_pen) {
+        sl.generated_tok_counts[next_draft] += 1;
+        draft_cnt_guard.added.push_back(next_draft);
+      }
       cur_tok = next_draft;
     }
     out_has_draft_dist = stochastic;
@@ -5051,61 +5056,244 @@ struct ModelRunner::Impl {
     return false;
   }
 
-  int32_t stage_slot_penalties_host(SlotState& sl) {
-    if (!sl.req) return 0;
+  static constexpr int32_t kQwen4ThinkOpenId = 248068;
+  static constexpr int32_t kQwen4ThinkCloseId = 248069;
+
+  uint32_t effective_mtp_steps(const SlotState& sl) const {
+    const uint32_t server_k = mtp.active_steps();
+    if (!sl.req || sl.req->req.mtp_steps_override < 0) return server_k;
+    return std::min<uint32_t>(static_cast<uint32_t>(sl.req->req.mtp_steps_override), server_k);
+  }
+
+  void apply_thinking_budget_override(SlotState& sl, int32_t& tok) const {
+    const int32_t budget = sl.req ? sl.req->req.thinking_budget_tokens : 0;
+    if (budget <= 0) return;
+    if (sl.in_thinking) {
+      if (tok == kQwen4ThinkCloseId) {
+        sl.in_thinking = false;
+        return;
+      }
+      if (is_stop_token(sl, tok)) return;
+      if (sl.thinking_tokens_generated >= budget) {
+        // Hard thinking budget reached -> force closing </think> so model transitions to answer!
+        tok = kQwen4ThinkCloseId;
+        sl.in_thinking = false;
+        return;
+      }
+      sl.thinking_tokens_generated += 1;
+    } else if (tok == kQwen4ThinkOpenId) {
+      sl.in_thinking = true;
+    }
+  }
+
+  static bool has_active_penalties(const kernels::ops::SamplingParams& sp) {
+    return sp.repetition_penalty != 1.0f || sp.frequency_penalty != 0.0f ||
+           sp.presence_penalty != 0.0f;
+  }
+
+  void stage_slot_penalties_host(const SlotState& sl,
+                                 int32_t& out_gen_count,
+                                 int32_t& out_prompt_only_count,
+                                 const std::unordered_set<int32_t>* exclude_ids = nullptr) {
+    out_gen_count = 0;
+    out_prompt_only_count = 0;
+    if (!sl.req) return;
     const auto& sp = sl.req->req.sampling;
-    if (sp.repetition_penalty == 1.0f && sp.frequency_penalty == 0.0f &&
-        sp.presence_penalty == 0.0f) {
-      return 0;
-    }
-    if (!h_pen_ids_stage.host_ptr || !h_pen_cnts_stage.host_ptr) {
-      return 0;
-    }
+    if (!has_active_penalties(sp)) return;
+    if (!h_pen_ids_stage.host_ptr || !h_pen_cnts_stage.host_ptr) return;
+
     auto* h_ids = static_cast<int32_t*>(h_pen_ids_stage.host_ptr);
     auto* h_cnts = static_cast<int32_t*>(h_pen_cnts_stage.host_ptr);
-    int32_t n_uniq = 0;
+    int32_t n = 0;
 
-    if (sp.repetition_penalty != 1.0f && sl.generated_tok_counts.empty()) {
-      // Include recent prompt tokens for repetition_penalty on first token
-      std::unordered_map<int32_t, int32_t> tmp;
-      const size_t start = (sl.context.size() > 2048) ? (sl.context.size() - 2048) : 0;
-      for (size_t i = start; i < sl.context.size(); ++i) tmp[sl.context[i]] += 1;
-      for (const auto& [tid, cnt] : tmp) {
-        if (n_uniq >= kMaxPenaltyTokens) break;
-        h_ids[n_uniq] = tid;
-        h_cnts[n_uniq] = cnt;
-        ++n_uniq;
-      }
-    } else {
-      for (const auto& [tid, cnt] : sl.generated_tok_counts) {
-        if (n_uniq >= kMaxPenaltyTokens) break;
-        h_ids[n_uniq] = tid;
-        h_cnts[n_uniq] = cnt;
-        ++n_uniq;
-      }
+    // 1. All generated tokens (receive rep_pen + freq_pen + pres_pen in ONE pass)
+    for (const auto& [tid, cnt] : sl.generated_tok_counts) {
+      if (cnt <= 0) continue;
+      if (exclude_ids && exclude_ids->find(tid) != exclude_ids->end()) continue;
+      if (n >= kMaxPenaltyTokens) break;
+      h_ids[n] = tid;
+      h_cnts[n] = cnt;
+      ++n;
     }
-    return n_uniq;
+    out_gen_count = n;
+
+    // 2. Prompt-only tokens disjoint from generated_tok_counts (receive ONLY repetition_penalty,
+    //    retained across EVERY generated token rather than dropped after token #0!)
+    if (sp.repetition_penalty != 1.0f) {
+      for (int32_t tid : sl.prompt_unique_tokens) {
+        if (n >= kMaxPenaltyTokens) break;
+        if (exclude_ids && exclude_ids->find(tid) != exclude_ids->end()) continue;
+        if (sl.generated_tok_counts.find(tid) != sl.generated_tok_counts.end()) continue;
+        h_ids[n] = tid;
+        h_cnts[n] = 1;
+        ++n;
+      }
+      out_prompt_only_count = n - out_gen_count;
+    }
   }
 
   Status apply_slot_penalties(SlotState& sl, TensorView logits_view, void* cs) {
     if (!sl.req) return Status::ok();
     const auto& sp = sl.req->req.sampling;
+    if (!has_active_penalties(sp)) return Status::ok();
     auto& dev0 = gpus[0];
     if (!dev0.dec.allocated) return Status::ok();
-    const int32_t n_uniq = stage_slot_penalties_host(sl);
-    if (n_uniq <= 0) return Status::ok();
+
+    int32_t gen_n = 0;
+    int32_t po_n = 0;
+    stage_slot_penalties_host(sl, gen_n, po_n, nullptr);
+    const int32_t total = gen_n + po_n;
+    if (total <= 0) return Status::ok();
 
     Status st = cuda_memcpy_async(dev0.dec.d_pen_ids.data, h_pen_ids_stage.host_ptr,
-                                  static_cast<size_t>(n_uniq) * sizeof(int32_t),
+                                  static_cast<size_t>(total) * sizeof(int32_t),
                                   MemorySpace::Device, MemorySpace::PinnedHost, cs);
     if (!st) return st;
     st = cuda_memcpy_async(dev0.dec.d_pen_cnts.data, h_pen_cnts_stage.host_ptr,
-                           static_cast<size_t>(n_uniq) * sizeof(int32_t), MemorySpace::Device,
+                           static_cast<size_t>(total) * sizeof(int32_t), MemorySpace::Device,
                            MemorySpace::PinnedHost, cs);
     if (!st) return st;
-    return kernels::ops::apply_sampling_penalties(
-        logits_view, dev0.dec.d_pen_ids.as<int32_t>(), dev0.dec.d_pen_cnts.as<int32_t>(), n_uniq,
-        sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+
+    const auto* d_ids = dev0.dec.d_pen_ids.as<int32_t>();
+    const auto* d_cnts = dev0.dec.d_pen_cnts.as<int32_t>();
+    if (gen_n > 0) {
+      st = kernels::ops::apply_sampling_penalties(
+          logits_view, d_ids, d_cnts, gen_n,
+          sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+      if (!st) return st;
+    }
+    if (po_n > 0) {
+      st = kernels::ops::apply_sampling_penalties(
+          logits_view, d_ids + gen_n, d_cnts + gen_n, po_n,
+          sp.repetition_penalty, 0.0f, 0.0f, cs);
+      if (!st) return st;
+    }
+    return Status::ok();
+  }
+
+  // Exact per-row incremental penalties for MTP verify rows 0..K:
+  // Row r receives exact counts from (prompt + base generated_tok_counts + draft_toks[0..r-1]),
+  // matching K=0 bit-for-bit with ZERO host-device races and ZERO GPU syncs!
+  Status apply_slot_penalties_verify(SlotState& sl,
+                                     TensorView verify_logits_0,
+                                     const std::vector<int32_t>& draft_toks,
+                                     void* cs) {
+    if (!sl.req) return Status::ok();
+    const auto& sp = sl.req->req.sampling;
+    if (!has_active_penalties(sp)) return Status::ok();
+    if (draft_toks.empty()) return apply_slot_penalties(sl, verify_logits_0, cs);
+    auto& dev0 = gpus[0];
+    if (!dev0.dec.allocated || !h_pen_ids_stage.host_ptr || !h_pen_cnts_stage.host_ptr) {
+      return Status::ok();
+    }
+
+    // Collect unique draft tokens (<= K <= 4) so they are excluded from the shared multi-row pass
+    // and applied ONCE per row with exact cumulative counts (zero double-rounding!).
+    std::vector<int32_t> uniq_drafts;
+    uniq_drafts.reserve(draft_toks.size());
+    std::unordered_set<int32_t> excl;
+    for (int32_t dt : draft_toks) {
+      if (excl.insert(dt).second) uniq_drafts.push_back(dt);
+    }
+
+    int32_t gen_n = 0;
+    int32_t po_n = 0;
+    stage_slot_penalties_host(sl, gen_n, po_n, &excl);
+    const int32_t base_total = gen_n + po_n;
+    auto* d_ids = dev0.dec.d_pen_ids.as<int32_t>();
+    auto* d_cnts = dev0.dec.d_pen_cnts.as<int32_t>();
+
+    if (base_total > 0) {
+      Status st = cuda_memcpy_async(d_ids, h_pen_ids_stage.host_ptr,
+                                    static_cast<size_t>(base_total) * sizeof(int32_t),
+                                    MemorySpace::Device, MemorySpace::PinnedHost, cs);
+      if (!st) return st;
+      st = cuda_memcpy_async(d_cnts, h_pen_cnts_stage.host_ptr,
+                             static_cast<size_t>(base_total) * sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::PinnedHost, cs);
+      if (!st) return st;
+      if (gen_n > 0) {
+        st = kernels::ops::apply_sampling_penalties(
+            verify_logits_0, d_ids, d_cnts, gen_n,
+            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+        if (!st) return st;
+      }
+      if (po_n > 0) {
+        st = kernels::ops::apply_sampling_penalties(
+            verify_logits_0, d_ids + gen_n, d_cnts + gen_n, po_n,
+            sp.repetition_penalty, 0.0f, 0.0f, cs);
+        if (!st) return st;
+      }
+    }
+
+    // Disjoint per-row slices in [kMaxPenaltyTokens .. kMaxPenaltyTokens + kPenaltyExtraSlots)
+    auto* h_ids = static_cast<int32_t*>(h_pen_ids_stage.host_ptr);
+    auto* h_cnts = static_cast<int32_t*>(h_pen_cnts_stage.host_ptr);
+    int32_t extra_off = kMaxPenaltyTokens;
+    const int32_t n_rows = static_cast<int32_t>(draft_toks.size()) + 1;
+    std::vector<int32_t> row_gen_ids, row_gen_cnts, row_po_ids;
+    row_gen_ids.reserve(uniq_drafts.size());
+    row_gen_cnts.reserve(uniq_drafts.size());
+    row_po_ids.reserve(uniq_drafts.size());
+
+    for (int32_t r = 0; r < n_rows; ++r) {
+      row_gen_ids.clear();
+      row_gen_cnts.clear();
+      row_po_ids.clear();
+      for (int32_t tid : uniq_drafts) {
+        int32_t cnt = 0;
+        auto git = sl.generated_tok_counts.find(tid);
+        if (git != sl.generated_tok_counts.end()) cnt += git->second;
+        for (int32_t j = 0; j < r; ++j) {
+          if (draft_toks[static_cast<size_t>(j)] == tid) ++cnt;
+        }
+        if (cnt > 0) {
+          row_gen_ids.push_back(tid);
+          row_gen_cnts.push_back(cnt);
+        } else if (sp.repetition_penalty != 1.0f &&
+                   sl.prompt_unique_set.find(tid) != sl.prompt_unique_set.end()) {
+          row_po_ids.push_back(tid);
+        }
+      }
+      const int32_t r_gen_n = static_cast<int32_t>(row_gen_ids.size());
+      const int32_t r_po_n = static_cast<int32_t>(row_po_ids.size());
+      const int32_t rn = r_gen_n + r_po_n;
+      if (rn <= 0 || extra_off + rn > kMaxPenaltyTokens + kPenaltyExtraSlots) continue;
+
+      for (int32_t i = 0; i < r_gen_n; ++i) {
+        h_ids[extra_off + i] = row_gen_ids[static_cast<size_t>(i)];
+        h_cnts[extra_off + i] = row_gen_cnts[static_cast<size_t>(i)];
+      }
+      for (int32_t i = 0; i < r_po_n; ++i) {
+        h_ids[extra_off + r_gen_n + i] = row_po_ids[static_cast<size_t>(i)];
+        h_cnts[extra_off + r_gen_n + i] = 1;
+      }
+
+      Status st = cuda_memcpy_async(d_ids + extra_off, h_ids + extra_off,
+                                    static_cast<size_t>(rn) * sizeof(int32_t),
+                                    MemorySpace::Device, MemorySpace::PinnedHost, cs);
+      if (!st) return st;
+      st = cuda_memcpy_async(d_cnts + extra_off, h_cnts + extra_off,
+                             static_cast<size_t>(rn) * sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::PinnedHost, cs);
+      if (!st) return st;
+
+      TensorView row_logits = verify_logits_0.slice_dim0(r, 1);
+      if (r_gen_n > 0) {
+        st = kernels::ops::apply_sampling_penalties(
+            row_logits, d_ids + extra_off, d_cnts + extra_off, r_gen_n,
+            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+        if (!st) return st;
+      }
+      if (r_po_n > 0) {
+        st = kernels::ops::apply_sampling_penalties(
+            row_logits, d_ids + extra_off + r_gen_n, d_cnts + extra_off + r_gen_n, r_po_n,
+            sp.repetition_penalty, 0.0f, 0.0f, cs);
+        if (!st) return st;
+      }
+      extra_off += rn;
+    }
+    return Status::ok();
   }
 
   void update_slot_snapshot(const SlotState& sl) {
@@ -5237,7 +5425,7 @@ struct ModelRunner::Impl {
     st_tok.ttft_ms = sl.ttft_ms;
     st_tok.decode_tps = own_decode_tps;
     st_tok.raw_tps_no_mtp = own_raw_tps;
-    st_tok.mtp_accept_rate = mtp.acceptance_rate();
+    st_tok.mtp_accept_rate = (effective_mtp_steps(sl) > 0) ? mtp.acceptance_rate() : 0.0;
     st_tok.prefix_cache_hit_tokens = static_cast<uint32_t>(sl.prefix_hit_tokens);
     st_tok.qsa_hot_hit_rate = kv_tier.stats().hot_hit_rate;
     st_tok.vit_encode_ms = sl.vit_encode_ms;
@@ -5253,7 +5441,7 @@ struct ModelRunner::Impl {
       inf_stats.prefill_tps = sl.prefill_tps;
       inf_stats.last_ttft_ms = sl.ttft_ms;
       inf_stats.active_context_len = sum_active_context_tokens();
-      inf_stats.total_tokens_generated += 1;
+      if (tid >= 0) inf_stats.total_tokens_generated += 1;
     }
 
     if (sl.req) {
@@ -5262,6 +5450,7 @@ struct ModelRunner::Impl {
   }
 
   Status initialize_admitted_slot(SlotState& sl, uint32_t current_active_count) {
+    (void)current_active_count;
     const auto& greq = sl.req->req;
     const int32_t sid = sl.slot_id;
 
@@ -5421,10 +5610,45 @@ struct ModelRunner::Impl {
     host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
                                      sl.prompt_pos_3xT, sl.mrope_delta);
 
+    // Detect initial <think> state from prompt suffix (handles enabled, disabled, and prefills).
+    sl.in_thinking = false;
+    sl.thinking_tokens_generated = 0;
+    for (int32_t pos = sl.prompt_len - 1; pos >= 0; --pos) {
+      const int32_t tid = sl.context[static_cast<size_t>(pos)];
+      if (tid == kQwen4ThinkOpenId) {
+        sl.in_thinking = true;
+        break;
+      }
+      if (tid == kQwen4ThinkCloseId || tid == 248046) {
+        sl.in_thinking = false;
+        break;
+      }
+    }
+
+    // Track unique prompt tokens ONCE at admission (most-recent-first, capped at kMaxPenaltyTokens)
+    // so repetition_penalty applies consistently to prompt + generated tokens across EVERY step!
+    sl.prompt_unique_tokens.clear();
+    sl.prompt_unique_set.clear();
+    if (greq.sampling.repetition_penalty != 1.0f && sl.prompt_len > 0) {
+      const size_t cap = std::min<size_t>(static_cast<size_t>(sl.prompt_len),
+                                          static_cast<size_t>(kMaxPenaltyTokens));
+      sl.prompt_unique_tokens.reserve(cap);
+      sl.prompt_unique_set.reserve(cap);
+      for (int32_t pos = sl.prompt_len - 1;
+           pos >= 0 && static_cast<int32_t>(sl.prompt_unique_tokens.size()) < kMaxPenaltyTokens;
+           --pos) {
+        const int32_t tid = sl.context[static_cast<size_t>(pos)];
+        if (sl.prompt_unique_set.insert(tid).second) {
+          sl.prompt_unique_tokens.push_back(tid);
+        }
+      }
+    }
+
     const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
-    // Only prefill MTP layer 10 when running solo (B==1); concurrent slots activate local MTP cleanly if B drops to 1!
-    sl.mtp_full_synced = (current_active_count == 1 && use_mtp);
-    sl.mtp_ready_for_draft = sl.mtp_full_synced;
+    // Always prefill per-slot MTP layer 10 KV even when B>=2 so Radix snapshots capture synced
+    // MTP KV and multi-turn solo follow-ups (e.g. dsh Turn 2+ after concurrent title-gen) run at full speed!
+    sl.mtp_full_synced = use_mtp;
+    sl.mtp_ready_for_draft = use_mtp;
     sl.qsa_seq_len = 0;
     sl.mtp_seq_len = 0;
 
@@ -5467,18 +5691,21 @@ struct ModelRunner::Impl {
         } else {
           sl.prefix_hit_tokens = matched_prompt_toks;
           sl.qsa_seq_len = restored_qsa_sl;
-          if (sl.mtp_full_synced && restored_mtp_sl != sl.prefix_hit_tokens - 1) {
-            // Snapshot was captured while B>=2 or mtp=0 (mtp_seq_len != prefix_hit - 1):
-            // re-enable clean local MTP from 0 instead of indexing unpopulated MTP KV slots!
-            sl.mtp_full_synced = false;
-            sl.mtp_ready_for_draft = false;
-            sl.mtp_seq_len = 0;
-            log_diag("ait-radix",
-                     "mtp_desync_fallback id=" + greq.request_id +
-                         " matched=" + std::to_string(sl.prefix_hit_tokens) +
-                         " restored_mtp_sl=" + std::to_string(restored_mtp_sl));
+          if (sl.mtp_full_synced) {
+            if (restored_mtp_sl == sl.prefix_hit_tokens - 1) {
+              sl.mtp_seq_len = restored_mtp_sl;
+            } else if (restored_mtp_sl > 0 && restored_mtp_sl < sl.prefix_hit_tokens - 1) {
+              // Legacy/partial MTP snapshot: continue populating MTP KV contiguously from
+              // restored_mtp_sl across the new suffix instead of poisoning subsequent turns!
+              sl.mtp_seq_len = restored_mtp_sl;
+            } else {
+              // Legacy snapshot with mtp_seq_len==0 (or out-of-range): cleanly reset MTP layer 10
+              // and populate it on the newly prefilled suffix so MTP recovers cleanly!
+              reset_slot_mtp_cache(sid);
+              sl.mtp_seq_len = 0;
+            }
           } else {
-            sl.mtp_seq_len = restored_mtp_sl;
+            sl.mtp_seq_len = 0;
           }
           log_diag("ait-radix",
                    "hit id=" + greq.request_id + " snap=" + std::to_string(match.snapshot_id) +
@@ -5570,25 +5797,20 @@ struct ModelRunner::Impl {
               MemorySpace::Host, -1);
         }
 
-        ArenaScope vit_out_scope0(gpus[0].arena);
-        ArenaScope vit_out_scope1(gpus[1].arena);
         DeviceArena* arenas[2] = {&gpus[0].arena, &gpus[1].arena};
         CudaStream* streams[2] = {&gpus[0].compute_stream, &gpus[1].compute_stream};
-        TensorView vis_emb0, vis_emb1;
-        Status st = vision_streamer.encode(sub_batch, arenas, streams, comm, vis_emb0, vis_emb1,
-                                           sl.vit_encode_ms, sl.vit_h2d_ms);
-        if (!st) return st;
-
         std::vector<uint16_t> miss_host_emb;
-        if (!vis_emb0.empty()) {
-          miss_host_emb.resize(vis_emb0.nbytes() / sizeof(uint16_t));
-          st = cuda_memcpy_async(miss_host_emb.data(), vis_emb0.data, vis_emb0.nbytes(),
-                                 MemorySpace::Host, MemorySpace::Device,
-                                 gpus[0].compute_stream.native_handle());
-          if (!st) return st;
-          st = gpus[0].compute_stream.synchronize();
-          if (!st) return st;
+        const std::atomic<bool>* cancel_ptr =
+            (sl.req && sl.req->external_cancel) ? sl.req->external_cancel.get()
+                                                : (sl.req ? &sl.req->cancelled : nullptr);
+        Status st = vision_streamer.encode_to_host(sub_batch, arenas, streams, comm,
+                                                   miss_host_emb, sl.vit_encode_ms, sl.vit_h2d_ms,
+                                                   cancel_ptr);
+        if (!st) {
+          if (sl.req && sl.req->is_cancelled()) return Status::ok();
+          return st;
         }
+        if (sl.req && sl.req->is_cancelled()) return Status::ok();
 
         size_t elem_off = 0;
         for (size_t idx : miss_items) {
@@ -5650,12 +5872,13 @@ struct ModelRunner::Impl {
             sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
             sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
             sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+        const int32_t mtp_bstart = sl.mtp_seq_len;
         Status mst = prefill_mtp_layer_chunk(
-            sid, sl.context.data() + sl.prefix_hit_tokens, bpos, 1, bpos3, d_h39_slot,
+            sid, sl.context.data() + sl.prefix_hit_tokens, mtp_bstart, 1, bpos3, d_h39_slot,
             sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
             sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
         if (!mst) return mst;
-        sl.mtp_seq_len = bpos + 1;
+        sl.mtp_seq_len = mtp_bstart + 1;
       } else {
         const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
         if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
@@ -5851,12 +6074,13 @@ struct ModelRunner::Impl {
                       chunk_pos.data() + static_cast<size_t>(d) * static_cast<size_t>(cur_len),
                       static_cast<size_t>(mtp_n) * sizeof(int32_t));
         }
+        const int32_t mtp_start = sl.mtp_seq_len;
         st = prefill_mtp_layer_chunk(
-            sid, sl.context.data() + pos + 1, pos, mtp_n, mtp_pos.data(), mtp_h_in,
+            sid, sl.context.data() + pos + 1, mtp_start, mtp_n, mtp_pos.data(), mtp_h_in,
             sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
             sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
         if (!st) return st;
-        sl.mtp_seq_len = std::max(sl.mtp_seq_len, pos + mtp_n);
+        sl.mtp_seq_len = mtp_start + mtp_n;
         if (need_final_h39) {
           st = run_dual_gpu([&](int g) -> Status {
             TensorView last_h = chunk_h39[g].slice_dim0(cur_len - 1, 1);
@@ -5920,12 +6144,13 @@ struct ModelRunner::Impl {
               sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
               sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
+          const int32_t mtp_bstart = sl.mtp_seq_len;
           st = prefill_mtp_layer_chunk(
-              sid, sl.context.data() + cur_snap_target, bpos, 1, bpos3, d_h39_slot,
+              sid, sl.context.data() + cur_snap_target, mtp_bstart, 1, bpos3, d_h39_slot,
               sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
               sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
           if (!st) return st;
-          sl.mtp_seq_len = bpos + 1;
+          sl.mtp_seq_len = mtp_bstart + 1;
         }
         ++sl.next_snapshot_idx;
 
@@ -5981,6 +6206,7 @@ struct ModelRunner::Impl {
       inf_stats.total_prompt_tokens += static_cast<uint64_t>(sl.prompt_len);
     }
 
+    apply_thinking_budget_override(sl, first_tok);
     sl.context.push_back(first_tok);
     sl.generated_tok_counts[first_tok] += 1;
     sl.last_tok = first_tok;
@@ -6003,15 +6229,16 @@ struct ModelRunner::Impl {
     return Status::ok();
   }
 
-  // Fast Path B == 1: 100% preserved MTP K=3 + CUDA Graph single-slot decode step!
+  // Fast Path B == 1: 100% preserved MTP K=0..4 + CUDA Graph single-slot decode step!
   Status step_single_slot_decode(SlotState& sl) {
     const int32_t sid = sl.slot_id;
     const auto& greq = sl.req->req;
-    const bool use_mtp = (mtp.active_steps() > 0 && gpus[0].mtp_weights.available);
+    const uint32_t slot_mtp_k = effective_mtp_steps(sl);
+    const bool use_mtp = (slot_mtp_k > 0 && gpus[0].mtp_weights.available);
     const bool do_time = profile_timing;
     const auto step_wall_t0 = std::chrono::steady_clock::now();
 
-    // Seamlessly re-enable MTP K=3 if this slot previously stepped in batched B>=2 mode!
+    // Seamlessly re-enable MTP if this slot previously stepped in batched B>=2 mode!
     if (use_mtp && !sl.mtp_ready_for_draft) {
       reset_slot_mtp_cache(sid);
       sl.mtp_seq_len = 0;
@@ -6022,20 +6249,44 @@ struct ModelRunner::Impl {
     const uint32_t rem_tokens = greq.max_new_tokens - sl.generated_count;
     const uint32_t ctx_rem = rt_cfg.max_context - static_cast<uint32_t>(sl.context.size());
     const uint32_t max_step_tokens = std::min<uint32_t>(rem_tokens, ctx_rem);
-    const uint32_t k_mtp = (use_mtp && max_step_tokens > 1)
-                               ? std::min<uint32_t>(mtp.active_steps(), max_step_tokens - 1)
-                               : 0U;
+    uint32_t k_mtp = (use_mtp && max_step_tokens > 1)
+                         ? std::min<uint32_t>(slot_mtp_k, max_step_tokens - 1)
+                         : 0U;
+    // Clamp speculative horizon when approaching a hard thinking_budget_tokens boundary so
+    // forcing </think> happens cleanly on an exact single-token step with zero state desync!
+    if (greq.thinking_budget_tokens > 0) {
+      if (sl.in_thinking) {
+        const int32_t think_rem =
+            std::max<int32_t>(0, greq.thinking_budget_tokens - sl.thinking_tokens_generated);
+        if (think_rem <= 1) {
+          k_mtp = 0U;
+        } else {
+          k_mtp = std::min<uint32_t>(k_mtp, static_cast<uint32_t>(think_rem - 1));
+        }
+      } else if (sl.thinking_tokens_generated < greq.thinking_budget_tokens) {
+        // Guard the case where <think> is emitted mid-batch on a very small budget.
+        const int32_t think_rem = greq.thinking_budget_tokens - sl.thinking_tokens_generated;
+        k_mtp = std::min<uint32_t>(k_mtp, static_cast<uint32_t>(think_rem));
+      }
+    }
     const int32_t step_start_pos = static_cast<int32_t>(sl.context.size()) - 1;
     const int32_t mtp_cache_pos = sl.mtp_seq_len;
     const int32_t mtp_rope_base = (step_start_pos - 1) + sl.mrope_delta;
 
     // Pre-allocate physical blocks for full verify & MTP draft window
-    const int32_t max_pos_needed =
+    int32_t max_pos_needed =
         std::max(step_start_pos, mtp_cache_pos) + static_cast<int32_t>(k_mtp) + 1;
     if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
-      emit_slot_token(sl, sl.last_tok, true, "length", 0.0, 0.0, 0.0);
-      complete_and_free_slot(sl, Status::ok());
-      return Status::ok();
+      if (k_mtp > 0U) {
+        k_mtp = 0U;
+        max_pos_needed = std::max(step_start_pos, mtp_cache_pos) + 1;
+      }
+      if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
+        // Pool exhausted -> emit finish-only sentinel (-1) so sl.last_tok is NEVER duplicated!
+        emit_slot_token(sl, -1, true, "length", 0.0, 0.0, 0.0);
+        complete_and_free_slot(sl, Status::ok());
+        return Status::ok();
+      }
     }
 
     auto step_sp = greq.sampling;
@@ -6142,7 +6393,7 @@ struct ModelRunner::Impl {
       const auto ver_t0 = std::chrono::steady_clock::now();
       auto& dev0 = gpus[0];
       void* cs0 = dev0.compute_stream.native_handle();
-      st = apply_slot_penalties(sl, verify_logits[0], cs0);
+      st = apply_slot_penalties_verify(sl, verify_logits[0], draft_toks, cs0);
       if (!st) return st;
       const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
       std::memcpy(h_stage_i32 + 0, draft_toks.data(),
@@ -6213,7 +6464,8 @@ struct ModelRunner::Impl {
     }
     const double dec_sec = std::chrono::duration<double>(step_now - sl.first_tok_time).count();
     for (size_t i = 0; i < accepted.size(); ++i) {
-      const int32_t tok = accepted[i];
+      int32_t tok = accepted[i];
+      apply_thinking_budget_override(sl, tok);
       sl.context.push_back(tok);
       sl.generated_tok_counts[tok] += 1;
       sl.last_tok = tok;
@@ -6237,8 +6489,10 @@ struct ModelRunner::Impl {
         return Status::ok();
       }
     }
-    if (sl.generated_count % 8 == 0) {
+    if (sl.generated_count <= 16 || sl.generated_count % 4 == 0) {
       update_slot_snapshot(sl);
+    }
+    if (sl.generated_count % 8 == 0) {
       publish_telemetry();
     }
     return Status::ok();
@@ -6255,12 +6509,10 @@ struct ModelRunner::Impl {
         complete_and_free_slot(sl, Status::ok());
         continue;
       }
-      sl.mtp_full_synced = false;
-      sl.mtp_ready_for_draft = false;
       const int32_t req_toks = sl.qsa_seq_len + 1;
       if (!ensure_and_sync_slot_blocks(sid, req_toks)) {
-        // Pool completely full across concurrent conversations -> gracefully finish this slot
-        emit_slot_token(sl, sl.last_tok, true, "length", 0.0, 0.0, 0.0);
+        // Pool completely full across concurrent conversations -> finish cleanly with sentinel (-1)!
+        emit_slot_token(sl, -1, true, "length", 0.0, 0.0, 0.0);
         complete_and_free_slot(sl, Status::ok());
         continue;
       }
@@ -6271,6 +6523,13 @@ struct ModelRunner::Impl {
     if (B == 0) return Status::ok();
     if (B == 1) return step_single_slot_decode(slots[static_cast<size_t>(active_ids[0])]);
 
+    // Only invalidate MTP sync once we actually execute a multi-slot B>=2 batched step.
+    for (int32_t sid : active_ids) {
+      auto& sl = slots[static_cast<size_t>(sid)];
+      sl.mtp_full_synced = false;
+      sl.mtp_ready_for_draft = false;
+    }
+
     // 2. ONE unified 40-layer dual-GPU batched forward pass (M = B)!
     const auto step_t0 = std::chrono::steady_clock::now();
     Status st = forward_40_layers_batched(active_ids);
@@ -6280,14 +6539,20 @@ struct ModelRunner::Impl {
     auto& dev0 = gpus[0];
     void* cs0 = dev0.compute_stream.native_handle();
     bool all_greedy = true;
+    bool pen_stage_busy = false;
     for (int32_t b = 0; b < B; ++b) {
       auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
       const auto& sp = sl.req->req.sampling;
       if (sp.temperature > 0.0f) all_greedy = false;
-      if (sp.repetition_penalty != 1.0f || sp.frequency_penalty != 0.0f ||
-          sp.presence_penalty != 0.0f) {
+      if (has_active_penalties(sp)) {
+        if (pen_stage_busy) {
+          // Ensure prior slot's H2D penalty upload completed before reusing h_pen_ids_stage!
+          st = dev0.compute_stream.synchronize();
+          if (!st) return st;
+        }
         st = apply_slot_penalties(sl, dev0.dec.d_logits.slice_dim0(b, 1), cs0);
         if (!st) return st;
+        pen_stage_busy = true;
       }
     }
 
@@ -6347,7 +6612,8 @@ struct ModelRunner::Impl {
     uint32_t max_gen = 0;
     for (int32_t b = 0; b < B; ++b) {
       auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
-      const int32_t tok = h_toks[b];
+      int32_t tok = h_toks[b];
+      apply_thinking_budget_override(sl, tok);
       sl.qsa_seq_len += 1;
       sl.context.push_back(tok);
       sl.generated_tok_counts[tok] += 1;
@@ -6439,20 +6705,23 @@ struct ModelRunner::Impl {
           continue;
         }
 
-        // Admit next FIFO pending requests while slots & shared physical blocks are available!
+        // Non-HOL admission with bounded aging:
+        // Prefer FIFO head when it fits shared KV blocks; if head cannot fit yet, scan queued
+        // requests for smaller prompts that DO fit (up to kMaxHolBypasses / kMaxHolWaitSec on
+        // head so large prompts never starve!).
         const int32_t blk_sz = std::max<int32_t>(1, model_cfg.qsa_block_size);
+        constexpr uint32_t kMaxHolBypasses = 8;
+        constexpr double kMaxHolWaitSec = 30.0;
         while (!pause_requested && cur_active < static_cast<uint32_t>(max_slots) &&
                !pending_queue.empty()) {
-          auto front = pending_queue.front();
-          if (front->is_cancelled()) {
+          while (!pending_queue.empty() && pending_queue.front()->is_cancelled()) {
+            auto c = pending_queue.front();
             pending_queue.pop_front();
-            front->finish(Status::ok());
+            c->finish(Status::ok());
             queued_requests.store(static_cast<uint32_t>(pending_queue.size()));
-            continue;
           }
-          const int32_t prompt_blks =
-              static_cast<int32_t>((front->req.prompt_tokens.size() + static_cast<size_t>(blk_sz) - 1) /
-                                   static_cast<size_t>(blk_sz));
+          if (pending_queue.empty()) break;
+
           int32_t prefill_deficit = 0;
           for (int32_t s = 0; s < max_slots; ++s) {
             const auto& active_sl = slots[static_cast<size_t>(s)];
@@ -6463,14 +6732,42 @@ struct ModelRunner::Impl {
             }
           }
           const int32_t eff_free = block_allocator.free_blocks() - prefill_deficit;
-          const int32_t eff_headroom =
-              (cur_active == 0)
-                  ? 0
-                  : std::min<int32_t>(64, std::max<int32_t>(0, max_blocks_per_slot - prompt_blks));
-          if (!block_allocator.can_admit(prompt_blks, static_cast<int32_t>(cur_active), 64) ||
-              eff_free < (prompt_blks + eff_headroom)) {
-            break;
+
+          auto can_admit_req = [&](const PendingRequest& r) -> bool {
+            const int32_t prompt_blks = static_cast<int32_t>(
+                (r.req.prompt_tokens.size() + static_cast<size_t>(blk_sz) - 1) /
+                static_cast<size_t>(blk_sz));
+            const int32_t eff_headroom =
+                (cur_active == 0)
+                    ? 0
+                    : std::min<int32_t>(64, std::max<int32_t>(0, max_blocks_per_slot - prompt_blks));
+            return block_allocator.can_admit(prompt_blks, static_cast<int32_t>(cur_active), 64) &&
+                   eff_free >= (prompt_blks + eff_headroom);
+          };
+
+          size_t chosen_idx = pending_queue.size();
+          if (can_admit_req(*pending_queue.front())) {
+            chosen_idx = 0;
+          } else {
+            const double head_wait_sec =
+                std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                              pending_queue.front()->enqueue_time)
+                    .count();
+            const bool allow_bypass =
+                (pending_queue.front()->bypass_count < kMaxHolBypasses) &&
+                (head_wait_sec < kMaxHolWaitSec);
+            if (allow_bypass) {
+              for (size_t qi = 1; qi < pending_queue.size(); ++qi) {
+                if (pending_queue[qi]->is_cancelled()) continue;
+                if (can_admit_req(*pending_queue[qi])) {
+                  chosen_idx = qi;
+                  break;
+                }
+              }
+            }
           }
+          if (chosen_idx >= pending_queue.size()) break;
+
           int32_t free_sid = -1;
           for (int32_t s = 0; s < max_slots; ++s) {
             if (slots[static_cast<size_t>(s)].phase == SlotState::Phase::Free) {
@@ -6480,13 +6777,17 @@ struct ModelRunner::Impl {
           }
           if (free_sid < 0) break;
 
-          pending_queue.pop_front();
+          for (size_t skipped = 0; skipped < chosen_idx; ++skipped) {
+            pending_queue[skipped]->bypass_count += 1;
+          }
+          auto chosen_req = pending_queue[chosen_idx];
+          pending_queue.erase(pending_queue.begin() + static_cast<ptrdiff_t>(chosen_idx));
           auto& sl = slots[static_cast<size_t>(free_sid)];
           sl.clear_for_free();
           sl.slot_id = free_sid;
           sl.phase = SlotState::Phase::Prefilling;
-          sl.prompt_len = static_cast<int32_t>(front->req.prompt_tokens.size());
-          sl.req = std::move(front);
+          sl.prompt_len = static_cast<int32_t>(chosen_req->req.prompt_tokens.size());
+          sl.req = std::move(chosen_req);
           sl.admit_time = std::chrono::steady_clock::now();
           active_slot_reqs[static_cast<size_t>(free_sid)] = sl.req;
           {
@@ -6705,7 +7006,7 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
 
   if (rt_cfg.pack_dir.empty()) {
-    impl_->ready = false;
+    impl_->ready.store(false);
     impl_->has_pack = false;
     impl_->publish_telemetry();
     return Status::ok();
@@ -6778,11 +7079,13 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   st = impl_->pinned_pool.allocate(bt_shadow_bytes, false, "bt_shadow", impl_->h_bt_shadow);
   if (!st) return st;
   std::memset(impl_->h_bt_shadow.host_ptr, 0xFF, bt_shadow_bytes);
-  st = impl_->pinned_pool.allocate(static_cast<size_t>(Impl::kMaxPenaltyTokens) * sizeof(int32_t),
-                                   false, "pen_ids_stage", impl_->h_pen_ids_stage);
+  st = impl_->pinned_pool.allocate(
+      static_cast<size_t>(Impl::kMaxPenaltyTokens + Impl::kPenaltyExtraSlots) * sizeof(int32_t),
+      false, "pen_ids_stage", impl_->h_pen_ids_stage);
   if (!st) return st;
-  st = impl_->pinned_pool.allocate(static_cast<size_t>(Impl::kMaxPenaltyTokens) * sizeof(int32_t),
-                                   false, "pen_cnts_stage", impl_->h_pen_cnts_stage);
+  st = impl_->pinned_pool.allocate(
+      static_cast<size_t>(Impl::kMaxPenaltyTokens + Impl::kPenaltyExtraSlots) * sizeof(int32_t),
+      false, "pen_cnts_stage", impl_->h_pen_cnts_stage);
   if (!st) return st;
   const size_t miss_elems = max_chunk * static_cast<size_t>(impl_->model_cfg.qsa_top_k_blocks);
   for (int g = 0; g < 2; ++g) {
@@ -6887,7 +7190,7 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   });
   if (!st) return st;
 
-  impl_->ready = true;
+  impl_->ready.store(true);
   impl_->start_scheduler();
   impl_->publish_telemetry();
   return Status::ok();
@@ -6896,7 +7199,7 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
 void ModelRunner::shutdown() {
   if (!impl_) return;
   std::lock_guard<std::mutex> lock(impl_->maint_mu);
-  impl_->ready = false;
+  impl_->ready.store(false);
   // Wake any in-flight GPU spin-wait immediately so SIGTERM never stalls waiting on scheduler_thread!
   impl_->comm.signal_abort();
   impl_->stop_scheduler_thread();
@@ -7007,6 +7310,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
   }
 
   const RuntimeConfig old_cfg = impl_->rt_cfg;
+  const bool was_ready = impl_->ready.load();
   impl_->rt_cfg = trial_cfg;
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
   if (profile_changed || kv_changed || engram_changed) {
@@ -7015,7 +7319,104 @@ Status ModelRunner::switch_profile(Profile new_profile,
   impl_->block_allocator.reset_all();
 
   if (impl_->has_pack) {
+    // Mark not-ready BEFORE freeing any GPU buffers so no partial-teardown zombie state can occur!
+    if (profile_changed || kv_changed || engram_changed) {
+      impl_->ready.store(false);
+    }
+
+    bool kv_torn_down = false;
+    bool dense_torn_down = false;
+    bool engram_torn_down = false;
+
+    auto rollback_to_old = [&](const Status& orig_err) -> Status {
+      impl_->log_diag("ait-err",
+                      "switch_profile failed (" + orig_err.message + "); attempting rollback to " +
+                          profile_name(old_cfg.profile) + "/" + kv_mode_name(old_cfg.kv_mode),
+                      true);
+      impl_->run_dual_gpu([&](int g) -> Status {
+        auto& dev = impl_->gpus[static_cast<size_t>(g)];
+        dev.compute_stream.synchronize();
+        dev.copy_stream.synchronize();
+        dev.kv_copy_ev_recorded = false;
+        return Status::ok();
+      });
+      impl_->comm.reset_state();
+      impl_->rt_cfg = old_cfg;
+      impl_->mtp.init(impl_->model_cfg, old_cfg);
+      impl_->invalidate_cuda_graphs();
+      impl_->block_allocator.reset_all();
+
+      Status rb = Status::ok();
+      if (kv_torn_down) {
+        impl_->run_dual_gpu([&](int g) -> Status {
+          impl_->release_states_and_kv(g);
+          return Status::ok();
+        });
+      }
+      if (dense_torn_down) {
+        rb = impl_->run_dual_gpu([&](int g) -> Status {
+          auto& dev = impl_->gpus[static_cast<size_t>(g)];
+          free_device_bytes(dev.device_id, dev.dense_buf);
+          dev.dense_bytes = 0;
+
+          const std::string dense_name = shard_default_filename(
+              old_cfg.profile == Profile::Fidelity ? ShardKind::DenseW8 : ShardKind::DenseW4, g);
+          const auto* sm = impl_->pack.manifest().find_shard(dense_name);
+          if (!sm || sm->payload_bytes == 0) {
+            return Status::error("Rollback missing old dense shard: " + dense_name);
+          }
+          dev.dense_bytes = static_cast<size_t>(sm->payload_bytes);
+          Status s = alloc_device_bytes(dev.device_id, dev.dense_bytes, dev.dense_buf);
+          if (!s) return s;
+          s = impl_->pack.load_shard_to_device(dense_name, dev.device_id, dev.dense_buf,
+                                               dev.dense_bytes, nullptr);
+          if (!s) {
+            free_device_bytes(dev.device_id, dev.dense_buf);
+            dev.dense_bytes = 0;
+            return s;
+          }
+          impl_->bind_gpu_weights(g);
+          dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / (1024.0 * 1024.0);
+          return Status::ok();
+        });
+      }
+      if (rb && kv_torn_down) {
+        rb = impl_->kv_tier.init(impl_->model_cfg, old_cfg, impl_->pinned_pool);
+        if (rb) {
+          rb = impl_->run_dual_gpu([&](int g) -> Status {
+            Status s = impl_->allocate_states_and_kv(g);
+            if (!s) {
+              impl_->release_states_and_kv(g);
+              return s;
+            }
+            return impl_->gpus[static_cast<size_t>(g)].compute_stream.synchronize();
+          });
+        }
+      }
+      if (rb && engram_torn_down) {
+        rb = impl_->engram.init(impl_->model_cfg, old_cfg, impl_->pack, impl_->pinned_pool);
+      }
+
+      if (rb) {
+        impl_->ready.store(was_ready);
+        impl_->publish_telemetry();
+        impl_->log_diag("ait-profile",
+                        "rollback succeeded; restored " + std::string(profile_name(old_cfg.profile)) +
+                            "/" + kv_mode_name(old_cfg.kv_mode),
+                        true);
+        return orig_err;
+      }
+
+      // Rollback also failed: keep ready=false so no request can touch partially-freed buffers!
+      impl_->ready.store(false);
+      impl_->publish_telemetry();
+      return Status::error(orig_err.message + " (rollback to " + profile_name(old_cfg.profile) +
+                           "/" + kv_mode_name(old_cfg.kv_mode) + " also failed: " + rb.message +
+                           "; engine marked not-ready)");
+    };
+
     if (kv_changed) {
+      kv_torn_down = true;
       impl_->run_dual_gpu([&](int g) -> Status {
         impl_->release_states_and_kv(g);
         return Status::ok();
@@ -7023,6 +7424,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
     }
 
     if (profile_changed) {
+      dense_torn_down = true;
       Status st = impl_->run_dual_gpu([&](int g) -> Status {
         auto& dev = impl_->gpus[static_cast<size_t>(g)];
         free_device_bytes(dev.device_id, dev.dense_buf);
@@ -7036,42 +7438,40 @@ Status ModelRunner::switch_profile(Profile new_profile,
         if (!s) return s;
         s = impl_->pack.load_shard_to_device(dense_name, dev.device_id, dev.dense_buf,
                                              dev.dense_bytes, nullptr);
-        if (!s) return s;
+        if (!s) {
+          free_device_bytes(dev.device_id, dev.dense_buf);
+          dev.dense_bytes = 0;
+          return s;
+        }
         impl_->bind_gpu_weights(g);
         dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / (1024.0 * 1024.0);
         return Status::ok();
       });
-      if (!st) {
-        impl_->rt_cfg = old_cfg;
-        return st;
-      }
+      if (!st) return rollback_to_old(st);
     }
 
     if (kv_changed) {
       Status st = impl_->kv_tier.init(impl_->model_cfg, impl_->rt_cfg, impl_->pinned_pool);
-      if (!st) {
-        impl_->rt_cfg = old_cfg;
-        return st;
-      }
+      if (!st) return rollback_to_old(st);
       st = impl_->run_dual_gpu([&](int g) -> Status {
         Status s = impl_->allocate_states_and_kv(g);
-        if (!s) return s;
+        if (!s) {
+          impl_->release_states_and_kv(g);
+          return s;
+        }
         return impl_->gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
-      if (!st) {
-        impl_->rt_cfg = old_cfg;
-        return st;
-      }
+      if (!st) return rollback_to_old(st);
     }
 
     if (engram_changed) {
+      engram_torn_down = true;
       Status st =
           impl_->engram.init(impl_->model_cfg, impl_->rt_cfg, impl_->pack, impl_->pinned_pool);
-      if (!st) {
-        impl_->rt_cfg = old_cfg;
-        return st;
-      }
+      if (!st) return rollback_to_old(st);
     }
+
+    impl_->ready.store(was_ready);
   }
 
   reload_ms =
@@ -7101,7 +7501,7 @@ Status ModelRunner::generate(const GenerationRequest& req, const TokenCallback& 
                          std::to_string(impl_->rt_cfg.max_context) +
                          "); at least 1 token of generation headroom is required");
   }
-  if (!impl_->ready) {
+  if (!impl_->ready.load()) {
     return Status::error("ModelRunner is in standby mode (no .q4pack weights loaded)");
   }
 
@@ -7343,7 +7743,7 @@ Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& 
     return Status::ok();
   }
 
-  if (!impl_->ready) {
+  if (!impl_->ready.load()) {
     out.status = "failed";
     out.error = "Model weights not loaded (standby mode); run type='microbench' or load --pack-dir";
     return Status::error(out.error);
@@ -7362,28 +7762,91 @@ Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& 
       }
     }
   }
+  out.progress_pct = 10.0;
 
+  auto cancel_flag = std::make_shared<std::atomic<bool>>(false);
   GenerationRequest greq;
   greq.request_id = out.run_id;
   greq.max_new_tokens = std::max<uint32_t>(1, req.gen_len);
   greq.sampling.temperature = 0.0f;
+  greq.cancel_flag = cancel_flag;
+
   const uint32_t max_bench_plen =
       (impl_->rt_cfg.max_context > 64)
           ? (impl_->rt_cfg.max_context - 64)
           : std::max<uint32_t>(1U, impl_->rt_cfg.max_context - 1U);
   const uint32_t min_bench_plen = std::min<uint32_t>(32U, max_bench_plen);
-  const uint32_t plen = std::clamp<uint32_t>(req.prompt_len, min_bench_plen, max_bench_plen);
+  uint32_t plen = std::clamp<uint32_t>(req.prompt_len, min_bench_plen, max_bench_plen);
 
   // Real deterministic needle passkey for needle_256k recall verification
   const std::vector<int32_t> needle_passkey = {19, 22, 16, 24, 18, 21};  // "471936" digit tokens
-  greq.prompt_tokens.resize(plen);
-  for (uint32_t i = 0; i < plen; ++i) {
-    greq.prompt_tokens[i] = static_cast<int32_t>(1000 + (i * 131) % 30000);
-  }
-  if (req.type == "needle_256k" && plen > needle_passkey.size() + 16) {
-    const size_t insert_at = plen / 2;
-    std::copy(needle_passkey.begin(), needle_passkey.end(),
-              greq.prompt_tokens.begin() + static_cast<ptrdiff_t>(insert_at));
+
+  if (req.type == "vision") {
+    if (!impl_->rt_cfg.enable_vision) {
+      out.status = "failed";
+      out.error = "Vision benchmark requested while vision is disabled";
+      return Status::error(out.error);
+    }
+    const auto& vcfg = impl_->model_cfg.vision;
+    const int32_t merge = std::max<int32_t>(1, vcfg.spatial_merge_size);
+    const int32_t patch_dim =
+        vcfg.in_channels * vcfg.temporal_patch_size * vcfg.patch_size * vcfg.patch_size;
+    // Synthesize a 1024x1024 image (64x64 patches = 4096 patches -> 1024 visual tokens),
+    // automatically shrinking if max_context is smaller (e.g. in compact test configs).
+    int32_t gh = 64;
+    int32_t gw = 64;
+    while (gh > merge && static_cast<uint32_t>((gh * gw) / (merge * merge) + 32) > max_bench_plen) {
+      gh = std::max(merge, (gh / 2 / merge) * merge);
+      gw = std::max(merge, (gw / 2 / merge) * merge);
+    }
+    const int32_t num_patches = gh * gw;
+    const int32_t vis_toks = num_patches / (merge * merge);
+
+    static std::atomic<uint64_t> vision_bench_nonce{1};
+    const uint64_t nonce = vision_bench_nonce.fetch_add(1, std::memory_order_relaxed);
+
+    greq.precomputed_patch_dim = patch_dim;
+    greq.precomputed_patches_bf16.resize(static_cast<size_t>(num_patches) *
+                                         static_cast<size_t>(patch_dim));
+    // Realistic non-zero BF16 gradient pattern + unique per-run nonce so Radix never skips ViT!
+    for (size_t i = 0; i < greq.precomputed_patches_bf16.size(); ++i) {
+      const uint16_t v = static_cast<uint16_t>(0x3C00u + ((i * 17u + nonce) & 0x01FFu));
+      greq.precomputed_patches_bf16[i] = v;
+    }
+    greq.precomputed_grid_thw = {1, gh, gw};
+    greq.precomputed_cu_seqlens = {0, num_patches};
+    greq.precomputed_max_seqlen = num_patches;
+    greq.precomputed_total_vis_tokens = vis_toks;
+    greq.precomputed_preproc_ms = 0.0;
+
+    greq.prompt_tokens.clear();
+    greq.prompt_tokens.reserve(static_cast<size_t>(vis_toks) + 16ULL);
+    greq.prompt_tokens.push_back(248045);  // <|im_start|>
+    greq.prompt_tokens.push_back(872);     // user
+    greq.prompt_tokens.push_back(198);     // \n
+    greq.prompt_tokens.push_back(static_cast<int32_t>(1000 + (nonce % 30000)));
+    greq.prompt_tokens.push_back(impl_->model_cfg.vision_start_token_id);
+    for (int32_t i = 0; i < vis_toks; ++i) {
+      greq.prompt_tokens.push_back(impl_->model_cfg.image_token_id);
+    }
+    greq.prompt_tokens.push_back(impl_->model_cfg.vision_end_token_id);
+    greq.prompt_tokens.push_back(248046);  // <|im_end|>
+    greq.prompt_tokens.push_back(198);     // \n
+    greq.prompt_tokens.push_back(248045);  // <|im_start|>
+    greq.prompt_tokens.push_back(74455);   // assistant
+    greq.prompt_tokens.push_back(198);     // \n
+    plen = static_cast<uint32_t>(greq.prompt_tokens.size());
+    out.prompt_len = plen;
+  } else {
+    greq.prompt_tokens.resize(plen);
+    for (uint32_t i = 0; i < plen; ++i) {
+      greq.prompt_tokens[i] = static_cast<int32_t>(1000 + (i * 131) % 30000);
+    }
+    if (req.type == "needle_256k" && plen > needle_passkey.size() + 16) {
+      const size_t insert_at = plen / 2;
+      std::copy(needle_passkey.begin(), needle_passkey.end(),
+                greq.prompt_tokens.begin() + static_cast<ptrdiff_t>(insert_at));
+    }
   }
 
   double last_ttft = 0.0;
@@ -7392,6 +7855,7 @@ Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& 
   double last_mtp_acc = 0.0;
   double last_qsa_hit = 1.0;
   std::vector<int32_t> generated_ids;
+  const uint32_t target_gen = greq.max_new_tokens;
 
   Status st = generate(greq, [&](const StreamedToken& tok) {
     last_ttft = tok.ttft_ms;
@@ -7399,9 +7863,31 @@ Status ModelRunner::run_benchmark(const BenchmarkRequest& req, BenchmarkResult& 
     last_raw_tps = tok.raw_tps_no_mtp;
     last_mtp_acc = tok.mtp_accept_rate;
     last_qsa_hit = tok.qsa_hot_hit_rate;
-    generated_ids.push_back(tok.token_id);
-    return true;
+    if (tok.token_id >= 0) {
+      generated_ids.push_back(tok.token_id);
+    }
+    out.ttft_ms = last_ttft;
+    out.prefill_tps = (last_ttft > 0.0) ? (static_cast<double>(plen) * 1000.0 / last_ttft) : 0.0;
+    out.decode_tps = last_decode_tps;
+    out.raw_tps_no_mtp = last_raw_tps;
+    out.mtp_accept_rate = last_mtp_acc;
+    out.qsa_hot_hit_rate = last_qsa_hit;
+    const double gen_frac =
+        std::min(1.0, static_cast<double>(generated_ids.size()) / static_cast<double>(target_gen));
+    out.progress_pct = std::min(99.0, 40.0 + 59.0 * gen_frac);
+    return !cancel_flag->load(std::memory_order_relaxed);
   });
+
+  if (cancel_flag->load(std::memory_order_relaxed)) {
+    out.status = "cancelled";
+    out.error = "Benchmark cancelled";
+    if (impl_->telemetry) {
+      const auto snap = impl_->telemetry->snapshot();
+      out.peak_vram_gpu0_mb = snap.gpus[0].vram_used_mb;
+      out.peak_vram_gpu1_mb = snap.gpus[1].vram_used_mb;
+    }
+    return Status::ok();
+  }
   if (!st) {
     out.status = "failed";
     out.error = st.message;
@@ -7440,6 +7926,6 @@ const RuntimeConfig& ModelRunner::runtime_config() const {
   return impl_ ? impl_->rt_cfg : kDefault;
 }
 
-bool ModelRunner::is_ready() const { return impl_ && impl_->ready; }
+bool ModelRunner::is_ready() const { return impl_ && impl_->ready.load(); }
 
 }  // namespace ait::runtime

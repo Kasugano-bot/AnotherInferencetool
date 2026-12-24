@@ -1,5 +1,6 @@
 import { streamChatCompletion, type ChatTurnInput } from '../api';
 import { safeRenderMarkdown } from '../markdown';
+import type { ToastVariant } from '../toast';
 import type {
   ChatMessage,
   GenerationSettings,
@@ -9,8 +10,12 @@ import type {
 
 export interface PlaygroundHostContext {
   getModelId: () => string;
+  getMtpSteps?: () => number;
   announce: (msg: string) => void;
+  notify?: (msg: string, variant?: ToastVariant) => void;
 }
+
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MiB client upload guard
 
 const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string; desc: string }> = [
   { value: 'off', label: '关闭 (off)', desc: '直接输出回答，不开启思考链' },
@@ -404,32 +409,70 @@ export class PlaygroundView {
   }
 
   private async ingestFiles(fileList: FileList): Promise<void> {
-    const files = Array.from(fileList).filter(
-      (f) => f.type.startsWith('image/') || f.type.startsWith('video/')
-    );
-    if (files.length === 0) return;
+    const allFiles = Array.from(fileList);
+    if (allFiles.length === 0) return;
 
-    for (const file of files) {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('读取媒体文件失败'));
-        reader.readAsDataURL(file);
-      });
+    const unsupported: string[] = [];
+    const oversized: string[] = [];
+    const accepted: File[] = [];
 
-      const kind: 'image' | 'video' = file.type.startsWith('video/') ? 'video' : 'image';
-      this.attachments.push({
-        id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        kind,
-        name: file.name,
-        mimeType: file.type,
-        sizeBytes: file.size,
-        dataUrl,
-        fps: kind === 'video' ? this.settings.videoFps : undefined,
-      });
+    for (const f of allFiles) {
+      const isMedia = f.type.startsWith('image/') || f.type.startsWith('video/');
+      if (!isMedia) {
+        unsupported.push(f.name || '未知文件');
+        continue;
+      }
+      if (f.size > MAX_MEDIA_BYTES) {
+        oversized.push(`${f.name} (${formatBytes(f.size)})`);
+        continue;
+      }
+      accepted.push(f);
     }
-    this.renderAttachments();
-    this.host.announce(`已添加 ${files.length} 个媒体附件`);
+
+    if (unsupported.length > 0) {
+      const msg = `不支持的文件类型：${unsupported.join('、')}（仅支持图片或视频文件）`;
+      this.host.notify ? this.host.notify(msg, 'warning') : this.host.announce(msg);
+    }
+    if (oversized.length > 0) {
+      const msg = `文件超过 50 MB 上限：${oversized.join('、')}`;
+      this.host.notify ? this.host.notify(msg, 'warning') : this.host.announce(msg);
+    }
+    if (accepted.length === 0) return;
+
+    let addedCount = 0;
+    for (const file of accepted) {
+      try {
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(new Error(`读取媒体文件失败：${file.name}`));
+          reader.onabort = () => reject(new Error(`媒体文件读取被中止：${file.name}`));
+          reader.readAsDataURL(file);
+        });
+        if (!dataUrl) {
+          throw new Error(`媒体文件内容为空：${file.name}`);
+        }
+        const kind: 'image' | 'video' = file.type.startsWith('video/') ? 'video' : 'image';
+        this.attachments.push({
+          id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          kind,
+          name: file.name,
+          mimeType: file.type,
+          sizeBytes: file.size,
+          dataUrl,
+          fps: kind === 'video' ? this.settings.videoFps : undefined,
+        });
+        addedCount += 1;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : `读取媒体文件失败：${file.name}`;
+        this.host.notify ? this.host.notify(msg, 'danger') : this.host.announce(msg);
+      }
+    }
+
+    if (addedCount > 0) {
+      this.renderAttachments();
+      this.host.announce(`已添加 ${addedCount} 个媒体附件`);
+    }
   }
 
   private renderAttachments(): void {
@@ -559,13 +602,31 @@ export class PlaygroundView {
     this.setStreamingUi(true);
     this.abortController = new AbortController();
 
-    const history: ChatTurnInput[] = this.messages
-      .filter((m) => m.id !== assistantMsg.id && !m.error)
-      .map((m) => ({
+    // Preserve manually stopped assistant turns (with partial text, or a clean placeholder
+    // if stopped before text arrived) and prevent consecutive user/user turns after errors.
+    const history: ChatTurnInput[] = [];
+    for (const m of this.messages) {
+      if (m.id === assistantMsg.id) continue;
+      if (m.error && !m.text.trim()) {
+        // Drop orphaned preceding user turn only if this failed assistant turn produced no text
+        // and we have another user message coming after it, preventing user/user adjacency.
+        if (history.length > 0 && history[history.length - 1].role === 'user') {
+          history.pop();
+        }
+        continue;
+      }
+      const turnText =
+        m.role === 'assistant' && m.stopped && !m.text.trim()
+          ? '（已手动停止生成）'
+          : m.text;
+      history.push({
         role: m.role,
-        text: m.text,
+        text: turnText,
         attachments: m.attachments,
-      }));
+      });
+    }
+
+    const effectiveServerMtp = this.host.getMtpSteps?.() ?? this.serverMtpSteps;
 
     try {
       await streamChatCompletion(
@@ -592,12 +653,13 @@ export class PlaygroundView {
             this.updateAssistantElement(assistantEl, assistantMsg);
           },
         },
-        this.abortController.signal
+        this.abortController.signal,
+        effectiveServerMtp
       );
     } catch (err) {
       assistantMsg.streaming = false;
       if ((err as Error).name === 'AbortError') {
-        assistantMsg.error = '已手动停止生成';
+        assistantMsg.stopped = true;
       } else {
         assistantMsg.error = err instanceof Error ? err.message : String(err);
       }
@@ -841,6 +903,11 @@ export class PlaygroundView {
     if (msg.error) {
       errEl.hidden = false;
       errEl.textContent = `⚠ ${msg.error}`;
+    } else if (msg.stopped) {
+      errEl.hidden = false;
+      errEl.textContent = msg.text.trim()
+        ? '■ 已手动停止生成（已保留当前输出）'
+        : '■ 已手动停止生成';
     } else {
       errEl.hidden = true;
     }

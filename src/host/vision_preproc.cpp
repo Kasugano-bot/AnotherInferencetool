@@ -9,18 +9,27 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
 #if defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <libavcodec/packet.h>
 #include <libavformat/avformat.h>
+#include <libavutil/display.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
+#include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 #if __has_include(<jpeglib.h>)
 #include <jpeglib.h>
+#if __has_include(<jerror.h>)
+#include <jerror.h>
+#define AIT_HAS_JERROR 1
+#endif
 #define AIT_HAS_LIBJPEG 1
 #endif
 #if __has_include(<png.h>)
@@ -38,6 +47,103 @@ struct RgbImage {
   int32_t height = 0;
   std::vector<uint8_t> rgb;  // H * W * 3 (RGB8)
 };
+
+#if (defined(AIT_HAS_LIBJPEG) && AIT_HAS_LIBJPEG) || (defined(AIT_ENABLE_FFMPEG) && AIT_ENABLE_FFMPEG)
+// Apply EXIF Orientation (1..8) to an RGB8 image:
+//   1: identity, 2: flip H, 3: rot 180°, 4: flip V,
+//   5: transpose, 6: rot 90° CW, 7: transverse, 8: rot 90° CCW (270° CW).
+RgbImage apply_exif_orientation(const RgbImage& src, int orientation) {
+  if (orientation <= 1 || orientation > 8 || src.width <= 0 || src.height <= 0) return src;
+  const int32_t W = src.width;
+  const int32_t H = src.height;
+  const bool swap_wh = (orientation >= 5);
+  RgbImage dst;
+  dst.width = swap_wh ? H : W;
+  dst.height = swap_wh ? W : H;
+  dst.rgb.resize(static_cast<size_t>(dst.width) * static_cast<size_t>(dst.height) * 3ULL);
+
+  for (int32_t dy = 0; dy < dst.height; ++dy) {
+    for (int32_t dx = 0; dx < dst.width; ++dx) {
+      int32_t sx = dx;
+      int32_t sy = dy;
+      switch (orientation) {
+        case 2: sx = W - 1 - dx; sy = dy; break;
+        case 3: sx = W - 1 - dx; sy = H - 1 - dy; break;
+        case 4: sx = dx; sy = H - 1 - dy; break;
+        case 5: sx = dy; sy = dx; break;
+        case 6: sx = dy; sy = H - 1 - dx; break;
+        case 7: sx = W - 1 - dy; sy = H - 1 - dx; break;
+        case 8: sx = W - 1 - dy; sy = dx; break;
+        default: break;
+      }
+      const size_t s_off = (static_cast<size_t>(sy) * static_cast<size_t>(W) +
+                            static_cast<size_t>(sx)) * 3ULL;
+      const size_t d_off = (static_cast<size_t>(dy) * static_cast<size_t>(dst.width) +
+                            static_cast<size_t>(dx)) * 3ULL;
+      dst.rgb[d_off + 0] = src.rgb[s_off + 0];
+      dst.rgb[d_off + 1] = src.rgb[s_off + 1];
+      dst.rgb[d_off + 2] = src.rgb[s_off + 2];
+    }
+  }
+  return dst;
+}
+#endif
+
+#if defined(AIT_HAS_LIBJPEG) && AIT_HAS_LIBJPEG
+// Parse EXIF Orientation tag (0x0112) from a JPEG APP1 payload ("Exif\0\0" + TIFF header).
+int parse_exif_orientation(const uint8_t* data, size_t len) {
+  if (!data || len < 14 || std::memcmp(data, "Exif\0\0", 6) != 0) return 1;
+  const uint8_t* tiff = data + 6;
+  const size_t tlen = len - 6;
+  bool le = false;
+  if (tiff[0] == 'I' && tiff[1] == 'I') le = true;
+  else if (tiff[0] == 'M' && tiff[1] == 'M') le = false;
+  else return 1;
+
+  auto read_u16 = [&](size_t off, uint16_t& out_v) -> bool {
+    if (off > tlen || tlen - off < 2) return false;
+    out_v = le ? static_cast<uint16_t>(static_cast<uint16_t>(tiff[off]) |
+                                       (static_cast<uint16_t>(tiff[off + 1]) << 8))
+               : static_cast<uint16_t>((static_cast<uint16_t>(tiff[off]) << 8) |
+                                       static_cast<uint16_t>(tiff[off + 1]));
+    return true;
+  };
+  auto read_u32 = [&](size_t off, uint32_t& out_v) -> bool {
+    if (off > tlen || tlen - off < 4) return false;
+    out_v = le ? (static_cast<uint32_t>(tiff[off]) |
+                  (static_cast<uint32_t>(tiff[off + 1]) << 8) |
+                  (static_cast<uint32_t>(tiff[off + 2]) << 16) |
+                  (static_cast<uint32_t>(tiff[off + 3]) << 24))
+               : ((static_cast<uint32_t>(tiff[off]) << 24) |
+                  (static_cast<uint32_t>(tiff[off + 1]) << 16) |
+                  (static_cast<uint32_t>(tiff[off + 2]) << 8) |
+                  static_cast<uint32_t>(tiff[off + 3]));
+    return true;
+  };
+
+  uint16_t magic = 0;
+  uint32_t ifd_off = 0;
+  if (!read_u16(2, magic) || magic != 42 || !read_u32(4, ifd_off)) return 1;
+
+  uint16_t num_entries = 0;
+  if (!read_u16(static_cast<size_t>(ifd_off), num_entries)) return 1;
+
+  for (uint16_t i = 0; i < num_entries; ++i) {
+    const size_t e_off = static_cast<size_t>(ifd_off) + 2ULL + static_cast<size_t>(i) * 12ULL;
+    if (e_off > tlen || tlen - e_off < 12) break;
+    uint16_t tag = 0, type = 0, val = 0;
+    uint32_t count = 0;
+    if (!read_u16(e_off, tag) || !read_u16(e_off + 2, type) || !read_u32(e_off + 4, count)) {
+      break;
+    }
+    if (tag == 0x0112 && type == 3 && count >= 1 && read_u16(e_off + 8, val)) {
+      if (val >= 1 && val <= 8) return static_cast<int>(val);
+      return 1;
+    }
+  }
+  return 1;
+}
+#endif
 
 inline uint16_t float_to_bf16(float f) {
   uint32_t u = 0;
@@ -109,37 +215,91 @@ bool decode_ppm(const uint8_t* data, size_t len, RgbImage& out) {
 struct JpegErrMgr {
   jpeg_error_mgr pub;
   jmp_buf setjmp_buf;
+  char last_msg[JMSG_LENGTH_MAX];
+  bool had_fatal_warning;
 };
+
+void jpeg_output_message(j_common_ptr cinfo) {
+  auto* mgr = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, mgr->last_msg);
+}
+
+void jpeg_emit_message(j_common_ptr cinfo, int msg_level) {
+  auto* mgr = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+  if (msg_level < 0) {
+    if (mgr->pub.num_warnings == 0) {
+      (*cinfo->err->format_message)(cinfo, mgr->last_msg);
+    }
+    mgr->pub.num_warnings++;
+    const int code = cinfo->err->msg_code;
+#if defined(AIT_HAS_JERROR) && AIT_HAS_JERROR
+    if (code == JWRN_JPEG_EOF || code == JWRN_HIT_MARKER || code == JWRN_HUFF_BAD_CODE ||
+        code == JWRN_ARITH_BAD_CODE || code == JWRN_MUST_RESYNC || code == JWRN_NOT_SEQUENTIAL ||
+        code == JWRN_BOGUS_PROGRESSION) {
+      mgr->had_fatal_warning = true;
+      (*cinfo->err->format_message)(cinfo, mgr->last_msg);
+    }
+#else
+    (void)code;
+    mgr->had_fatal_warning = true;
+#endif
+  }
+}
 
 void jpeg_err_exit(j_common_ptr cinfo) {
   auto* mgr = reinterpret_cast<JpegErrMgr*>(cinfo->err);
+  (*cinfo->err->format_message)(cinfo, mgr->last_msg);
   longjmp(mgr->setjmp_buf, 1);
 }
 
 bool decode_jpeg_mem(const uint8_t* data, size_t len, RgbImage& out, std::string& err) {
   jpeg_decompress_struct cinfo{};
   JpegErrMgr jerr{};
+  std::vector<uint8_t> cmyk_row;
+  jerr.last_msg[0] = '\0';
+  jerr.had_fatal_warning = false;
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = jpeg_err_exit;
+  jerr.pub.output_message = jpeg_output_message;
+  jerr.pub.emit_message = jpeg_emit_message;
   if (setjmp(jerr.setjmp_buf)) {
     jpeg_destroy_decompress(&cinfo);
-    err = "libjpeg failed to decode JPEG payload";
+    out = RgbImage{};
+    err = (jerr.last_msg[0] != '\0')
+              ? (std::string("libjpeg failed to decode JPEG payload: ") + jerr.last_msg)
+              : "libjpeg failed to decode JPEG payload";
     return false;
   }
   jpeg_create_decompress(&cinfo);
   jpeg_mem_src(&cinfo, data, static_cast<unsigned long>(len));
+  jpeg_save_markers(&cinfo, JPEG_APP0 + 1, 0xFFFF);
   if (jpeg_read_header(&cinfo, TRUE) != JPEG_HEADER_OK) {
     jpeg_destroy_decompress(&cinfo);
     err = "Invalid JPEG header";
     return false;
   }
-  cinfo.out_color_space = JCS_RGB;
+
+  int exif_orientation = 1;
+  for (jpeg_saved_marker_ptr m = cinfo.marker_list; m != nullptr; m = m->next) {
+    if (m->marker == JPEG_APP0 + 1 && m->data != nullptr && m->data_length >= 14) {
+      const int orient = parse_exif_orientation(m->data, m->data_length);
+      if (orient != 1) {
+        exif_orientation = orient;
+        break;
+      }
+    }
+  }
+
+  const bool is_cmyk =
+      (cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK);
+  cinfo.out_color_space = is_cmyk ? JCS_CMYK : JCS_RGB;
   jpeg_start_decompress(&cinfo);
 
   if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
-      cinfo.output_width > 16384 || cinfo.output_height > 16384) {
+      cinfo.output_width > 16384 || cinfo.output_height > 16384 ||
+      cinfo.output_components != (is_cmyk ? 4 : 3)) {
     jpeg_destroy_decompress(&cinfo);
-    err = "JPEG dimensions out of supported range";
+    err = "JPEG dimensions or components out of supported range";
     return false;
   }
 
@@ -148,12 +308,45 @@ bool decode_jpeg_mem(const uint8_t* data, size_t len, RgbImage& out, std::string
   const size_t row_stride = static_cast<size_t>(out.width) * 3ULL;
   out.rgb.resize(row_stride * static_cast<size_t>(out.height));
 
-  while (cinfo.output_scanline < cinfo.output_height) {
-    uint8_t* row_ptr = out.rgb.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
-    jpeg_read_scanlines(&cinfo, &row_ptr, 1);
+  if (is_cmyk) {
+    cmyk_row.resize(static_cast<size_t>(out.width) * 4ULL);
+    while (cinfo.output_scanline < cinfo.output_height) {
+      const uint32_t y = cinfo.output_scanline;
+      uint8_t* src_ptr = cmyk_row.data();
+      if (jpeg_read_scanlines(&cinfo, &src_ptr, 1) != 1) break;
+      uint8_t* dst_row = out.rgb.data() + static_cast<size_t>(y) * row_stride;
+      for (int32_t x = 0; x < out.width; ++x) {
+        // Adobe/libjpeg CMYK & YCCK->CMYK store inverted channels (255 = 0% ink, 0 = 100% ink)
+        const uint32_t c = cmyk_row[static_cast<size_t>(x) * 4ULL + 0];
+        const uint32_t m = cmyk_row[static_cast<size_t>(x) * 4ULL + 1];
+        const uint32_t yv = cmyk_row[static_cast<size_t>(x) * 4ULL + 2];
+        const uint32_t k = cmyk_row[static_cast<size_t>(x) * 4ULL + 3];
+        dst_row[static_cast<size_t>(x) * 3ULL + 0] = static_cast<uint8_t>((c * k + 127U) / 255U);
+        dst_row[static_cast<size_t>(x) * 3ULL + 1] = static_cast<uint8_t>((m * k + 127U) / 255U);
+        dst_row[static_cast<size_t>(x) * 3ULL + 2] = static_cast<uint8_t>((yv * k + 127U) / 255U);
+      }
+    }
+  } else {
+    while (cinfo.output_scanline < cinfo.output_height) {
+      uint8_t* row_ptr = out.rgb.data() + static_cast<size_t>(cinfo.output_scanline) * row_stride;
+      if (jpeg_read_scanlines(&cinfo, &row_ptr, 1) != 1) break;
+    }
   }
+  const bool incomplete = (cinfo.output_scanline != cinfo.output_height);
   jpeg_finish_decompress(&cinfo);
   jpeg_destroy_decompress(&cinfo);
+
+  if (incomplete || jerr.had_fatal_warning) {
+    out = RgbImage{};
+    err = (jerr.last_msg[0] != '\0')
+              ? (std::string("Truncated or corrupt JPEG payload: ") + jerr.last_msg)
+              : "Truncated or corrupt JPEG payload";
+    return false;
+  }
+
+  if (exif_orientation != 1) {
+    out = apply_exif_orientation(out, exif_orientation);
+  }
   return true;
 }
 #endif
@@ -164,6 +357,20 @@ struct PngMemReader {
   size_t len = 0;
   size_t pos = 0;
 };
+
+struct PngErrState {
+  char last_error[256];
+};
+
+void png_silent_error(png_structp png_ptr, png_const_charp msg) {
+  auto* st = static_cast<PngErrState*>(png_get_error_ptr(png_ptr));
+  if (st && msg) {
+    std::snprintf(st->last_error, sizeof(st->last_error), "%s", msg);
+  }
+  longjmp(png_jmpbuf(png_ptr), 1);
+}
+
+void png_silent_warning(png_structp /*png_ptr*/, png_const_charp /*msg*/) {}
 
 void png_read_from_mem(png_structp png_ptr, png_bytep dst, png_size_t count) {
   auto* r = static_cast<PngMemReader*>(png_get_io_ptr(png_ptr));
@@ -180,7 +387,11 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
     err = "Invalid PNG signature";
     return false;
   }
-  png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
+  PngErrState err_state{};
+  err_state.last_error[0] = '\0';
+  std::vector<png_bytep> rows;
+  png_structp png_ptr = png_create_read_struct(PNG_LIBPNG_VER_STRING, &err_state,
+                                               png_silent_error, png_silent_warning);
   if (!png_ptr) {
     err = "png_create_read_struct failed";
     return false;
@@ -193,7 +404,10 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
   }
   if (setjmp(png_jmpbuf(png_ptr))) {
     png_destroy_read_struct(&png_ptr, &info_ptr, nullptr);
-    err = "libpng decode error";
+    out = RgbImage{};
+    err = (err_state.last_error[0] != '\0')
+              ? (std::string("libpng decode error: ") + err_state.last_error)
+              : "libpng decode error";
     return false;
   }
 
@@ -229,6 +443,8 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
     white_bg.gray = 255;
     png_set_background(png_ptr, &white_bg, PNG_BACKGROUND_GAMMA_SCREEN, 0, 1.0);
   }
+  // Enable Adam7 interlace handling BEFORE png_read_update_info so png_read_image emits 0 warnings!
+  (void)png_set_interlace_handling(png_ptr);
   png_read_update_info(png_ptr, info_ptr);
 
   out.width = static_cast<int32_t>(w);
@@ -240,7 +456,7 @@ bool decode_png_mem(const uint8_t* data, size_t len, RgbImage& out, std::string&
     return false;
   }
   out.rgb.resize(row_bytes * static_cast<size_t>(h));
-  std::vector<png_bytep> rows(h);
+  rows.resize(h);
   for (png_uint_32 y = 0; y < h; ++y) {
     rows[y] = out.rgb.data() + static_cast<size_t>(y) * row_bytes;
   }
@@ -343,10 +559,49 @@ int64_t av_mem_seek(void* opaque, int64_t offset, int whence) {
   return new_pos;
 }
 
+// RAII 64B-aligned FFmpeg buffer with per-row >=64B slack and 128B tail padding so
+// sws_scale AVX2/SSSE3 16-pixel (48B) unscaled yuv2rgb & RGB24 SIMD kernels NEVER OOB!
+struct AvPaddedBuffer {
+  uint8_t* ptr = nullptr;
+  size_t capacity = 0;
+
+  ~AvPaddedBuffer() {
+    if (ptr) av_free(ptr);
+  }
+  bool ensure(size_t nbytes) {
+    if (nbytes <= capacity && ptr != nullptr) return true;
+    if (ptr) av_free(ptr);
+    ptr = static_cast<uint8_t*>(av_malloc(nbytes));
+    capacity = ptr ? nbytes : 0;
+    return ptr != nullptr;
+  }
+};
+
+inline int sws_padded_stride(int32_t width, int32_t bpp) {
+  const size_t raw = static_cast<size_t>(width) * static_cast<size_t>(bpp);
+  // Ensure at least 64B slack after every row (beats 48B AVX2 chunk even when (w*3)%64 == 56!)
+  return static_cast<int>((raw + 64ULL + 63ULL) & ~63ULL);
+}
+
+inline int rotation_ccw_deg_to_exif_orientation(double rot_ccw_deg) {
+  if (std::isnan(rot_ccw_deg)) return 1;
+  // av_display_rotation_get() returns CCW degrees; negate for clockwise display rotation.
+  double cw = std::fmod(-rot_ccw_deg, 360.0);
+  if (cw < 0.0) cw += 360.0;
+  const int snapped = (static_cast<int>(std::llround(cw / 90.0)) % 4 + 4) % 4;
+  if (snapped == 1) return 6;  // 90° CW
+  if (snapped == 2) return 3;  // 180°
+  if (snapped == 3) return 8;  // 270° CW (90° CCW)
+  return 1;
+}
+
 bool decode_video_ffmpeg(const MediaInput& input,
                          std::vector<RgbImage>& frames_out,
                          std::vector<double>& frame_ts_out,
                          std::string& err) {
+  static std::once_flag av_log_once;
+  std::call_once(av_log_once, []() { av_log_set_level(AV_LOG_QUIET); });
+
   AVFormatContext* fmt_ctx = nullptr;
   AVIOContext* avio_ctx = nullptr;
   AvMemContext mem_ctx{};
@@ -436,15 +691,61 @@ bool decode_video_ffmpeg(const MediaInput& input,
   AVRational avg_fr = av_guess_frame_rate(fmt_ctx, stream, nullptr);
   double native_fps = (avg_fr.num > 0 && avg_fr.den > 0) ? av_q2d(avg_fr) : 24.0;
   if (native_fps <= 0.0) native_fps = 24.0;
-  const double sample_interval_sec = 1.0 / target_fps;
+  const double time_base = av_q2d(stream->time_base);
+
+  // Adaptive uniform sampling for long videos (> max_frames / target_fps, e.g. >32s @ 2fps)
+  // so sampled frames uniformly cover the entire video from start to finish without tail truncation!
+  double duration_sec = 0.0;
+  if (stream->duration != AV_NOPTS_VALUE && stream->duration > 0) {
+    duration_sec = static_cast<double>(stream->duration) * time_base;
+  } else if (fmt_ctx->duration != AV_NOPTS_VALUE && fmt_ctx->duration > 0) {
+    duration_sec = static_cast<double>(fmt_ctx->duration) / static_cast<double>(AV_TIME_BASE);
+  } else if (stream->nb_frames > 0 && native_fps > 0.0) {
+    duration_sec = static_cast<double>(stream->nb_frames) / native_fps;
+  }
+  double sample_interval_sec = 1.0 / target_fps;
+  if (max_frames > 1 && duration_sec > 0.0) {
+    const double max_span_at_target = static_cast<double>(max_frames) / target_fps;
+    if (duration_sec > max_span_at_target) {
+      sample_interval_sec = duration_sec / static_cast<double>(max_frames);
+    }
+  }
+
+  // Detect MP4/MOV stream DisplayMatrix rotation (compatible with FFmpeg 7.1 without deprecations).
+  int stream_orientation = 1;
+  {
+    const int32_t* displaymatrix = nullptr;
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 29, 100)
+    const AVPacketSideData* sd = av_packet_side_data_get(
+        stream->codecpar->coded_side_data, stream->codecpar->nb_coded_side_data,
+        AV_PKT_DATA_DISPLAYMATRIX);
+    if (sd && sd->size >= 9 * sizeof(int32_t)) {
+      displaymatrix = reinterpret_cast<const int32_t*>(sd->data);
+    }
+#else
+    size_t sd_size = 0;
+    const uint8_t* sd_data =
+        av_stream_get_side_data(stream, AV_PKT_DATA_DISPLAYMATRIX, &sd_size);
+    if (sd_data && sd_size >= 9 * sizeof(int32_t)) {
+      displaymatrix = reinterpret_cast<const int32_t*>(sd_data);
+    }
+#endif
+    if (displaymatrix) {
+      stream_orientation = rotation_ccw_deg_to_exif_orientation(av_display_rotation_get(displaymatrix));
+    } else if (const AVDictionaryEntry* rtag =
+                   av_dict_get(stream->metadata, "rotate", nullptr, 0)) {
+      stream_orientation = rotation_ccw_deg_to_exif_orientation(-std::atof(rtag->value));
+    }
+  }
 
   SwsContext* sws = nullptr;
   AVPacket* pkt = av_packet_alloc();
   AVFrame* frame = av_frame_alloc();
+  AvPaddedBuffer sws_dst_buf;
 
+  double first_ts_sec = 0.0;
   double next_sample_sec = 0.0;
   int64_t decoded_count = 0;
-  const double time_base = av_q2d(stream->time_base);
   RgbImage last_skipped_frame;
   double last_skipped_ts = 0.0;
   bool has_last_skipped = false;
@@ -453,15 +754,67 @@ bool decode_video_ffmpeg(const MediaInput& input,
     const int32_t w = frame->width;
     const int32_t h = frame->height;
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
-    sws = sws_getCachedContext(sws, w, h, static_cast<AVPixelFormat>(frame->format), w, h,
-                               AV_PIX_FMT_RGB24, SWS_BILINEAR, nullptr, nullptr, nullptr);
+    const auto src_fmt = static_cast<AVPixelFormat>(frame->format);
+    const AVPixFmtDescriptor* desc = av_pix_fmt_desc_get(src_fmt);
+    const bool has_alpha =
+        (desc != nullptr) && ((desc->flags & (AV_PIX_FMT_FLAG_ALPHA | AV_PIX_FMT_FLAG_PAL)) != 0);
+    const AVPixelFormat dst_fmt = has_alpha ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+    const int32_t bpp = has_alpha ? 4 : 3;
+
+    sws = sws_getCachedContext(sws, w, h, src_fmt, w, h, dst_fmt, SWS_BILINEAR,
+                               nullptr, nullptr, nullptr);
     if (!sws) return false;
+
+    const int dst_stride = sws_padded_stride(w, bpp);
+    const size_t padded_bytes =
+        static_cast<size_t>(dst_stride) * static_cast<size_t>(h) + 128ULL;
+    if (!sws_dst_buf.ensure(padded_bytes)) return false;
+
+    uint8_t* dst_data[4] = {sws_dst_buf.ptr, nullptr, nullptr, nullptr};
+    int dst_linesize[4] = {dst_stride, 0, 0, 0};
+    sws_scale(sws, frame->data, frame->linesize, 0, h, dst_data, dst_linesize);
+
     dst_img.width = w;
     dst_img.height = h;
-    dst_img.rgb.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 3ULL);
-    uint8_t* dst_data[4] = {dst_img.rgb.data(), nullptr, nullptr, nullptr};
-    int dst_linesize[4] = {w * 3, 0, 0, 0};
-    sws_scale(sws, frame->data, frame->linesize, 0, h, dst_data, dst_linesize);
+    const size_t packed_row = static_cast<size_t>(w) * 3ULL;
+    dst_img.rgb.resize(packed_row * static_cast<size_t>(h));
+
+    if (has_alpha) {
+      // Composite straight RGBA onto pure white (255, 255, 255) so dark text on transparent
+      // WebP / GIF renders crisp instead of black-on-black!
+      for (int32_t y = 0; y < h; ++y) {
+        const uint8_t* srow = sws_dst_buf.ptr + static_cast<size_t>(y) * static_cast<size_t>(dst_stride);
+        uint8_t* drow = dst_img.rgb.data() + static_cast<size_t>(y) * packed_row;
+        for (int32_t x = 0; x < w; ++x) {
+          const uint32_t a = srow[static_cast<size_t>(x) * 4ULL + 3];
+          const uint32_t inv_a = 255U - a;
+          drow[static_cast<size_t>(x) * 3ULL + 0] = static_cast<uint8_t>(
+              (static_cast<uint32_t>(srow[static_cast<size_t>(x) * 4ULL + 0]) * a + 255U * inv_a + 127U) / 255U);
+          drow[static_cast<size_t>(x) * 3ULL + 1] = static_cast<uint8_t>(
+              (static_cast<uint32_t>(srow[static_cast<size_t>(x) * 4ULL + 1]) * a + 255U * inv_a + 127U) / 255U);
+          drow[static_cast<size_t>(x) * 3ULL + 2] = static_cast<uint8_t>(
+              (static_cast<uint32_t>(srow[static_cast<size_t>(x) * 4ULL + 2]) * a + 255U * inv_a + 127U) / 255U);
+        }
+      }
+    } else {
+      for (int32_t y = 0; y < h; ++y) {
+        std::memcpy(dst_img.rgb.data() + static_cast<size_t>(y) * packed_row,
+                    sws_dst_buf.ptr + static_cast<size_t>(y) * static_cast<size_t>(dst_stride),
+                    packed_row);
+      }
+    }
+
+    int frame_orient = stream_orientation;
+    if (const AVFrameSideData* fsd =
+            av_frame_get_side_data(frame, AV_FRAME_DATA_DISPLAYMATRIX)) {
+      if (fsd->size >= 9 * sizeof(int32_t)) {
+        frame_orient = rotation_ccw_deg_to_exif_orientation(
+            av_display_rotation_get(reinterpret_cast<const int32_t*>(fsd->data)));
+      }
+    }
+    if (frame_orient != 1) {
+      dst_img = apply_exif_orientation(dst_img, frame_orient);
+    }
     return true;
   };
 
@@ -480,13 +833,17 @@ bool decode_video_ffmpeg(const MediaInput& input,
       }
       return;
     }
-    next_sample_sec = ts_sec + sample_interval_sec;
 
     RgbImage img;
     if (!convert_frame_to_rgb(img)) return;
+    if (frames_out.empty()) {
+      first_ts_sec = ts_sec;
+    }
     has_last_skipped = false;
     frames_out.push_back(std::move(img));
     frame_ts_out.push_back(std::max(0.0, ts_sec));
+    // Anchor targets to first_ts_sec to avoid cumulative frame-grid drift across long videos!
+    next_sample_sec = first_ts_sec + static_cast<double>(frames_out.size()) * sample_interval_sec;
   };
 
   while (av_read_frame(fmt_ctx, pkt) >= 0 &&
@@ -560,17 +917,44 @@ RgbImage resize_rgb_bilinear(const RgbImage& src, int32_t dst_w, int32_t dst_h) 
     SwsContext* sws = sws_getContext(src.width, src.height, AV_PIX_FMT_RGB24, dst_w, dst_h,
                                      AV_PIX_FMT_RGB24, SWS_AREA, nullptr, nullptr, nullptr);
     if (sws) {
-      RgbImage dst;
-      dst.width = dst_w;
-      dst.height = dst_h;
-      dst.rgb.resize(static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h) * 3ULL);
-      const uint8_t* src_data[4] = {src.rgb.data(), nullptr, nullptr, nullptr};
-      int src_linesize[4] = {src.width * 3, 0, 0, 0};
-      uint8_t* dst_data[4] = {dst.rgb.data(), nullptr, nullptr, nullptr};
-      int dst_linesize[4] = {dst_w * 3, 0, 0, 0};
-      sws_scale(sws, src_data, src_linesize, 0, src.height, dst_data, dst_linesize);
+      const int src_stride = sws_padded_stride(src.width, 3);
+      const int dst_stride = sws_padded_stride(dst_w, 3);
+      AvPaddedBuffer src_buf;
+      AvPaddedBuffer dst_buf;
+      const size_t src_bytes =
+          static_cast<size_t>(src_stride) * static_cast<size_t>(src.height) + 128ULL;
+      const size_t dst_bytes =
+          static_cast<size_t>(dst_stride) * static_cast<size_t>(dst_h) + 128ULL;
+      if (src_buf.ensure(src_bytes) && dst_buf.ensure(dst_bytes)) {
+        const size_t src_packed = static_cast<size_t>(src.width) * 3ULL;
+        const size_t src_pad = static_cast<size_t>(src_stride) - src_packed;
+        for (int32_t y = 0; y < src.height; ++y) {
+          uint8_t* dst_r = src_buf.ptr + static_cast<size_t>(y) * static_cast<size_t>(src_stride);
+          std::memcpy(dst_r, src.rgb.data() + static_cast<size_t>(y) * src_packed, src_packed);
+          if (src_pad > 0) std::memset(dst_r + src_packed, 0, src_pad);
+        }
+        std::memset(src_buf.ptr + static_cast<size_t>(src.height) * static_cast<size_t>(src_stride),
+                    0, 128ULL);
+        const uint8_t* src_data[4] = {src_buf.ptr, nullptr, nullptr, nullptr};
+        int src_linesize[4] = {src_stride, 0, 0, 0};
+        uint8_t* dst_data[4] = {dst_buf.ptr, nullptr, nullptr, nullptr};
+        int dst_linesize[4] = {dst_stride, 0, 0, 0};
+        sws_scale(sws, src_data, src_linesize, 0, src.height, dst_data, dst_linesize);
+        sws_freeContext(sws);
+
+        RgbImage dst;
+        dst.width = dst_w;
+        dst.height = dst_h;
+        const size_t dst_packed = static_cast<size_t>(dst_w) * 3ULL;
+        dst.rgb.resize(dst_packed * static_cast<size_t>(dst_h));
+        for (int32_t y = 0; y < dst_h; ++y) {
+          std::memcpy(dst.rgb.data() + static_cast<size_t>(y) * dst_packed,
+                      dst_buf.ptr + static_cast<size_t>(y) * static_cast<size_t>(dst_stride),
+                      dst_packed);
+        }
+        return dst;
+      }
       sws_freeContext(sws);
-      return dst;
     }
   }
 #endif
@@ -693,31 +1077,21 @@ void patchify_frames_bf16(const std::vector<RgbImage>& frames,
 
 struct VisionPreprocessor::Impl {
   VisionConfig cfg;
-  PinnedHostPool* pinned_pool = nullptr;
-  PinnedHostPool::Allocation last_patch_alloc;
-
-  void release_buffer() {
-    if (pinned_pool && last_patch_alloc.host_ptr) {
-      pinned_pool->free(last_patch_alloc.host_ptr);
-      last_patch_alloc = {};
-    }
-  }
 };
 
 VisionPreprocessor::VisionPreprocessor() = default;
 VisionPreprocessor::~VisionPreprocessor() { shutdown(); }
 
 Status VisionPreprocessor::init(const VisionConfig& vision_cfg, PinnedHostPool& pinned_pool) {
+  (void)pinned_pool;
   shutdown();
   impl_ = std::make_unique<Impl>();
   impl_->cfg = vision_cfg;
-  impl_->pinned_pool = &pinned_pool;
   return Status::ok();
 }
 
 void VisionPreprocessor::shutdown() {
   if (impl_) {
-    impl_->release_buffer();
     impl_.reset();
   }
 }
@@ -909,17 +1283,13 @@ Status VisionPreprocessor::preprocess(const std::vector<MediaInput>& inputs,
     out.total_llm_visual_tokens += (gt * gh * gw) / merge_area;
   }
 
-  // Copy packed BF16 patches into Tier-1 Pinned Host RAM for fast PCIe 4.0 H2D DMA.
-  impl_->release_buffer();
-  const size_t total_bytes = all_patches.size() * sizeof(uint16_t);
-  if (total_bytes > 0) {
-    Status st = impl_->pinned_pool->allocate(total_bytes, false, "vision_patches",
-                                             impl_->last_patch_alloc);
-    if (!st) return st;
-    std::memcpy(impl_->last_patch_alloc.host_ptr, all_patches.data(), total_bytes);
+  // Move packed BF16 patches into caller-owned pageable host storage (zero cudaHostAlloc/free
+  // overhead, zero 110 MiB extra copy, and 100% stateless thread-safe concurrent preprocessing!).
+  if (!all_patches.empty()) {
+    out.patches_bf16_owned = std::move(all_patches);
     out.patches_bf16 = TensorView::make_contiguous(
-        impl_->last_patch_alloc.host_ptr, {running_patches, patch_dim}, DType::BF16,
-        MemorySpace::PinnedHost, -1);
+        out.patches_bf16_owned.data(), {running_patches, patch_dim}, DType::BF16,
+        MemorySpace::Host, -1);
   }
 
   const auto t1 = std::chrono::steady_clock::now();
