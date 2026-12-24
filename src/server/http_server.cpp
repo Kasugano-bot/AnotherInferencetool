@@ -1021,8 +1021,19 @@ bool apply_tool_choice_constraints(const ToolChoiceSpec& spec,
       out_err = "tool_choice='required'/'any' requires at least one tool in 'tools'";
       return false;
     }
+    std::string tool_names;
+    for (const auto& t : tools_arr.as_array()) {
+      const std::string tn = tool_entry_name(t);
+      if (!tn.empty()) {
+        if (!tool_names.empty()) tool_names += ", ";
+        tool_names += tn;
+      }
+    }
     std::string hint =
-        "IMPORTANT TOOL REQUIREMENT: You MUST call at least one of the provided functions using a <tool_call> block in this turn. Do NOT answer with plain text alone without invoking a tool.";
+        "IMPORTANT TOOL REQUIREMENT: You MUST call at least one of the provided functions" +
+        (tool_names.empty() ? std::string("") : (" (" + tool_names + ")")) +
+        " using a <tool_call> block in this turn, even if the user prompt is conversational or unrelated. "
+        "Do NOT answer with plain text alone without invoking a tool.";
     if (!spec.parallel_tool_calls) {
       hint += " Call EXACTLY ONE tool function in this turn (do NOT make parallel tool calls).";
     }
@@ -1035,6 +1046,59 @@ bool apply_tool_choice_constraints(const ToolChoiceSpec& spec,
         "IMPORTANT TOOL REQUIREMENT: If you call a tool, invoke AT MOST ONE tool function in this turn. Do NOT invoke multiple tools in parallel.");
   }
   return true;
+}
+
+// For tool_choice="required"/"any" or specific function/tool, structurally prefill the assistant
+// turn into Qwen4's exact <tool_call>\n<function... format so the model cannot ignore tool_choice
+// even on unrelated/conversational prompts. Appends prefill tokens to `prompt_tokens` (closing
+// `<think>` first if open) and writes the exact post-</think> tokens into `out_parser_prefill_tokens`
+// so Qwen4StreamParser produces identical tool calls across streaming and non-streaming paths.
+void apply_forced_tool_prefill(const ToolChoiceSpec& spec,
+                               const JsonValue* active_tools,
+                               const host::Qwen4Tokenizer& tok,
+                               bool& prefilled_think_open,
+                               int32_t& thinking_budget_tokens,
+                               std::vector<int32_t>& prompt_tokens,
+                               std::vector<int32_t>& out_parser_prefill_tokens) {
+  out_parser_prefill_tokens.clear();
+  if (spec.mode != ToolChoiceSpec::Mode::Required &&
+      spec.mode != ToolChoiceSpec::Mode::Specific) {
+    return;
+  }
+  if (!active_tools || !active_tools->is_array() || active_tools->as_array().empty()) {
+    return;
+  }
+
+  // Close <think> immediately so the model enters <tool_call> directly instead of refusing inside
+  // reasoning or spending thinking budget before emitting the required tool call.
+  if (prefilled_think_open) {
+    prompt_tokens.push_back(host::Qwen4Tokenizer::kThinkClose);
+    prefilled_think_open = false;
+    thinking_budget_tokens = 0;
+  }
+
+  std::string forced_name;
+  if (spec.mode == ToolChoiceSpec::Mode::Specific) {
+    forced_name = spec.specific_name;
+  } else if (active_tools->as_array().size() == 1) {
+    forced_name = tool_entry_name(active_tools->as_array()[0]);
+  }
+
+  out_parser_prefill_tokens.push_back(host::Qwen4Tokenizer::kToolCallOpen);
+  if (!forced_name.empty()) {
+    // Exact BPE-aligned prefix matching tokenizer.cpp::encode_chat:
+    //   <tool_call>\n<function={name}>\n
+    auto fn_ids = tok.tokenize_segment("\n<function=" + forced_name + ">\n", false);
+    out_parser_prefill_tokens.insert(out_parser_prefill_tokens.end(), fn_ids.begin(), fn_ids.end());
+  } else {
+    // Exact BPE-aligned prefix stopping cleanly at the "<function" pretoken boundary so Qwen4
+    // naturally emits "=<tool_name>>\n" without splitting merged "=<word>" BPE tokens.
+    auto fn_ids = tok.tokenize_segment("\n<function", false);
+    out_parser_prefill_tokens.insert(out_parser_prefill_tokens.end(), fn_ids.begin(), fn_ids.end());
+  }
+
+  prompt_tokens.insert(prompt_tokens.end(), out_parser_prefill_tokens.begin(),
+                       out_parser_prefill_tokens.end());
 }
 
 bool parse_response_format_instruction(const JsonValue* fmt_obj,
@@ -1460,8 +1524,8 @@ struct ServerContext {
         host::PreparedVisionBatch one;
         Status vst = local_preproc.preprocess({item}, one);
         if (!vst) {
-          log_diag("ait-warn", "vision_preproc failed id=" + greq.request_id + ": " + vst.message,
-                   true);
+          log_diag("ait-vision",
+                   "vision_preproc rejected id=" + greq.request_id + ": " + vst.message);
           return vst;
         }
         for (size_t gi = 0; gi + 2 < one.grid_thw.size(); gi += 3) {
@@ -2259,6 +2323,10 @@ struct ServerContext {
       send_error_json(cfd, 400, "Chat template encoding error: " + est.message);
       return;
     }
+    std::vector<int32_t> forced_tool_prefill_tokens;
+    apply_forced_tool_prefill(tool_choice_spec, tools, tokenizer, prefilled_think_open,
+                              greq.thinking_budget_tokens, greq.prompt_tokens,
+                              forced_tool_prefill_tokens);
 
     // Official Qwen4 generation_config.json sampling defaults when omitted by caller:
     //   Thinking ON  : temperature=1.0, top_p=0.95, top_k=20, presence_penalty=0.0
@@ -2495,6 +2563,16 @@ struct ServerContext {
         }
 
         host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        std::vector<host::StreamDelta> prefill_deltas;
+        if (search_round == 0 && !forced_tool_prefill_tokens.empty()) {
+          for (int32_t ptid : forced_tool_prefill_tokens) {
+            auto pd = parser.push_token(ptid);
+            if (!pd.reasoning_delta.empty() || !pd.content_delta.empty() ||
+                !pd.tool_call_starts.empty() || !pd.tool_calls.empty()) {
+              prefill_deltas.push_back(std::move(pd));
+            }
+          }
+        }
         StopSequenceFilter stop_filter;
         stop_filter.init(stop_seqs);
         std::unordered_map<int32_t, int32_t> parser_to_user_tool_idx;
@@ -2572,6 +2650,16 @@ struct ServerContext {
           return true;
         };
 
+        auto flush_prefill_deltas = [&]() -> bool {
+          if (prefill_deltas.empty()) return true;
+          auto pending = std::move(prefill_deltas);
+          prefill_deltas.clear();
+          for (const auto& pd : pending) {
+            if (!emit_stream_delta(pd)) return false;
+          }
+          return true;
+        };
+
         Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
           if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
           last_metrics = tok;
@@ -2584,6 +2672,7 @@ struct ServerContext {
             return false;
           }
           ++completion_tokens;
+          if (!flush_prefill_deltas()) return false;
           auto delta = parser.push_token(tok.token_id);
           if (!emit_stream_delta(delta)) return false;
           if (stop_filter.triggered) {
@@ -2611,6 +2700,10 @@ struct ServerContext {
           send_str(cfd, "data: " + err_ev.dump() + "\n\n");
           send_str(cfd, "data: [DONE]\n\n");
           log_req_summary(500, gst.message);
+          return;
+        }
+        if (!flush_prefill_deltas()) {
+          log_req_summary(499, "");
           return;
         }
         auto tail = parser.finish();
@@ -2763,6 +2856,11 @@ struct ServerContext {
         }
 
         host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        if (search_round == 0) {
+          for (int32_t ptid : forced_tool_prefill_tokens) {
+            (void)parser.push_token(ptid);
+          }
+        }
         StopSequenceFilter stop_filter;
         stop_filter.init(stop_seqs);
         std::string filtered_content;
@@ -3429,6 +3527,10 @@ struct ServerContext {
       send_error_json(cfd, 400, "Responses API encoding error: " + est.message);
       return;
     }
+    std::vector<int32_t> forced_tool_prefill_tokens;
+    apply_forced_tool_prefill(tool_choice_spec, tools_ptr, tokenizer, prefilled_think_open,
+                              greq.thinking_budget_tokens, greq.prompt_tokens,
+                              forced_tool_prefill_tokens);
 
     const float def_temp = prefilled_think_open ? 1.0f : 0.7f;
     const float def_top_p = prefilled_think_open ? 0.95f : 0.80f;
@@ -3672,6 +3774,16 @@ struct ServerContext {
 
         raw_finish = "stop";
         host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        std::vector<host::StreamDelta> prefill_deltas;
+        if (search_round == 0 && !forced_tool_prefill_tokens.empty()) {
+          for (int32_t ptid : forced_tool_prefill_tokens) {
+            auto pd = parser.push_token(ptid);
+            if (!pd.reasoning_delta.empty() || !pd.content_delta.empty() ||
+                !pd.tool_call_starts.empty() || !pd.tool_calls.empty()) {
+              prefill_deltas.push_back(std::move(pd));
+            }
+          }
+        }
         StopSequenceFilter stop_filter;
         stop_filter.init(stop_seqs);
         bool in_think_toks = prefilled_think_open;
@@ -3953,6 +4065,16 @@ struct ServerContext {
           return true;
         };
 
+        auto flush_prefill_deltas = [&]() -> bool {
+          if (prefill_deltas.empty()) return true;
+          auto pending = std::move(prefill_deltas);
+          prefill_deltas.clear();
+          for (const auto& pd : pending) {
+            if (!emit_resp_delta(pd)) return false;
+          }
+          return true;
+        };
+
         Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
           if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
           last_metrics = tok;
@@ -3965,6 +4087,7 @@ struct ServerContext {
             return false;
           }
           ++completion_tokens;
+          if (!flush_prefill_deltas()) return false;
           if (tok.token_id == host::Qwen4Tokenizer::kThinkOpen) {
             in_think_toks = true;
           } else if (tok.token_id == host::Qwen4Tokenizer::kThinkClose) {
@@ -4001,6 +4124,10 @@ struct ServerContext {
           fp["response"] = std::move(r);
           emit_ev("response.failed", std::move(fp));
           log_resp_summary(500, gst.message);
+          return;
+        }
+        if (!flush_prefill_deltas()) {
+          log_resp_summary(499, "");
           return;
         }
         auto tail = parser.finish();
@@ -4212,6 +4339,11 @@ struct ServerContext {
 
         raw_finish = "stop";
         host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, round_tools);
+        if (search_round == 0) {
+          for (int32_t ptid : forced_tool_prefill_tokens) {
+            (void)parser.push_token(ptid);
+          }
+        }
         StopSequenceFilter stop_filter;
         stop_filter.init(stop_seqs);
         std::string filtered_content;
@@ -4778,6 +4910,10 @@ struct ServerContext {
       send_anthropic_error_json(cfd, 400, "invalid_request_error", est.message);
       return;
     }
+    std::vector<int32_t> forced_tool_prefill_tokens;
+    apply_forced_tool_prefill(tool_choice_spec, tools_ptr, tokenizer, prefilled_think_open,
+                              greq.thinking_budget_tokens, greq.prompt_tokens,
+                              forced_tool_prefill_tokens);
 
     const float def_temp = prefilled_think_open ? 1.0f : 0.7f;
     const float def_top_p = prefilled_think_open ? 0.95f : 0.80f;
@@ -4820,6 +4956,14 @@ struct ServerContext {
     stop_filter.init(stop_seqs);
 
     host::Qwen4StreamParser parser(tokenizer, prefilled_think_open, tools_ptr);
+    std::vector<host::StreamDelta> prefill_deltas;
+    for (int32_t ptid : forced_tool_prefill_tokens) {
+      auto pd = parser.push_token(ptid);
+      if (!pd.reasoning_delta.empty() || !pd.content_delta.empty() ||
+          !pd.tool_call_starts.empty() || !pd.tool_calls.empty()) {
+        prefill_deltas.push_back(std::move(pd));
+      }
+    }
     uint32_t completion_tokens = 0;
     uint64_t cached_input_tokens = 0;
     runtime::StreamedToken last_metrics;
@@ -5084,6 +5228,16 @@ struct ServerContext {
         return true;
       };
 
+      auto flush_prefill_deltas = [&]() -> bool {
+        if (prefill_deltas.empty()) return true;
+        auto pending = std::move(prefill_deltas);
+        prefill_deltas.clear();
+        for (const auto& pd : pending) {
+          if (!emit_anth_delta(pd)) return false;
+        }
+        return true;
+      };
+
       Status gst = runner->generate(greq, [&](const runtime::StreamedToken& tok) -> bool {
         if (!client_ok_ptr->load(std::memory_order_relaxed)) return false;
         last_metrics = tok;
@@ -5097,6 +5251,7 @@ struct ServerContext {
         }
         ++completion_tokens;
         if (!ensure_message_started()) return false;
+        if (!flush_prefill_deltas()) return false;
         auto delta = parser.push_token(tok.token_id);
         if (!emit_anth_delta(delta)) return false;
         if (stop_filter.triggered) return false;
@@ -5121,6 +5276,10 @@ struct ServerContext {
           return;
         }
         if (!ensure_message_started()) return;
+        if (!flush_prefill_deltas()) {
+          log_msg_summary(499, "");
+          return;
+        }
         auto tail = parser.finish();
         if (!stop_filter.triggered && !single_tool_cap_hit) {
           emit_anth_delta(tail);
