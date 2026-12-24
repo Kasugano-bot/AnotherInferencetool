@@ -2500,7 +2500,16 @@ void test_continuous_batching_b1_b4() {
           std::exit(1);
         }
         if (hb1 != href) {
-          std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) not bit-exact with M=1!\n", M, sh_mode ? "W8" : "W4");
+          size_t diffs = 0;
+          float max_d = 0.0f;
+          for (size_t i = 0; i < hb1.size(); ++i) {
+            if (hb1[i] != href[i]) {
+              ++diffs;
+              max_d = std::max(max_d, std::fabs(bf16_bits_to_f32(hb1[i]) - bf16_bits_to_f32(href[i])));
+            }
+          }
+          std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) not bit-exact with M=1 (diffs=%zu/%zu max_d=%.6g)!\n",
+                       M, sh_mode ? "W8" : "W4", diffs, hb1.size(), max_d);
           std::exit(1);
         }
         char label[96];
