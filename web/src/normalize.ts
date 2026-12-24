@@ -288,8 +288,14 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     rawTpsNoMtp > 0.5 && decodeTps > 0.5 && decodeTps > rawTpsNoMtp * 1.01
       ? decodeTps / rawTpsNoMtp
       : null;
+  const isMultiSlotBatch = activeBatchSize > 1;
+  const isActiveNoMtp =
+    activeBatchSize > 0 &&
+    rawTpsNoMtp > 0.5 &&
+    decodeTps > 0.5 &&
+    decodeTps <= rawTpsNoMtp * 1.01;
   const mtpSpeedup =
-    mtpSteps <= 0
+    mtpSteps <= 0 || isMultiSlotBatch || isActiveNoMtp
       ? 1.0
       : ratioSpeedup !== null
         ? ratioSpeedup

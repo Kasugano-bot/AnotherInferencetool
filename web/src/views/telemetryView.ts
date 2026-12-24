@@ -186,7 +186,7 @@ export class TelemetryView {
               </div>
               <div class="hero-sub-stack">
                 <span class="sub-kv" id="tel-hero-sub1">待机中 · 等待请求</span>
-                <span class="sub-kv" id="tel-hero-sub2">关闭 MTP —</span>
+                <span class="sub-kv" id="tel-hero-sub2">无 MTP 基准 —</span>
               </div>
             </div>
 
@@ -220,7 +220,7 @@ export class TelemetryView {
                 <h3 class="card-kicker">预填充与首字响应</h3>
                 <span class="card-sub-tag mono">Prefill / TTFT</span>
               </div>
-              <span class="pill pill-cyan mono" id="tel-mtp-steps">MTP K=3</span>
+              <span class="pill pill-cyan mono" id="tel-mtp-steps">MTP K=4</span>
             </div>
 
             <div class="metric-primary">
@@ -682,24 +682,48 @@ export class TelemetryView {
           ? lastAggTps / engine.activeBatchSize
           : lastAggTps;
 
+    const isMultiSlotBatch = !isIdle && engine.activeBatchSize > 1;
     if (isIdle) {
       this.decodeTpsEl.textContent = '0.0';
       this.decodeTpsEl.dataset.idle = 'true';
       if (lastAggTps > 0.05) {
-        this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机 · 上次 <strong class="mono">${lastAggTps.toFixed(1)} tok/s</strong></span>`;
-        this.heroSubLine2El.innerHTML =
-          inference.rawTpsNoMtp > 0.05
-            ? `上次原始 <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`
-            : '当前无活跃推理请求';
+        const wasMultiSlot = slotTps > 0.05 && lastAggTps > slotTps * 1.15;
+        if (wasMultiSlot) {
+          this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机 · 上次总吞吐 <strong class="mono">${lastAggTps.toFixed(1)} tok/s</strong></span>`;
+          this.heroSubLine2El.innerHTML = `上次单槽 <strong class="mono">${slotTps.toFixed(1)} tok/s</strong> · 批处理并行`;
+        } else {
+          this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机 · 上次 <strong class="mono">${lastAggTps.toFixed(1)} tok/s</strong></span>`;
+          this.heroSubLine2El.innerHTML =
+            inference.rawTpsNoMtp > 0.05 && inference.rawTpsNoMtp < lastAggTps * 0.98
+              ? `上次无 MTP <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`
+              : '当前无活跃推理请求';
+        }
       } else {
         this.heroSubLine1El.innerHTML = `<span class="idle-last-pill">待机中 · 等待请求</span>`;
-        this.heroSubLine2El.textContent = '单槽 0.0 tok/s · 原始 0.0 tok/s';
+        this.heroSubLine2El.textContent = '单槽 0.0 tok/s · 无 MTP 0.0 tok/s';
       }
+    } else if (isMultiSlotBatch) {
+      this.decodeTpsEl.textContent = lastAggTps.toFixed(1);
+      delete this.decodeTpsEl.dataset.idle;
+      this.heroSubLine1El.innerHTML = `单槽 <strong class="mono accent-emerald">${slotTps.toFixed(1)} tok/s</strong> · ${engine.activeBatchSize} 路并发`;
+      this.heroSubLine2El.textContent = '并发批处理 · 未启 MTP';
     } else {
       this.decodeTpsEl.textContent = lastAggTps.toFixed(1);
       delete this.decodeTpsEl.dataset.idle;
       this.heroSubLine1El.innerHTML = `单槽 <strong class="mono accent-emerald">${slotTps.toFixed(1)} tok/s</strong>`;
-      this.heroSubLine2El.innerHTML = `关闭 MTP <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`;
+      if (
+        engine.mtpSteps > 0 &&
+        inference.rawTpsNoMtp > 0.05 &&
+        inference.rawTpsNoMtp < slotTps * 0.99
+      ) {
+        this.heroSubLine2El.innerHTML = `无 MTP 基准 <strong class="mono">${inference.rawTpsNoMtp.toFixed(1)} tok/s</strong>`;
+      } else if (engine.mtpSteps <= 0) {
+        this.heroSubLine2El.textContent = 'MTP 已关闭 · 单槽直出';
+      } else if (inference.rawTpsNoMtp > slotTps * 1.02) {
+        this.heroSubLine2El.textContent = '单槽切换中 · 基准采样中';
+      } else {
+        this.heroSubLine2El.textContent = '单槽直出 · 未触发 MTP';
+      }
     }
 
     const transportLabel = engine.p2pEnabled ? 'P2P' : 'Pinned-WC';
@@ -733,8 +757,14 @@ export class TelemetryView {
 
     // Row 1 Card 2: Prefill / TTFT / MTP
     this.prefillTpsEl.textContent = fmtInt(inference.prefillTps);
-    this.mtpStepsEl.textContent = engine.mtpSteps > 0 ? `MTP K=${engine.mtpSteps}` : 'MTP 已关闭';
-    this.mtpStepsEl.className = engine.mtpSteps > 0 ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
+    this.mtpStepsEl.textContent =
+      engine.mtpSteps <= 0
+        ? 'MTP 已关闭'
+        : isMultiSlotBatch
+          ? `MTP K=${engine.mtpSteps} · 并发暂停`
+          : `MTP K=${engine.mtpSteps}`;
+    this.mtpStepsEl.className =
+      engine.mtpSteps > 0 && !isMultiSlotBatch ? 'pill pill-cyan mono' : 'pill pill-subtle mono';
 
     this.lastTtftEl.textContent = fmtLatencyMs(inference.lastTtftMs);
     this.avgTtftEl.textContent = fmtLatencyMs(inference.avgTtftMs);
@@ -743,13 +773,15 @@ export class TelemetryView {
     const effTokensPerStep =
       engine.mtpSteps > 0 ? inference.mtpAvgAcceptedTokens : 1.0;
     const displaySpeedup =
-      engine.mtpSteps <= 0
+      engine.mtpSteps <= 0 || isMultiSlotBatch
         ? 1.0
         : isIdle && inference.mtpSpeedup <= 1.01 && effTokensPerStep > 1.01
           ? effTokensPerStep
           : inference.mtpSpeedup;
     this.mtpSpeedupEl.textContent = `${displaySpeedup.toFixed(2)}×`;
-    this.mtpEffTokEl.textContent = `每步 ${effTokensPerStep.toFixed(2)} / ${engine.mtpSteps + 1} tok`;
+    this.mtpEffTokEl.textContent = isMultiSlotBatch
+      ? `批处理 B=${engine.activeBatchSize} · 单槽历史 ${effTokensPerStep.toFixed(2)} / ${engine.mtpSteps + 1} tok`
+      : `每步 ${effTokensPerStep.toFixed(2)} / ${engine.mtpSteps + 1} tok`;
     this.mtpAcceptEl.textContent = `${acceptPct.toFixed(1)}%`;
     this.mtpBar.value = acceptPct;
 
