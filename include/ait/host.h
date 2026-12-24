@@ -247,6 +247,8 @@ struct PreparedVisionBatch {
   TensorView patches_bf16;
   // Grid dimensions per media item: [num_items, 3] (T_grid, H_grid, W_grid)
   std::vector<int32_t> grid_thw;
+  // Optional per-tile text labels when an ultra-high-res (>4K/8K) image is auto-tiled
+  std::vector<std::string> tile_labels;
   // Exact video frame-pair midpoint timestamps (seconds) in video reading order
   std::vector<std::vector<double>> video_pair_timestamps;
   // Variable-length sequence boundaries for FlashAttention

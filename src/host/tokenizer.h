@@ -23,8 +23,12 @@ struct ChatEncodingOptions {
 };
 
 struct VisionExpansionInfo {
-  // For each image in reading order: grid_thw = {T, H, W}
+  // For each image (or expanded high-res tile) in reading order: grid_thw = {T, H, W}
   std::vector<std::array<int32_t, 3>> image_grids;
+  // Optional tile count per original user image placeholder (default 1 when empty)
+  std::vector<int32_t> image_tile_counts;
+  // Optional per-tile label aligned 1:1 with image_grids (empty string for untiled images)
+  std::vector<std::string> image_tile_labels;
   // For each video in reading order: grid_thw = {T, H, W} + per-frame-pair timestamps
   std::vector<std::array<int32_t, 3>> video_grids;
   std::vector<std::vector<double>> video_timestamps;
