@@ -269,6 +269,31 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
       if (!need_val(out.webui_dist_dir)) return false;
     } else if (arg == "--radix-nvme-dir" || arg == "--radix-cache-dir") {
       if (!need_val(out.radix_nvme_dir)) return false;
+    } else if (arg == "--radix-ram-gb") {
+      std::string v;
+      uint64_t gb = 0;
+      if (!need_val(v) || !parse_u64(v, gb) || gb == 0 || gb > 4096) {
+        error_msg = "Invalid --radix-ram-gb (expected 1..4096): " + v;
+        return false;
+      }
+      out.radix_ram_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
+      out.radix_ram_target_pct = 0;
+    } else if (arg == "--radix-ram-target-pct") {
+      std::string v;
+      uint32_t pct = 0;
+      if (!need_val(v) || !parse_u32(v, pct) || pct < 50 || pct > 95) {
+        error_msg = "Invalid --radix-ram-target-pct (expected 50..95): " + v;
+        return false;
+      }
+      out.radix_ram_target_pct = pct;
+    } else if (arg == "--radix-nvme-gb") {
+      std::string v;
+      uint64_t gb = 0;
+      if (!need_val(v) || !parse_u64(v, gb) || gb > 65536) {
+        error_msg = "Invalid --radix-nvme-gb (expected 0..65536): " + v;
+        return false;
+      }
+      out.radix_nvme_max_bytes = gb * 1024ULL * 1024ULL * 1024ULL;
     } else if (arg == "--telemetry-interval-ms") {
       std::string v;
       if (!need_val(v) || !parse_u32(v, out.telemetry_interval_ms)) {
