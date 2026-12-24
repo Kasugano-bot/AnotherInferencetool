@@ -101,6 +101,15 @@ class VisionStreamer {
                 double& out_encode_ms,
                 double& out_stream_h2d_ms);
 
+  Status encode_to_host(const host::PreparedVisionBatch& batch,
+                        DeviceArena* gpu_arenas[2],
+                        CudaStream* streams[2],
+                        comm::DualGpuComm& comm,
+                        std::vector<uint16_t>& out_host_bf16,
+                        double& out_encode_ms,
+                        double& out_stream_h2d_ms,
+                        const std::atomic<bool>* cancel_flag = nullptr);
+
   uint64_t pinned_ram_bytes() const;
 
  private:

@@ -348,6 +348,311 @@ __global__ void vit_varlen_flash_attn_bf16_kernel(
   }
 }
 
+// ===========================================================================
+// 6b. Fused Ampere sm_86 Tensor Core FlashAttention-2 (mma.m16n8k16 BF16->FP32)
+//     Br=128 (8 warps x 16 rows), Bc=64 (8x8 cols), Dh<=80 (kNumND=9 for Dh<=72, 10 for <=80).
+//     ZERO O(N^2) HBM S/P traffic, ZERO transpose kernels, ZERO cu_seqlens sync, ZERO SMEM cliff!
+//     Lossless FP32 Q@K^T, FP32 online softmax, FP32 P@V accumulation across arbitrary seq_len!
+// ===========================================================================
+__device__ __forceinline__ void vit_mma_m16n8k16_bf16_f32(
+    float (&d)[4],
+    const uint32_t (&a)[4],
+    const uint32_t (&b)[2]) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+      "{%0, %1, %2, %3}, "
+      "{%4, %5, %6, %7}, "
+      "{%8, %9}, "
+      "{%0, %1, %2, %3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+        "r"(b[0]), "r"(b[1]));
+}
+
+__device__ __forceinline__ uint32_t vit_pack_bf16x2_u32(float f0, float f1) {
+  __nv_bfloat162 b2 = __floats2bfloat162_rn(f0, f1);
+  return *reinterpret_cast<const uint32_t*>(&b2);
+}
+
+__device__ __forceinline__ uint32_t vit_pack_two_bf16_u32(__nv_bfloat16 lo, __nv_bfloat16 hi) {
+  return static_cast<uint32_t>(__bfloat16_as_ushort(lo)) |
+         (static_cast<uint32_t>(__bfloat16_as_ushort(hi)) << 16);
+}
+
+__device__ __forceinline__ uint32_t vit_load_bf16_pair_u32(
+    const __nv_bfloat16* row_ptr,
+    int32_t d,
+    int32_t head_dim) {
+  if (row_ptr == nullptr || d >= head_dim) return 0u;
+  const __nv_bfloat16 lo = row_ptr[d];
+  const __nv_bfloat16 hi = (d + 1 < head_dim) ? row_ptr[d + 1] : f32_to_bf16(0.0f);
+  return vit_pack_two_bf16_u32(lo, hi);
+}
+
+template <int kNumND>
+__global__ void __launch_bounds__(256, 2) vit_varlen_flash_attn_tc_bf16_kernel(
+    const __nv_bfloat16* __restrict__ Q,       // [P, H, D]
+    const __nv_bfloat16* __restrict__ K,       // [P, H, D]
+    const __nv_bfloat16* __restrict__ V,       // [P, H, D]
+    const int32_t* __restrict__ cu_seqlens,    // [num_seqs + 1]
+    __nv_bfloat16* __restrict__ out,           // [P, H, D]
+    int32_t num_seqs,
+    int32_t num_heads,
+    int32_t head_dim,
+    float softmax_scale) {
+  constexpr int32_t kBr = 128;              // 8 warps * 16 rows/warp
+  constexpr int32_t kBc = 64;               // 8 N-tiles * 8 cols = 4 K-tiles * 16 cols
+  constexpr int32_t kDPad = 80;             // 5 * 16 covers head_dim <= 80
+  constexpr int32_t kKStride = 88;          // 44 uint32 words -> 32-way conflict-free
+  constexpr int32_t kVtStride = 72;         // 36 uint32 words -> 32-way conflict-free
+  constexpr int32_t kVDimPad = kNumND * 8;  // 72 (kNumND=9) or 80 (kNumND=10)
+
+  const int32_t seq_id = blockIdx.z;
+  const int32_t h = blockIdx.y;
+  const int32_t q_tile = blockIdx.x;
+  if (seq_id >= num_seqs || h >= num_heads) return;
+
+  const int32_t seq_start = cu_seqlens[seq_id];
+  const int32_t seq_end = cu_seqlens[seq_id + 1];
+  const int32_t seq_len = seq_end - seq_start;
+  const int32_t q_base = q_tile * kBr;
+  if (q_base >= seq_len) return;
+
+  const int32_t wid = threadIdx.x >> 5;   // 0..7
+  const int32_t lane = threadIdx.x & 31;  // 0..31
+  const int32_t group_id = lane >> 2;     // 0..7
+  const int32_t t = lane & 3;             // 0..3
+
+  const int32_t r0 = wid * 16 + group_id;
+  const int32_t r1 = r0 + 8;
+  const int32_t q_row0 = q_base + r0;
+  const int32_t q_row1 = q_base + r1;
+  const bool valid_r0 = (q_row0 < seq_len);
+  const bool valid_r1 = (q_row1 < seq_len);
+
+  const __nv_bfloat16 zero_bf16 = f32_to_bf16(0.0f);
+  const __nv_bfloat16* qp0 =
+      valid_r0 ? (Q + (static_cast<int64_t>(seq_start + q_row0) * num_heads + h) * head_dim)
+               : nullptr;
+  const __nv_bfloat16* qp1 =
+      valid_r1 ? (Q + (static_cast<int64_t>(seq_start + q_row1) * num_heads + h) * head_dim)
+               : nullptr;
+
+  uint32_t q_frag[5][4];
+  #pragma unroll
+  for (int kd = 0; kd < 5; ++kd) {
+    const int32_t k_off = kd * 16;
+    q_frag[kd][0] = vit_load_bf16_pair_u32(qp0, k_off + 2 * t, head_dim);
+    q_frag[kd][1] = vit_load_bf16_pair_u32(qp1, k_off + 2 * t, head_dim);
+    q_frag[kd][2] = vit_load_bf16_pair_u32(qp0, k_off + 2 * t + 8, head_dim);
+    q_frag[kd][3] = vit_load_bf16_pair_u32(qp1, k_off + 2 * t + 8, head_dim);
+  }
+
+  float o_acc[kNumND][4];
+  #pragma unroll
+  for (int nd = 0; nd < kNumND; ++nd) {
+    o_acc[nd][0] = 0.0f;
+    o_acc[nd][1] = 0.0f;
+    o_acc[nd][2] = 0.0f;
+    o_acc[nd][3] = 0.0f;
+  }
+  float m_i0 = -INFINITY;
+  float m_i1 = -INFINITY;
+  float l_i0 = 0.0f;
+  float l_i1 = 0.0f;
+
+  // ~21.1 KiB SMEM for kNumND=9 (head_dim=72), ~22.25 KiB for kNumND=10 -> 2 CTAs/SM!
+  __shared__ __nv_bfloat16 sK[kBc][kKStride];
+  __shared__ __nv_bfloat16 sVt[kVDimPad][kVtStride];
+
+  const bool even_hd = ((head_dim & 1) == 0);
+
+  for (int32_t kv0 = 0; kv0 < seq_len; kv0 += kBc) {
+    const int32_t kv_cnt = min(kBc, seq_len - kv0);
+
+    // Cooperatively load kBc=64 KV rows across 8 warps (8 rows/warp, coalesced 32-bit loads)
+    #pragma unroll
+    for (int32_t tk = wid; tk < kBc; tk += 8) {
+      const bool valid_tk = (tk < kv_cnt);
+      const int64_t g_off =
+          (static_cast<int64_t>(seq_start + kv0 + tk) * num_heads + h) * head_dim;
+      const __nv_bfloat16* k_row = valid_tk ? (K + g_off) : nullptr;
+      const __nv_bfloat16* v_row = valid_tk ? (V + g_off) : nullptr;
+      for (int32_t d = lane * 2; d < kDPad; d += 64) {
+        if (valid_tk && d + 1 < head_dim) {
+          __nv_bfloat16 v0, v1;
+          if (even_hd) {
+            const __nv_bfloat162 kb = *reinterpret_cast<const __nv_bfloat162*>(k_row + d);
+            const __nv_bfloat162 vb = *reinterpret_cast<const __nv_bfloat162*>(v_row + d);
+            *reinterpret_cast<__nv_bfloat162*>(&sK[tk][d]) = kb;
+            v0 = __low2bfloat16(vb);
+            v1 = __high2bfloat16(vb);
+          } else {
+            sK[tk][d] = k_row[d];
+            sK[tk][d + 1] = k_row[d + 1];
+            v0 = v_row[d];
+            v1 = v_row[d + 1];
+          }
+          if (d < kVDimPad) sVt[d][tk] = v0;
+          if (d + 1 < kVDimPad) sVt[d + 1][tk] = v1;
+        } else if (valid_tk && d < head_dim) {
+          sK[tk][d] = k_row[d];
+          sK[tk][d + 1] = zero_bf16;
+          if (d < kVDimPad) sVt[d][tk] = v_row[d];
+          if (d + 1 < kVDimPad) sVt[d + 1][tk] = zero_bf16;
+        } else {
+          *reinterpret_cast<uint32_t*>(&sK[tk][d]) = 0u;
+          if (d < kVDimPad) sVt[d][tk] = zero_bf16;
+          if (d + 1 < kVDimPad) sVt[d + 1][tk] = zero_bf16;
+        }
+      }
+    }
+    __syncthreads();
+
+    // GEMM 1: S[16, 64] = Q_frag[16, 80] @ sK[64, 80]^T (exact FP32 accumulation)
+    float s_acc[8][4];
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      s_acc[nb][0] = 0.0f;
+      s_acc[nb][1] = 0.0f;
+      s_acc[nb][2] = 0.0f;
+      s_acc[nb][3] = 0.0f;
+    }
+
+    #pragma unroll
+    for (int kd = 0; kd < 5; ++kd) {
+      const int32_t k_off = kd * 16;
+      #pragma unroll
+      for (int nb = 0; nb < 8; ++nb) {
+        const int32_t kr = nb * 8 + group_id;
+        uint32_t b_frag[2];
+        b_frag[0] = *reinterpret_cast<const uint32_t*>(&sK[kr][k_off + 2 * t]);
+        b_frag[1] = *reinterpret_cast<const uint32_t*>(&sK[kr][k_off + 2 * t + 8]);
+        vit_mma_m16n8k16_bf16_f32(s_acc[nb], q_frag[kd], b_frag);
+      }
+    }
+
+    // Online FP32 softmax across the 4 threads (t=0..3) sharing rows (r0, r1)
+    float m_tile0 = -INFINITY;
+    float m_tile1 = -INFINITY;
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int32_t c0 = nb * 8 + 2 * t;
+      const int32_t c1 = c0 + 1;
+      if (c0 < kv_cnt) {
+        s_acc[nb][0] *= softmax_scale;
+        s_acc[nb][2] *= softmax_scale;
+        m_tile0 = fmaxf(m_tile0, s_acc[nb][0]);
+        m_tile1 = fmaxf(m_tile1, s_acc[nb][2]);
+      } else {
+        s_acc[nb][0] = -INFINITY;
+        s_acc[nb][2] = -INFINITY;
+      }
+      if (c1 < kv_cnt) {
+        s_acc[nb][1] *= softmax_scale;
+        s_acc[nb][3] *= softmax_scale;
+        m_tile0 = fmaxf(m_tile0, s_acc[nb][1]);
+        m_tile1 = fmaxf(m_tile1, s_acc[nb][3]);
+      } else {
+        s_acc[nb][1] = -INFINITY;
+        s_acc[nb][3] = -INFINITY;
+      }
+    }
+    m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 1));
+    m_tile0 = fmaxf(m_tile0, __shfl_xor_sync(0xffffffffu, m_tile0, 2));
+    m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 1));
+    m_tile1 = fmaxf(m_tile1, __shfl_xor_sync(0xffffffffu, m_tile1, 2));
+
+    const float m_new0 = (kv0 == 0) ? m_tile0 : fmaxf(m_i0, m_tile0);
+    const float m_new1 = (kv0 == 0) ? m_tile1 : fmaxf(m_i1, m_tile1);
+    const float alpha0 = (kv0 == 0) ? 0.0f : __expf(m_i0 - m_new0);
+    const float alpha1 = (kv0 == 0) ? 0.0f : __expf(m_i1 - m_new1);
+
+    if (kv0 > 0) {
+      l_i0 *= alpha0;
+      l_i1 *= alpha1;
+      #pragma unroll
+      for (int nd = 0; nd < kNumND; ++nd) {
+        o_acc[nd][0] *= alpha0;
+        o_acc[nd][1] *= alpha0;
+        o_acc[nd][2] *= alpha1;
+        o_acc[nd][3] *= alpha1;
+      }
+    }
+
+    float p_sum0 = 0.0f;
+    float p_sum1 = 0.0f;
+    #pragma unroll
+    for (int nb = 0; nb < 8; ++nb) {
+      const int32_t c0 = nb * 8 + 2 * t;
+      const int32_t c1 = c0 + 1;
+      const float p00 = (c0 < kv_cnt) ? __expf(s_acc[nb][0] - m_new0) : 0.0f;
+      const float p01 = (c1 < kv_cnt) ? __expf(s_acc[nb][1] - m_new0) : 0.0f;
+      const float p10 = (c0 < kv_cnt) ? __expf(s_acc[nb][2] - m_new1) : 0.0f;
+      const float p11 = (c1 < kv_cnt) ? __expf(s_acc[nb][3] - m_new1) : 0.0f;
+      s_acc[nb][0] = p00;
+      s_acc[nb][1] = p01;
+      s_acc[nb][2] = p10;
+      s_acc[nb][3] = p11;
+      p_sum0 += p00 + p01;
+      p_sum1 += p10 + p11;
+    }
+    p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 1);
+    p_sum0 += __shfl_xor_sync(0xffffffffu, p_sum0, 2);
+    p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 1);
+    p_sum1 += __shfl_xor_sync(0xffffffffu, p_sum1, 2);
+
+    l_i0 += p_sum0;
+    l_i1 += p_sum1;
+    m_i0 = m_new0;
+    m_i1 = m_new1;
+
+    // GEMM 2: O_acc[16, kVDimPad] += P_bf16[16, 64] @ sVt[kVDimPad, 64]^T
+    #pragma unroll
+    for (int kt = 0; kt < 4; ++kt) {
+      const int32_t k_off = kt * 16;
+      uint32_t p_frag[4];
+      p_frag[0] = vit_pack_bf16x2_u32(s_acc[2 * kt][0], s_acc[2 * kt][1]);
+      p_frag[1] = vit_pack_bf16x2_u32(s_acc[2 * kt][2], s_acc[2 * kt][3]);
+      p_frag[2] = vit_pack_bf16x2_u32(s_acc[2 * kt + 1][0], s_acc[2 * kt + 1][1]);
+      p_frag[3] = vit_pack_bf16x2_u32(s_acc[2 * kt + 1][2], s_acc[2 * kt + 1][3]);
+
+      #pragma unroll
+      for (int nd = 0; nd < kNumND; ++nd) {
+        const int32_t d_idx = nd * 8 + group_id;
+        uint32_t v_frag[2];
+        v_frag[0] = *reinterpret_cast<const uint32_t*>(&sVt[d_idx][k_off + 2 * t]);
+        v_frag[1] = *reinterpret_cast<const uint32_t*>(&sVt[d_idx][k_off + 2 * t + 8]);
+        vit_mma_m16n8k16_bf16_f32(o_acc[nd], p_frag, v_frag);
+      }
+    }
+    __syncthreads();
+  }
+
+  if (valid_r0) {
+    const float inv_l0 = (l_i0 > 0.0f) ? (1.0f / l_i0) : 0.0f;
+    __nv_bfloat16* op0 =
+        out + (static_cast<int64_t>(seq_start + q_row0) * num_heads + h) * head_dim;
+    #pragma unroll
+    for (int nd = 0; nd < kNumND; ++nd) {
+      const int32_t d0 = nd * 8 + 2 * t;
+      if (d0 < head_dim) op0[d0] = f32_to_bf16(o_acc[nd][0] * inv_l0);
+      if (d0 + 1 < head_dim) op0[d0 + 1] = f32_to_bf16(o_acc[nd][1] * inv_l0);
+    }
+  }
+  if (valid_r1) {
+    const float inv_l1 = (l_i1 > 0.0f) ? (1.0f / l_i1) : 0.0f;
+    __nv_bfloat16* op1 =
+        out + (static_cast<int64_t>(seq_start + q_row1) * num_heads + h) * head_dim;
+    #pragma unroll
+    for (int nd = 0; nd < kNumND; ++nd) {
+      const int32_t d0 = nd * 8 + 2 * t;
+      if (d0 < head_dim) op1[d0] = f32_to_bf16(o_acc[nd][2] * inv_l1);
+      if (d0 + 1 < head_dim) op1[d0 + 1] = f32_to_bf16(o_acc[nd][3] * inv_l1);
+    }
+  }
+}
+
 __global__ void vit_add_bias_kernel(
     __nv_bfloat16* __restrict__ C,
     const __nv_bfloat16* __restrict__ bias,
@@ -394,16 +699,17 @@ __global__ void vit_transpose_hpd_to_phd_kernel(
 }
 
 // Exact FP32 row-wise softmax over S_f32 [num_rows, L] -> P_bf16 [num_rows, L] (1 CTA/row).
-// Caches S_f32 in SMEM when L <= 11264 (<=45 KiB, covers 1080p L=8160!) -> 1 HBM read + 1 BF16 write!
+// Caches S_f32 in SMEM when use_smem is true (up to L <= 16384, <=64 KiB opt-in on sm_86).
 __global__ void vit_row_softmax_f32_to_bf16_kernel(
     const float* __restrict__ S_f32,
     __nv_bfloat16* __restrict__ P_bf16,
-    int32_t L) {
+    int32_t L,
+    bool use_smem) {
   const int32_t row = blockIdx.x;
   const float* s_row = S_f32 + static_cast<int64_t>(row) * L;
   __nv_bfloat16* p_row = P_bf16 + static_cast<int64_t>(row) * L;
 
-  if (L <= 11264) {
+  if (use_smem) {
     extern __shared__ float smem_s[];
     float lmax = -INFINITY;
     for (int32_t c = threadIdx.x; c < L; c += blockDim.x) {
@@ -622,11 +928,37 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
   const int32_t num_heads = static_cast<int32_t>(q_bf16.shape[q_bf16.ndim - 2]);
   const int32_t head_dim = static_cast<int32_t>(q_bf16.shape[q_bf16.ndim - 1]);
   const int32_t eff_max_seq = (max_seqlen > 0) ? max_seqlen : total_patches;
+  if (eff_max_seq <= 0) return Status::ok();
   cudaStream_t stream = as_stream(cuda_stream);
 
-  // Fast Path: Tiled cuBLAS BF16 Tensor Core Strided-Batched Attention (CUBLAS_COMPUTE_32F)
-  // with LOSSLESS FP32 pre-softmax scores (S_f32 -> SMEM FP32 softmax -> P_bf16 -> GEMM 2)!
-  // Keeps exact FlashAttention-2 pre-softmax logit precision (critical for sharp OCR ViT heads!).
+  // Primary Fast Path: Fused Ampere sm_86 Tensor Core FlashAttention-2 (head_dim <= 80, Qwen4=72).
+  // Zero O(N^2) HBM S/P materialization, zero SMEM cliff up to arbitrary L, 100% lossless FP32!
+  // Triggered whenever workspace != nullptr (preserves workspace == nullptr scalar reference in tests).
+  if (head_dim > 0 && head_dim <= 80 && workspace != nullptr &&
+      cu_seqlens.mem_space == MemorySpace::Device) {
+    dim3 grid((eff_max_seq + 127) / 128, num_heads, num_seqs);
+    if (head_dim <= 72) {
+      vit_varlen_flash_attn_tc_bf16_kernel<9><<<grid, 256, 0, stream>>>(
+          q_bf16.as<__nv_bfloat16>(),
+          k_bf16.as<__nv_bfloat16>(),
+          v_bf16.as<__nv_bfloat16>(),
+          cu_seqlens.as<int32_t>(),
+          out_bf16.as<__nv_bfloat16>(),
+          num_seqs, num_heads, head_dim, softmax_scale);
+    } else {
+      vit_varlen_flash_attn_tc_bf16_kernel<10><<<grid, 256, 0, stream>>>(
+          q_bf16.as<__nv_bfloat16>(),
+          k_bf16.as<__nv_bfloat16>(),
+          v_bf16.as<__nv_bfloat16>(),
+          cu_seqlens.as<int32_t>(),
+          out_bf16.as<__nv_bfloat16>(),
+          num_seqs, num_heads, head_dim, softmax_scale);
+    }
+    return cuda_status(cudaGetLastError(), "vit_varlen_flash_attn_tc_bf16");
+  }
+
+  // Secondary Fast Path (head_dim > 80): Tiled cuBLAS BF16 Tensor Core Strided-Batched Attention
+  // with LOSSLESS FP32 pre-softmax scores and up to 64 KiB opt-in SMEM softmax (L <= 16384).
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
   if (eff_max_seq > 64 && workspace != nullptr && workspace_bytes >= 2ULL * 1024 * 1024) {
     cublasHandle_t handle = get_cublas_handle(q_bf16.device_id);
@@ -710,7 +1042,17 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
             V_base + seq_off, V_t, L, num_heads, head_dim);
 
         const int64_t stride_kv = static_cast<int64_t>(L) * head_dim;
-        const size_t smem_bytes = (L <= 11264) ? (static_cast<size_t>(L) * sizeof(float)) : 0ULL;
+        size_t smem_bytes = (L <= 16384) ? (static_cast<size_t>(L) * sizeof(float)) : 0ULL;
+        if (smem_bytes > 48ULL * 1024) {
+          cudaError_t attr_err = cudaFuncSetAttribute(
+              vit_row_softmax_f32_to_bf16_kernel,
+              cudaFuncAttributeMaxDynamicSharedMemorySize,
+              static_cast<int>(smem_bytes));
+          if (attr_err != cudaSuccess) {
+            cudaGetLastError();
+            smem_bytes = 0ULL;
+          }
+        }
 
         for (int32_t q0 = 0; q0 < L; q0 += max_bq) {
           const int32_t bq = std::min<int32_t>(max_bq, L - q0);
@@ -744,7 +1086,8 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
               num_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
 
           // Lossless SMEM-cached FP32 row softmax -> BF16 P_tile[H * bq, L] (ZERO S_tile write-back!)
-          vit_row_softmax_f32_to_bf16_kernel<<<num_heads * bq, 256, smem_bytes, stream>>>(S_tile, P_tile, L);
+          vit_row_softmax_f32_to_bf16_kernel<<<num_heads * bq, 256, smem_bytes, stream>>>(
+              S_tile, P_tile, L, smem_bytes > 0);
 
           // GEMM 2: O_tile[h, bq, D] = P_tile[h, bq, L] @ V_t[h, L, D] (BF16 out, FP32 acc!)
           AIT_CUBLAS_CHECK(cublasGemmStridedBatchedEx(

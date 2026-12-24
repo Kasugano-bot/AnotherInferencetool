@@ -42,12 +42,36 @@ inline std::pair<int32_t, int32_t> qwen4_smart_resize(int32_t height,
     h_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::ceil(h_d * beta / f_d)) * factor);
     w_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::ceil(w_d * beta / f_d)) * factor);
   }
-  if (max_pixels > 0 &&
-      static_cast<int64_t>(h_bar) * static_cast<int64_t>(w_bar) > max_pixels) {
-    const double beta = std::sqrt((static_cast<double>(h_bar) * static_cast<double>(w_bar)) /
-                                  static_cast<double>(max_pixels));
-    h_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::floor(h_bar / beta / f_d)) * factor);
-    w_bar = std::max<int32_t>(factor, static_cast<int32_t>(std::floor(w_bar / beta / f_d)) * factor);
+  if (max_pixels > 0) {
+    const int64_t min_possible = static_cast<int64_t>(factor) * static_cast<int64_t>(factor);
+    const int64_t eff_max = std::max<int64_t>(max_pixels, min_possible);
+    while (static_cast<int64_t>(h_bar) * static_cast<int64_t>(w_bar) > eff_max) {
+      if (h_bar == factor && w_bar == factor) break;
+      const int64_t cur_area = static_cast<int64_t>(h_bar) * static_cast<int64_t>(w_bar);
+      if (h_bar == factor) {
+        const int32_t max_w = static_cast<int32_t>((eff_max / factor) / factor) * factor;
+        w_bar = std::max<int32_t>(factor, max_w);
+        break;
+      }
+      if (w_bar == factor) {
+        const int32_t max_h = static_cast<int32_t>((eff_max / factor) / factor) * factor;
+        h_bar = std::max<int32_t>(factor, max_h);
+        break;
+      }
+      const double beta =
+          std::sqrt(static_cast<double>(cur_area) / static_cast<double>(eff_max));
+      int32_t next_h =
+          std::max<int32_t>(factor, static_cast<int32_t>(std::floor(h_bar / beta / f_d)) * factor);
+      int32_t next_w =
+          std::max<int32_t>(factor, static_cast<int32_t>(std::floor(w_bar / beta / f_d)) * factor);
+      if (next_h == h_bar && next_w == w_bar) {
+        if (h_bar >= w_bar && h_bar > factor) next_h -= factor;
+        else if (w_bar > factor) next_w -= factor;
+        else break;
+      }
+      h_bar = next_h;
+      w_bar = next_w;
+    }
   }
   return {h_bar, w_bar};
 }

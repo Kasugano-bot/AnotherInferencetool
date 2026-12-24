@@ -243,8 +243,12 @@ struct MediaInput {
 };
 
 struct PreparedVisionBatch {
-  // Pinned BF16 patch tensor [total_patches, C * temporal_patch * patch_h * patch_w]
+  // Non-owning view into BF16 patch tensor [total_patches, C * temporal_patch * patch_h * patch_w].
+  // Points into `patches_bf16_owned` when produced by VisionPreprocessor::preprocess(), or into
+  // caller-managed memory when populated externally.
   TensorView patches_bf16;
+  // Thread-safe pageable host backing storage for `patches_bf16` (zero cudaHostAlloc overhead).
+  std::vector<uint16_t> patches_bf16_owned;
   // Grid dimensions per media item: [num_items, 3] (T_grid, H_grid, W_grid)
   std::vector<int32_t> grid_thw;
   // Optional per-tile text labels when an ultra-high-res (>4K/8K) image is auto-tiled
@@ -256,6 +260,55 @@ struct PreparedVisionBatch {
   int32_t max_seqlen = 0;
   int32_t total_llm_visual_tokens = 0;
   double decode_preproc_ms = 0.0;
+
+  PreparedVisionBatch() = default;
+  PreparedVisionBatch(const PreparedVisionBatch& o)
+      : patches_bf16(o.patches_bf16),
+        patches_bf16_owned(o.patches_bf16_owned),
+        grid_thw(o.grid_thw),
+        tile_labels(o.tile_labels),
+        video_pair_timestamps(o.video_pair_timestamps),
+        cu_seqlens(o.cu_seqlens),
+        max_seqlen(o.max_seqlen),
+        total_llm_visual_tokens(o.total_llm_visual_tokens),
+        decode_preproc_ms(o.decode_preproc_ms) {
+    if (!patches_bf16_owned.empty() && o.patches_bf16.data == o.patches_bf16_owned.data()) {
+      patches_bf16.data = patches_bf16_owned.data();
+    }
+  }
+  PreparedVisionBatch& operator=(const PreparedVisionBatch& o) {
+    if (this == &o) return *this;
+    const bool owned_view =
+        (!o.patches_bf16_owned.empty() && o.patches_bf16.data == o.patches_bf16_owned.data());
+    patches_bf16 = o.patches_bf16;
+    patches_bf16_owned = o.patches_bf16_owned;
+    grid_thw = o.grid_thw;
+    tile_labels = o.tile_labels;
+    video_pair_timestamps = o.video_pair_timestamps;
+    cu_seqlens = o.cu_seqlens;
+    max_seqlen = o.max_seqlen;
+    total_llm_visual_tokens = o.total_llm_visual_tokens;
+    decode_preproc_ms = o.decode_preproc_ms;
+    if (owned_view) patches_bf16.data = patches_bf16_owned.data();
+    return *this;
+  }
+  PreparedVisionBatch(PreparedVisionBatch&& o) noexcept { *this = std::move(o); }
+  PreparedVisionBatch& operator=(PreparedVisionBatch&& o) noexcept {
+    if (this == &o) return *this;
+    const bool owned_view =
+        (!o.patches_bf16_owned.empty() && o.patches_bf16.data == o.patches_bf16_owned.data());
+    patches_bf16 = o.patches_bf16;
+    patches_bf16_owned = std::move(o.patches_bf16_owned);
+    grid_thw = std::move(o.grid_thw);
+    tile_labels = std::move(o.tile_labels);
+    video_pair_timestamps = std::move(o.video_pair_timestamps);
+    cu_seqlens = std::move(o.cu_seqlens);
+    max_seqlen = o.max_seqlen;
+    total_llm_visual_tokens = o.total_llm_visual_tokens;
+    decode_preproc_ms = o.decode_preproc_ms;
+    if (owned_view) patches_bf16.data = patches_bf16_owned.data();
+    return *this;
+  }
 };
 
 class VisionPreprocessor {
