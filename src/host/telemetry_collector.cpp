@@ -609,6 +609,9 @@ void TelemetryCollector::update_ram_breakdown(const HostRamBreakdown& breakdown)
   impl_->snap.host.ram_breakdown = breakdown;
   impl_->snap.host.pinned_ram_mb = breakdown.engram_mb + breakdown.embed_mb + breakdown.vit_mb +
                                    breakdown.cold_kv_mb + breakdown.radix_l1_mb;
+  if (breakdown.radix_l2_used_gb >= 0.0) {
+    impl_->snap.host.radix_l2_used_gb = breakdown.radix_l2_used_gb;
+  }
 }
 
 void TelemetryCollector::update_inference_metrics(const InferenceTelemetry& inf) {

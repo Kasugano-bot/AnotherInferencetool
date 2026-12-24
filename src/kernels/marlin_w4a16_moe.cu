@@ -1410,8 +1410,8 @@ __global__ void marlin_moe_decode_gate_up_silu_batched_kernel(
 
   __shared__ int32_t s_local_e;
   __shared__ int32_t s_hit_cnt;
-  __shared__ int32_t s_hit_pair[16];
-  __shared__ int32_t s_hit_m[16];
+  __shared__ int32_t s_hit_pair[64];
+  __shared__ int32_t s_hit_m[64];
 
   if (threadIdx.x == 0) {
     const int32_t eid = topk_ids[pair];
@@ -1427,7 +1427,7 @@ __global__ void marlin_moe_decode_gate_up_silu_batched_kernel(
         s_hit_cnt = 0;
       } else {
         int32_t cnt = 0;
-        for (int32_t q = pair; q < total_pairs && cnt < 16; ++q) {
+        for (int32_t q = pair; q < total_pairs && cnt < 64; ++q) {
           if (topk_ids[q] == eid) {
             s_hit_pair[cnt] = q;
             s_hit_m[cnt] = q / top_k;
@@ -2013,11 +2013,11 @@ __global__ void shared_expert_w8_gu_silu_and_gate_batched_kernel(
   }
 }
 
-// Batched Stage 3: Deduplicated Routed Down + Shared Expert Down Reduce (M = 2..4, 100% deterministic!)
+// Batched Stage 3: Deduplicated Routed Down + Shared Expert Down Reduce (M = 2..8, 100% deterministic!)
 // Reads each unique active local expert's Down weights ONCE + Shared Expert Down weights ONCE across all kM tokens!
 // Optional gridDim.y split-K (1 or 2) eliminates 32-CTA vs 28-SM wave quantization!
-template <int kM, int kWarps = 8, int kSharedMode = 0>
-__global__ void __launch_bounds__(256, 3) marlin_moe_decode_down_and_shared_reduce_batched_kernel(
+template <int kM, int kWarps = 8, int kSharedMode = 0, int kMinBlocks = (kM <= 4 ? 3 : 2)>
+__global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_shared_reduce_batched_kernel(
     const __nv_bfloat16* __restrict__ inter_buf,      // [kM * top_k, I]
     const uint32_t* __restrict__ down_qweight,        // [E_local, I/16, H*2]
     const void* __restrict__ down_scales,             // [E_local, I/g, H]
@@ -2167,14 +2167,16 @@ __global__ void __launch_bounds__(256, 3) marlin_moe_decode_down_and_shared_redu
         }
       }
     } else {
-      // Multi-hit overlapping expert: read & dequant Down weights ONCE across up to kM hits!
-      for (int32_t ho = 0; ho < h_cnt; ho += kM) {
-        const int32_t cur = min(kM, h_cnt - ho);
-        int32_t p_idx[kM];
-        int32_t m_idx[kM];
-        float rw_idx[kM];
+      // Multi-hit overlapping expert: read & dequant Down weights ONCE across up to kHitChunk hits
+      // (capped at 4 to keep register pressure spill-free for kM = 5..8)!
+      constexpr int kHitChunk = (kM <= 4) ? kM : 4;
+      for (int32_t ho = 0; ho < h_cnt; ho += kHitChunk) {
+        const int32_t cur = min(kHitChunk, h_cnt - ho);
+        int32_t p_idx[kHitChunk];
+        int32_t m_idx[kHitChunk];
+        float rw_idx[kHitChunk];
         #pragma unroll
-        for (int r = 0; r < kM; ++r) {
+        for (int r = 0; r < kHitChunk; ++r) {
           const int32_t ri = min(r, cur - 1);
           p_idx[r] = s_hit_pair[h_base + ho + ri];
           m_idx[r] = s_hit_m[h_base + ho + ri];
@@ -2192,9 +2194,9 @@ __global__ void __launch_bounds__(256, 3) marlin_moe_decode_down_and_shared_redu
                                  scale_dtype, tn, col, s_reg);
           }
           const int32_t k0 = tk << 4;
-          __half2 a0[kM], a1[kM];
+          __half2 a0[kHitChunk], a1[kHitChunk];
           #pragma unroll
-          for (int r = 0; r < kM; ++r) {
+          for (int r = 0; r < kHitChunk; ++r) {
             const __nv_bfloat16* ar = inter_buf + static_cast<int64_t>(p_idx[r]) * I + k0;
             a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
             a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
@@ -2212,7 +2214,7 @@ __global__ void __launch_bounds__(256, 3) marlin_moe_decode_down_and_shared_redu
             const __half2 b10 = dequant_u4x2_to_f16x2(wd[j] >> 8, sc1);
             const __half2 b11 = dequant_u4x2_to_f16x2(wd[j] >> 12, sc1);
             #pragma unroll
-            for (int r = 0; r < kM; ++r) {
+            for (int r = 0; r < kHitChunk; ++r) {
               float2 p0v = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
               float2 p1v = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
               const float v0 = rw_idx[r] * (p0v.x + p0v.y);
@@ -3584,6 +3586,18 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
     } else if (M == 4) {
       marlin_w4a16_gemv_m1_m4_kernel<4, 8><<<grid, 256, 0, stream>>>(
           A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+    } else if (M == 5) {
+      marlin_w4a16_gemv_m1_m4_kernel<5, 8><<<grid, 256, 0, stream>>>(
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+    } else if (M == 6) {
+      marlin_w4a16_gemv_m1_m4_kernel<6, 8><<<grid, 256, 0, stream>>>(
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+    } else if (M == 7) {
+      marlin_w4a16_gemv_m1_m4_kernel<7, 8><<<grid, 256, 0, stream>>>(
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+    } else if (M == 8) {
+      marlin_w4a16_gemv_m1_m4_kernel<8, 8><<<grid, 256, 0, stream>>>(
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
     } else {
       marlin_w4a16_small_m_kernel<4><<<grid, 128, 0, stream>>>(
           A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, M, N, K, group_size);
@@ -3684,11 +3698,11 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   uint8_t* extra_ws = ws + used_ws;
   const size_t extra_ws_bytes = workspace_bytes - used_ws;
 
-  // Optimized Multi-Token Continuous Batching Decode Path (M = 2, 3, 4):
+  // Optimized Multi-Token Continuous Batching & MTP Verify Decode Path (M = 2..8):
   //   - Deduplicates overlapping local experts across tokens (zero host sync, 100% deterministic!)
   //   - Batches Shared Expert W4/W8 Gate+Up and Down across all M tokens (reads weights ONCE!)
   //   - Optional deterministic Split-K saturates all 28 SMs of RTX 3060!
-  if (M >= 2 && M <= 4 && M * top_k <= 64) {
+  if (M >= 2 && M <= 8 && M * top_k <= 64) {
     // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul
     {
       dim3 grid(I / 64, M * top_k);
@@ -3810,7 +3824,11 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
 
     if (M == 2) return run_batched_stage2_3.template operator()<2>();
     if (M == 3) return run_batched_stage2_3.template operator()<3>();
-    return run_batched_stage2_3.template operator()<4>();
+    if (M == 4) return run_batched_stage2_3.template operator()<4>();
+    if (M == 5) return run_batched_stage2_3.template operator()<5>();
+    if (M == 6) return run_batched_stage2_3.template operator()<6>();
+    if (M == 7) return run_batched_stage2_3.template operator()<7>();
+    return run_batched_stage2_3.template operator()<8>();
   }
 
   // Stage 1: Fused Routed Gate+Up + SiLU*Mul (8 warps, __hfma2, deterministic Split-K=2 for M=1!)
@@ -4268,7 +4286,7 @@ Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
   const int32_t group_size = (w_down.group_size > 0)
                                  ? w_down.group_size
                                  : ((w_down.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
-  if (M <= 0 || M > 4 || (K % 16) != 0 || (N % 64) != 0 || (K % group_size) != 0) {
+  if (M <= 0 || M > 8 || (K % 16) != 0 || (N % 64) != 0 || (K % group_size) != 0) {
     return Status::error("internal::hc_w4a16_down_silu: unsupported shape");
   }
   const int32_t num_n_tiles = N / 64;
@@ -4296,8 +4314,20 @@ Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
   } else if (M == 3) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<3, 8><<<grid, 256, 0, stream>>>(
         A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
-  } else {
+  } else if (M == 4) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<4, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else if (M == 5) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<5, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else if (M == 6) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<6, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else if (M == 7) {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<7, 8><<<grid, 256, 0, stream>>>(
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+  } else {
+    moe::marlin_w4a16_gemv_m1_m4_kernel<8, 8><<<grid, 256, 0, stream>>>(
         A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
   }
   auto st = detail::cuda_status(cudaGetLastError(), "hc_w4a16_down_silu_gemv");
@@ -4324,7 +4354,7 @@ Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
   const int32_t group_size = (w_up.group_size > 0)
                                  ? w_up.group_size
                                  : ((w_up.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
-  if (M <= 0 || M > 4 || K > 512 || (K % 16) != 0 || (hidden_size % 64) != 0 ||
+  if (M <= 0 || M > 8 || K > 512 || (K % 16) != 0 || (hidden_size % 64) != 0 ||
       (K % group_size) != 0 || w_up.out_features != hc_count * hidden_size) {
     return Status::error("internal::hc_w4a16_up_mix_reduce: unsupported shape");
   }
@@ -4344,8 +4374,20 @@ Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
   } else if (M == 3) {
     moe::hc_w4a16_up_mix_reduce_kernel<3, 8><<<h_tiles, 256, 0, stream>>>(
         down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
-  } else {
+  } else if (M == 4) {
     moe::hc_w4a16_up_mix_reduce_kernel<4, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else if (M == 5) {
+    moe::hc_w4a16_up_mix_reduce_kernel<5, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else if (M == 6) {
+    moe::hc_w4a16_up_mix_reduce_kernel<6, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else if (M == 7) {
+    moe::hc_w4a16_up_mix_reduce_kernel<7, 8><<<h_tiles, 256, 0, stream>>>(
+        down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
+  } else {
+    moe::hc_w4a16_up_mix_reduce_kernel<8, 8><<<h_tiles, 256, 0, stream>>>(
         down_ptr, Bq, w_up.scales.data, w_up.scales.dtype, hn_ptr, out_ptr, hc_count, hidden_size, K, group_size);
   }
   return detail::cuda_status(cudaGetLastError(), "hc_w4a16_up_mix_reduce_kernel");

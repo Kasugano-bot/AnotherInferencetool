@@ -52,6 +52,8 @@ struct HostRamBreakdown {
   double vit_mb = 0.0;
   double cold_kv_mb = 0.0;
   double radix_l1_mb = 0.0;
+  // Optional live L2 NVMe radix cache usage (>=0 updates HostTelemetry::radix_l2_used_gb).
+  double radix_l2_used_gb = -1.0;
 };
 
 struct HostTelemetry {
@@ -144,7 +146,7 @@ struct BenchmarkRequest {
 struct BenchmarkResult {
   std::string run_id;
   std::string type;
-  std::string status = "pending";  // "pending" | "running" | "completed" | "failed"
+  std::string status = "pending";  // "pending" | "running" | "completed" | "cancelled" | "failed"
   std::string profile;
   double progress_pct = 0.0;
   uint32_t prompt_len = 0;

@@ -362,14 +362,29 @@ struct RadixPrefixCache::Impl {
   }
 
   // Scan existing persistent L2 NVMe snapshots on startup and rebuild Radix Trie.
+  // Sorted chronologically (oldest -> newest) so newer snapshots win identical trie edges
+  // and sit at the MRU front of l2_lru, then immediately enforces l2_max_bytes!
   void recover_from_nvme() {
     if (nvme_dir.empty()) return;
     std::error_code ec;
     if (!std::filesystem::exists(nvme_dir, ec)) return;
 
+    struct RecoveredSnap {
+      std::filesystem::file_time_type mtime{};
+      RadixFileHeader hdr{};
+      std::vector<int32_t> tokens;
+      std::string path;
+      uint64_t file_bytes = 0;
+    };
+    std::vector<RecoveredSnap> found;
+
     for (const auto& dir_ent : std::filesystem::directory_iterator(nvme_dir, ec)) {
       if (!dir_ent.is_regular_file()) continue;
       const auto path = dir_ent.path().string();
+      if (path.size() >= 11 && path.substr(path.size() - 11) == ".aitrad.tmp") {
+        ::unlink(path.c_str());
+        continue;
+      }
       if (path.size() < 7 || path.substr(path.size() - 7) != ".aitrad") continue;
 
       int fd = ::open(path.c_str(), O_RDONLY);
@@ -383,13 +398,21 @@ struct RadixPrefixCache::Impl {
       }
 
       struct stat st{};
-      if (::fstat(fd, &st) != 0) {
+      if (::fstat(fd, &st) != 0 || st.st_size < static_cast<off_t>(sizeof(RadixFileHeader))) {
+        ::close(fd);
+        continue;
+      }
+      const uint64_t file_sz = static_cast<uint64_t>(st.st_size);
+      const uint64_t tok_bytes_u64 = hdr.num_tokens * sizeof(int32_t);
+      if (tok_bytes_u64 > file_sz || hdr.tokens_offset > file_sz - tok_bytes_u64 ||
+          hdr.deltanet_bytes > file_sz || hdr.deltanet_offset > file_sz - hdr.deltanet_bytes ||
+          hdr.qsa_kv_bytes > file_sz || hdr.qsa_kv_offset > file_sz - hdr.qsa_kv_bytes) {
         ::close(fd);
         continue;
       }
 
       std::vector<int32_t> tokens(static_cast<size_t>(hdr.num_tokens));
-      const size_t tok_bytes = tokens.size() * sizeof(int32_t);
+      const size_t tok_bytes = static_cast<size_t>(tok_bytes_u64);
       if (tok_bytes > 0) {
         ssize_t tr = ::pread(fd, tokens.data(), tok_bytes, static_cast<off_t>(hdr.tokens_offset));
         if (tr != static_cast<ssize_t>(tok_bytes)) {
@@ -399,16 +422,44 @@ struct RadixPrefixCache::Impl {
       }
       ::close(fd);
 
+      RecoveredSnap rec;
+      rec.mtime = dir_ent.last_write_time(ec);
+      rec.hdr = hdr;
+      rec.tokens = std::move(tokens);
+      rec.path = path;
+      rec.file_bytes = file_sz;
+      found.push_back(std::move(rec));
+    }
+
+    // Sort oldest -> newest so newer entries take precedence in both trie and MRU l2_lru!
+    std::sort(found.begin(), found.end(), [](const RecoveredSnap& a, const RecoveredSnap& b) {
+      if (a.mtime != b.mtime) return a.mtime < b.mtime;
+      return a.hdr.snapshot_id < b.hdr.snapshot_id;
+    });
+
+    for (auto& rec : found) {
+      auto existing = snapshots.find(rec.hdr.snapshot_id);
+      if (existing != snapshots.end()) {
+        auto& prev = *existing->second;
+        if (prev.on_nvme) {
+          l2_lru.erase(prev.l2_lru_it);
+          l2_nvme_bytes = (l2_nvme_bytes >= prev.nvme_file_bytes)
+                              ? (l2_nvme_bytes - prev.nvme_file_bytes)
+                              : 0;
+        }
+        snapshots.erase(existing);
+      }
+
       auto entry = std::make_unique<SnapshotEntry>();
-      entry->id = hdr.snapshot_id;
-      entry->tokens = std::move(tokens);
-      entry->deltanet_bytes = hdr.deltanet_bytes;
-      entry->qsa_kv_bytes = hdr.qsa_kv_bytes;
-      entry->payload_crc64 = hdr.payload_crc64;
+      entry->id = rec.hdr.snapshot_id;
+      entry->tokens = std::move(rec.tokens);
+      entry->deltanet_bytes = rec.hdr.deltanet_bytes;
+      entry->qsa_kv_bytes = rec.hdr.qsa_kv_bytes;
+      entry->payload_crc64 = rec.hdr.payload_crc64;
       entry->in_l1_ram = false;
       entry->on_nvme = true;
-      entry->nvme_path = path;
-      entry->nvme_file_bytes = static_cast<uint64_t>(st.st_size);
+      entry->nvme_path = std::move(rec.path);
+      entry->nvme_file_bytes = rec.file_bytes;
 
       if (entry->id >= next_snapshot_id) next_snapshot_id = entry->id + 1;
       trie_insert_locked(entry->tokens.data(), static_cast<int32_t>(entry->tokens.size()),
@@ -418,6 +469,8 @@ struct RadixPrefixCache::Impl {
       l2_nvme_bytes += entry->nvme_file_bytes;
       snapshots[entry->id] = std::move(entry);
     }
+
+    evict_l2_if_needed_locked();
   }
 
   Status read_aligned_section(int fd, uint64_t file_off, void* dst, size_t nbytes) {
@@ -429,25 +482,37 @@ struct RadixPrefixCache::Impl {
     // Read in chunks up to 8 MiB per io_uring SQE to keep queue bounded and fast.
     constexpr uint64_t kMaxChunk = 8ULL * 1024 * 1024;
     std::vector<AsyncReadRequest> reqs;
+    std::vector<uint32_t> min_valid_bytes;
     for (uint64_t off = 0; off < aligned_bytes; off += kMaxChunk) {
       const uint64_t chunk = std::min<uint64_t>(kMaxChunk, aligned_bytes - off);
+      const uint64_t rem_valid = (off < nbytes) ? std::min<uint64_t>(chunk, nbytes - off) : 0ULL;
       AsyncReadRequest r;
       r.fd = fd;
       r.file_offset = file_off + off;
       r.dst_buf = static_cast<uint8_t*>(aligned_buf) + off;
       r.nbytes = static_cast<uint32_t>(chunk);
-      r.user_tag = off;
+      r.user_tag = reqs.size();
       reqs.push_back(r);
+      min_valid_bytes.push_back(static_cast<uint32_t>(rem_valid));
     }
 
     std::vector<AsyncReadCompletion> comps;
     Status st = uring.submit_and_wait(reqs.data(), reqs.size(), comps);
     if (st) {
-      for (const auto& c : comps) {
-        if (c.result_bytes < 0) {
-          st = Status::error("RadixPrefixCache NVMe read error: errno=" +
-                             std::to_string(-c.result_bytes));
-          break;
+      if (comps.size() != reqs.size()) {
+        st = Status::error("RadixPrefixCache NVMe read completion count mismatch");
+      } else {
+        for (const auto& c : comps) {
+          if (c.result_bytes < 0) {
+            st = Status::error("RadixPrefixCache NVMe read error: errno=" +
+                               std::to_string(-c.result_bytes));
+            break;
+          }
+          if (c.user_tag >= min_valid_bytes.size() ||
+              static_cast<uint32_t>(c.result_bytes) < min_valid_bytes[c.user_tag]) {
+            st = Status::error("RadixPrefixCache NVMe short read (truncated snapshot file)");
+            break;
+          }
         }
       }
     }
@@ -562,17 +627,28 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
       return Status::error("Snapshot not found: " + std::to_string(snapshot_id));
     }
     auto& e = *it->second;
+    if ((e.deltanet_bytes > 0 && !deltanet_states_buf) ||
+        (e.qsa_kv_bytes > 0 && !qsa_kv_buf)) {
+      return Status::error("Null destination buffer for non-empty radix snapshot restore");
+    }
     if (deltanet_bytes < e.deltanet_bytes || qsa_kv_bytes < e.qsa_kv_bytes) {
       return Status::error("Destination buffer too small for radix snapshot restore");
     }
     if (e.in_l1_ram) {
-      if (e.deltanet_bytes > 0 && deltanet_states_buf && e.deltanet_ram) {
+      if ((e.deltanet_bytes > 0 && (!e.deltanet_ram || e.deltanet_ram->size() != e.deltanet_bytes)) ||
+          (e.qsa_kv_bytes > 0 && (!e.qsa_kv_ram || e.qsa_kv_ram->size() != e.qsa_kv_bytes))) {
+        return Status::error("Corrupt L1 radix snapshot payload size mismatch");
+      }
+      if (e.deltanet_bytes > 0) {
         std::memcpy(deltanet_states_buf, e.deltanet_ram->data(), static_cast<size_t>(e.deltanet_bytes));
       }
-      if (e.qsa_kv_bytes > 0 && qsa_kv_buf && e.qsa_kv_ram) {
+      if (e.qsa_kv_bytes > 0) {
         std::memcpy(qsa_kv_buf, e.qsa_kv_ram->data(), static_cast<size_t>(e.qsa_kv_bytes));
       }
       impl_->l1_lru.splice(impl_->l1_lru.begin(), impl_->l1_lru, e.l1_lru_it);
+      if (e.on_nvme) {
+        impl_->l2_lru.splice(impl_->l2_lru.begin(), impl_->l2_lru, e.l2_lru_it);
+      }
       return Status::ok();
     }
     if (!e.on_nvme) {
@@ -589,6 +665,13 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
   bool used_o_direct = false;
   Status st = IoUringReader::open_file(nvme_path, true, fd, used_o_direct);
   if (!st) return st;
+
+  struct stat fst{};
+  if (::fstat(fd, &fst) != 0 || fst.st_size < static_cast<off_t>(sizeof(RadixFileHeader))) {
+    IoUringReader::close_file(fd);
+    return Status::error("Failed to stat Radix snapshot file on NVMe");
+  }
+  const uint64_t file_sz = static_cast<uint64_t>(fst.st_size);
 
   void* hdr_buf = IoUringReader::alloc_aligned(sizeof(RadixFileHeader), kPageAlign);
   if (!hdr_buf) {
@@ -613,6 +696,17 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
     IoUringReader::close_file(fd);
     return Status::error("Corrupt Radix snapshot header on NVMe");
   }
+  if (hdr.snapshot_id != snapshot_id ||
+      hdr.deltanet_bytes != expected_dn ||
+      hdr.qsa_kv_bytes != expected_qsa) {
+    IoUringReader::close_file(fd);
+    return Status::error("Radix snapshot NVMe header metadata/size mismatch");
+  }
+  if (expected_dn > file_sz || hdr.deltanet_offset > file_sz - expected_dn ||
+      expected_qsa > file_sz || hdr.qsa_kv_offset > file_sz - expected_qsa) {
+    IoUringReader::close_file(fd);
+    return Status::error("Radix snapshot NVMe file truncated relative to header byte sizes");
+  }
 
   st = impl_->read_aligned_section(fd, hdr.deltanet_offset, deltanet_states_buf,
                                    static_cast<size_t>(expected_dn));
@@ -631,11 +725,12 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
   if (expected_qsa > 0 && qsa_kv_buf) {
     crc ^= compute_crc64(qsa_kv_buf, static_cast<size_t>(expected_qsa));
   }
-  if (expected_crc != 0 && crc != expected_crc) {
+  const uint64_t check_crc = (expected_crc != 0) ? expected_crc : hdr.payload_crc64;
+  if (check_crc != 0 && crc != check_crc) {
     return Status::error("Radix snapshot NVMe payload CRC64 mismatch");
   }
 
-  // Promote back into Tier-1 L1 RAM cache if budget allows.
+  // Refresh L2 LRU on NVMe hit and promote back into Tier-1 L1 RAM cache if budget allows.
   {
     std::shared_ptr<std::vector<uint8_t>> dn_copy;
     std::shared_ptr<std::vector<uint8_t>> qsa_copy;
@@ -651,16 +746,20 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
     }
     std::lock_guard<std::mutex> lock(impl_->mu);
     auto it = impl_->snapshots.find(snapshot_id);
-    if (it != impl_->snapshots.end() && !it->second->in_l1_ram &&
-        (expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
+    if (it != impl_->snapshots.end()) {
       auto& e = *it->second;
-      e.deltanet_ram = std::move(dn_copy);
-      e.qsa_kv_ram = std::move(qsa_copy);
-      e.in_l1_ram = true;
-      impl_->l1_lru.push_front(e.id);
-      e.l1_lru_it = impl_->l1_lru.begin();
-      impl_->l1_ram_bytes += expected_dn + expected_qsa;
-      impl_->evict_l1_if_needed_locked();
+      if (e.on_nvme) {
+        impl_->l2_lru.splice(impl_->l2_lru.begin(), impl_->l2_lru, e.l2_lru_it);
+      }
+      if (!e.in_l1_ram && (expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
+        e.deltanet_ram = std::move(dn_copy);
+        e.qsa_kv_ram = std::move(qsa_copy);
+        e.in_l1_ram = true;
+        impl_->l1_lru.push_front(e.id);
+        e.l1_lru_it = impl_->l1_lru.begin();
+        impl_->l1_ram_bytes += expected_dn + expected_qsa;
+        impl_->evict_l1_if_needed_locked();
+      }
     }
   }
   return Status::ok();

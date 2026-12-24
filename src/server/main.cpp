@@ -1,5 +1,7 @@
 #include <cstdlib>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -36,9 +38,14 @@ int main(int argc, char** argv) {
   ait::ModelConfig model_cfg;
   model_cfg.ensure_default_layer_types();
   const auto budget = ait::estimate_vram_budget(model_cfg, cfg);
-  std::cout << "[ait-server] Estimated per-GPU VRAM: " << budget.total_per_gpu_gib
-            << " GiB / " << ait::VramBudgetEstimate::kUsableVramCapGiB
-            << " GiB usable (headroom: " << budget.headroom_usable_gib << " GiB)\n";
+  {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "Estimated per-GPU VRAM: " << budget.total_per_gpu_gib
+        << " GiB / " << ait::VramBudgetEstimate::kUsableVramCapGiB
+        << " GiB usable (headroom: " << budget.headroom_usable_gib << " GiB)";
+    ait::log_diag_line("ait-server", oss.str());
+  }
   if (budget.exceeds_usable_vram) {
     std::cerr << "Error: Configuration exceeds RTX 3060 usable VRAM ("
               << ait::VramBudgetEstimate::kUsableVramCapGiB

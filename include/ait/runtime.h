@@ -35,6 +35,11 @@ struct GenerationRequest {
   std::vector<int32_t> stop_token_ids;
   bool stream = true;
 
+  // Per-request optional overrides (-1 = use server default; 0 = disabled).
+  int32_t mtp_steps_override = -1;
+  // Optional hard thinking token cap (>0 forces closing </think> once reached).
+  int32_t thinking_budget_tokens = 0;
+
   // Millisecond-level cancellation controls:
   // `cancel_flag` can be set asynchronously by any thread; `cancel_check` (if set) is
   // polled every ~50ms on the caller thread inside ModelRunner::generate() (e.g. TCP poll).
