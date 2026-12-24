@@ -267,6 +267,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     Math.min(maxBatchSize, Math.round(num(eng.active_batch_size, num(eng.active_requests, 0))))
   );
 
+  const mtpSteps = Math.max(0, Math.round(num(eng.mtp_steps, 4)));
   const decodeTps = num(inf.decode_tps);
   const rawTpsNoMtp = num(inf.raw_tps_no_mtp);
   const aggregateDecodeTps =
@@ -279,14 +280,22 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
       : activeBatchSize > 0
         ? aggregateDecodeTps / activeBatchSize
         : decodeTps;
-  const mtpAvgAccepted = Math.max(1.0, num(inf.mtp_avg_accepted_tokens, 1.0));
+  const mtpAcceptRate = mtpSteps > 0 ? clamp(num(inf.mtp_accept_rate), 0, 1) : 0;
+  const mtpAvgAccepted =
+    mtpSteps > 0 ? Math.max(1.0, num(inf.mtp_avg_accepted_tokens, 1.0)) : 1.0;
   const explicitSpeedup = optPos(inf.mtp_speedup);
-  const computedSpeedup =
-    rawTpsNoMtp > 0.5 && decodeTps > 0.5 ? decodeTps / rawTpsNoMtp : mtpAvgAccepted;
+  const ratioSpeedup =
+    rawTpsNoMtp > 0.5 && decodeTps > 0.5 && decodeTps > rawTpsNoMtp * 1.01
+      ? decodeTps / rawTpsNoMtp
+      : null;
   const mtpSpeedup =
-    explicitSpeedup !== null && (explicitSpeedup > 1.01 || computedSpeedup <= 1.01)
-      ? explicitSpeedup
-      : computedSpeedup;
+    mtpSteps <= 0
+      ? 1.0
+      : ratioSpeedup !== null
+        ? ratioSpeedup
+        : explicitSpeedup !== null && explicitSpeedup > 1.01
+          ? explicitSpeedup
+          : mtpAvgAccepted;
 
   const swapTotalMb =
     typeof host.swap_total_mb === 'number' && Number.isFinite(host.swap_total_mb)
@@ -310,7 +319,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
       profile,
       kvMode,
       engramMode,
-      mtpSteps: Math.max(0, Math.round(num(eng.mtp_steps, 3))),
+      mtpSteps,
       maxContext: Math.max(1, Math.round(num(eng.max_context, 262144))),
       maxBatchSize,
       activeBatchSize,
@@ -363,7 +372,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
       prefillTps: num(inf.prefill_tps),
       lastTtftMs: num(inf.last_ttft_ms),
       avgTtftMs: num(inf.avg_ttft_ms),
-      mtpAcceptRate: clamp(num(inf.mtp_accept_rate), 0, 1),
+      mtpAcceptRate,
       mtpAvgAcceptedTokens: mtpAvgAccepted,
       mtpSpeedup: Math.max(1.0, mtpSpeedup),
       allreduceAvgUs: num(inf.allreduce_avg_us),

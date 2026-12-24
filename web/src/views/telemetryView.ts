@@ -739,9 +739,17 @@ export class TelemetryView {
     this.lastTtftEl.textContent = fmtLatencyMs(inference.lastTtftMs);
     this.avgTtftEl.textContent = fmtLatencyMs(inference.avgTtftMs);
 
-    const acceptPct = inference.mtpAcceptRate * 100;
-    this.mtpSpeedupEl.textContent = `${inference.mtpSpeedup.toFixed(2)}×`;
-    this.mtpEffTokEl.textContent = `每步 ${inference.mtpAvgAcceptedTokens.toFixed(2)} / ${engine.mtpSteps + 1} tok`;
+    const acceptPct = engine.mtpSteps > 0 ? inference.mtpAcceptRate * 100 : 0;
+    const effTokensPerStep =
+      engine.mtpSteps > 0 ? inference.mtpAvgAcceptedTokens : 1.0;
+    const displaySpeedup =
+      engine.mtpSteps <= 0
+        ? 1.0
+        : isIdle && inference.mtpSpeedup <= 1.01 && effTokensPerStep > 1.01
+          ? effTokensPerStep
+          : inference.mtpSpeedup;
+    this.mtpSpeedupEl.textContent = `${displaySpeedup.toFixed(2)}×`;
+    this.mtpEffTokEl.textContent = `每步 ${effTokensPerStep.toFixed(2)} / ${engine.mtpSteps + 1} tok`;
     this.mtpAcceptEl.textContent = `${acceptPct.toFixed(1)}%`;
     this.mtpBar.value = acceptPct;
 

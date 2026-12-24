@@ -124,13 +124,84 @@ std::string decode_entities(const std::string& s) {
   return out;
 }
 
-std::string truncate_utf8(const std::string& s, size_t max_bytes) {
-  if (s.size() <= max_bytes) return s;
-  size_t cut = max_bytes;
-  while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U) {
-    --cut;
+std::string sanitize_utf8_str(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  const size_t n = raw.size();
+  size_t i = 0;
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(raw[i]);
+    if (c0 < 0x80U) {
+      if (c0 >= 0x20U || c0 == '\t' || c0 == '\n' || c0 == '\r') {
+        out.push_back(static_cast<char>(c0));
+      } else {
+        out.push_back(' ');
+      }
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(raw.data() + i, 2);
+        i += 2;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xE0U && c1 < 0xA0U);
+      const bool surrogate = (c0 == 0xEDU && c1 >= 0xA0U);
+      if (valid_cont && !overlong && !surrogate) {
+        out.append(raw.data() + i, 3);
+        i += 3;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(raw[i + 3]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U) &&
+                              ((c3 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xF0U && c1 < 0x90U);
+      const bool above_max = (c0 == 0xF4U && c1 >= 0x90U);
+      if (valid_cont && !overlong && !above_max) {
+        out.append(raw.data() + i, 4);
+        i += 4;
+        continue;
+      }
+    }
+    out.append("\xEF\xBF\xBD", 3);
+    ++i;
   }
-  return s.substr(0, cut);
+  return out;
+}
+
+bool looks_like_binary_payload(const std::string& body) {
+  const size_t check_n = std::min<size_t>(body.size(), 512);
+  if (check_n == 0) return false;
+  if (check_n >= 4) {
+    const unsigned char b0 = static_cast<unsigned char>(body[0]);
+    const unsigned char b1 = static_cast<unsigned char>(body[1]);
+    const unsigned char b2 = static_cast<unsigned char>(body[2]);
+    const unsigned char b3 = static_cast<unsigned char>(body[3]);
+    if (b0 == 0x89U && b1 == 'P' && b2 == 'N' && b3 == 'G') return true;          // PNG
+    if (b0 == 0xFFU && b1 == 0xD8U && b2 == 0xFFU) return true;                   // JPEG
+    if (b0 == 'G' && b1 == 'I' && b2 == 'F' && b3 == '8') return true;            // GIF
+    if (b0 == '%' && b1 == 'P' && b2 == 'D' && b3 == 'F') return true;            // PDF
+    if (b0 == 'P' && b1 == 'K' && b2 == 0x03U && b3 == 0x04U) return true;        // ZIP/Office
+    if (b0 == 0x7FU && b1 == 'E' && b2 == 'L' && b3 == 'F') return true;          // ELF
+    if (b0 == 0x1FU && b1 == 0x8BU) return true;                                  // GZIP
+    if (b0 == 'R' && b1 == 'I' && b2 == 'F' && b3 == 'F') return true;            // WebP/WAV/AVI
+  }
+  size_t bad_ctrl = 0;
+  for (size_t i = 0; i < check_n; ++i) {
+    const unsigned char c = static_cast<unsigned char>(body[i]);
+    if (c == 0x00U) return true;
+    if (c < 0x09U || (c >= 0x0EU && c < 0x20U)) ++bad_ctrl;
+  }
+  return bad_ctrl * 10 > check_n;
 }
 
 bool has_cjk_chars(const std::string& s) {
@@ -165,72 +236,182 @@ bool looks_like_antibot_or_captcha(const std::string& body) {
 bool is_private_or_reserved_ipv4(uint32_t ip_host_order) {
   const uint8_t a = static_cast<uint8_t>((ip_host_order >> 24) & 0xFFU);
   const uint8_t b = static_cast<uint8_t>((ip_host_order >> 16) & 0xFFU);
-  if (a == 0) return true;                                  // 0.0.0.0/8
-  if (a == 10) return true;                                 // 10.0.0.0/8 RFC1918
-  if (a == 100 && b >= 64 && b <= 127) return true;         // 100.64.0.0/10 CGNAT
-  if (a == 127) return true;                                // 127.0.0.0/8 loopback
-  if (a == 169 && b == 254) return true;                    // 169.254.0.0/16 link-local
-  if (a == 172 && b >= 16 && b <= 31) return true;          // 172.16.0.0/12 RFC1918
-  if (a == 192 && b == 168) return true;                    // 192.168.0.0/16 RFC1918
-  if (a == 192 && b == 0) return true;                      // 192.0.0.0/16 IETF/TEST-NET-1
-  if (a == 198 && (b == 18 || b == 19)) return true;        // 198.18.0.0/15 benchmark
-  if (a >= 224) return true;                                // multicast & reserved
+  const uint8_t c = static_cast<uint8_t>((ip_host_order >> 8) & 0xFFU);
+  if (a == 0) return true;                                        // 0.0.0.0/8
+  if (a == 10) return true;                                       // 10.0.0.0/8 RFC1918
+  if (a == 100 && b >= 64 && b <= 127) return true;               // 100.64.0.0/10 CGNAT
+  if (a == 127) return true;                                      // 127.0.0.0/8 loopback
+  if (a == 169 && b == 254) return true;                          // 169.254.0.0/16 link-local
+  if (a == 172 && b >= 16 && b <= 31) return true;                // 172.16.0.0/12 RFC1918
+  if (a == 192 && b == 0 && c == 0) return true;                  // 192.0.0.0/24 IETF protocol
+  if (a == 192 && b == 0 && c == 2) return true;                  // 192.0.2.0/24 TEST-NET-1
+  if (a == 192 && b == 88 && c == 99) return true;                // 192.88.99.0/24 6to4 relay
+  if (a == 192 && b == 168) return true;                          // 192.168.0.0/16 RFC1918
+  if (a == 198 && (b == 18 || b == 19)) return true;              // 198.18.0.0/15 benchmark
+  if (a == 198 && b == 51 && c == 100) return true;               // 198.51.100.0/24 TEST-NET-2
+  if (a == 203 && b == 0 && c == 113) return true;                // 203.0.113.0/24 TEST-NET-3
+  if (a >= 224) return true;                                      // multicast & reserved (224+/4, 240+/4)
   return false;
 }
 
 bool is_private_or_reserved_ipv6(const in6_addr& addr) {
   const uint8_t* b = addr.s6_addr;
-  bool all_zero = true;
-  for (int i = 0; i < 16; ++i) {
-    if (b[i] != 0) {
-      all_zero = false;
-      break;
+  auto zeros = [&](int from, int to) -> bool {
+    for (int i = from; i < to; ++i) {
+      if (b[i] != 0) return false;
     }
-  }
-  if (all_zero) return true;  // ::
-  bool is_loopback = true;
-  for (int i = 0; i < 15; ++i) {
-    if (b[i] != 0) {
-      is_loopback = false;
-      break;
-    }
-  }
-  if (is_loopback && b[15] == 1) return true;  // ::1
+    return true;
+  };
 
-  // IPv4-mapped ::ffff:a.b.c.d
-  bool is_v4_mapped = true;
-  for (int i = 0; i < 10; ++i) {
-    if (b[i] != 0) {
-      is_v4_mapped = false;
-      break;
-    }
-  }
-  if (is_v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
+  // :: (unspecified), ::1 (loopback), AND deprecated IPv4-compatible ::a.b.c.d (::/96)
+  if (zeros(0, 12)) return true;
+
+  // IPv4-mapped ::ffff:a.b.c.d (::ffff:0:0/96)
+  if (zeros(0, 10) && b[10] == 0xFFU && b[11] == 0xFFU) {
     uint32_t v4 = (static_cast<uint32_t>(b[12]) << 24) | (static_cast<uint32_t>(b[13]) << 16) |
                   (static_cast<uint32_t>(b[14]) << 8) | static_cast<uint32_t>(b[15]);
     return is_private_or_reserved_ipv4(v4);
   }
+  // IPv4-translated ::ffff:0:0:0/96
+  if (zeros(0, 8) && b[8] == 0xFFU && b[9] == 0xFFU && b[10] == 0x00U && b[11] == 0x00U) {
+    return true;
+  }
+
+  // NAT64 Well-Known Prefix 64:ff9b::/96 (RFC 6052) & Local-Use Prefix 64:ff9b:1::/48 (RFC 8215)
+  if (b[0] == 0x00U && b[1] == 0x64U && b[2] == 0xFFU && b[3] == 0x9BU) {
+    if (zeros(4, 12)) return true;                          // 64:ff9b::/96
+    if (b[4] == 0x00U && b[5] == 0x01U) return true;        // 64:ff9b:1::/48
+  }
+
+  // Discard-Only 100::/64 (RFC 6666)
+  if (b[0] == 0x01U && b[1] == 0x00U && zeros(2, 8)) return true;
+
+  // Teredo 2001:0000::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32
+  if (b[0] == 0x20U && b[1] == 0x01U) {
+    if (b[2] == 0x00U && b[3] == 0x00U) return true;        // 2001::/32 Teredo
+    if (b[2] == 0x00U && b[3] == 0x02U && b[4] == 0x00U && b[5] == 0x00U) return true;
+    if (b[2] == 0x0DU && b[3] == 0xB8U) return true;        // 2001:db8::/32 doc
+  }
+
+  // 6to4 2002::/16 (embeds arbitrary IPv4 address in b[2..5])
+  if (b[0] == 0x20U && b[1] == 0x02U) return true;
 
   if ((b[0] & 0xFEU) == 0xFCU) return true;                      // fc00::/7 ULA
   if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0x80U) return true;     // fe80::/10 link-local
+  if (b[0] == 0xFEU && (b[1] & 0xC0U) == 0xC0U) return true;     // fec0::/10 site-local
   if (b[0] == 0xFFU) return true;                                // ff00::/8 multicast
   return false;
 }
 
+// Parse one or more leading HTTP response header blocks produced by `curl --include`.
+// Populates final HTTP status code, Content-Type, Location, and strips headers from `raw`.
+bool split_curl_http_headers(std::string& raw,
+                             bool expect_redirects_followed,
+                             int& out_http_code,
+                             std::string& out_content_type,
+                             std::string& out_location) {
+  out_http_code = 0;
+  out_content_type.clear();
+  out_location.clear();
+
+  size_t cursor = 0;
+  bool parsed_any = false;
+  while (cursor < raw.size() && raw.compare(cursor, 5, "HTTP/") == 0) {
+    size_t hdr_end = raw.find("\r\n\r\n", cursor);
+    size_t sep_len = 4;
+    const size_t lf_end = raw.find("\n\n", cursor);
+    if (lf_end != std::string::npos && (hdr_end == std::string::npos || lf_end < hdr_end)) {
+      hdr_end = lf_end;
+      sep_len = 2;
+    }
+    if (hdr_end == std::string::npos) break;
+
+    const std::string block = raw.substr(cursor, hdr_end - cursor);
+    cursor = hdr_end + sep_len;
+    parsed_any = true;
+
+    int block_code = 0;
+    std::string block_ct;
+    std::string block_loc;
+    bool is_proxy_established = false;
+
+    size_t line_start = 0;
+    bool first_line = true;
+    while (line_start <= block.size()) {
+      size_t nl = block.find('\n', line_start);
+      if (nl == std::string::npos) nl = block.size();
+      std::string line = block.substr(line_start, nl - line_start);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      line_start = nl + 1;
+
+      if (first_line) {
+        first_line = false;
+        const size_t sp = line.find(' ');
+        if (sp != std::string::npos) {
+          block_code = std::atoi(line.c_str() + sp + 1);
+          const std::string low_line = lower_str(line);
+          if (block_code == 200 && low_line.find("connection established") != std::string::npos) {
+            is_proxy_established = true;
+          }
+        }
+        continue;
+      }
+      const size_t colon = line.find(':');
+      if (colon == std::string::npos) continue;
+      const std::string k = lower_str(trim_ws(line.substr(0, colon)));
+      const std::string v = trim_ws(line.substr(colon + 1));
+      if (k == "content-type") block_ct = v;
+      else if (k == "location") block_loc = v;
+    }
+
+    out_http_code = block_code;
+    out_content_type = block_ct;
+    out_location = block_loc;
+
+    const bool is_1xx = (block_code >= 100 && block_code < 200);
+    const bool is_followed_3xx =
+        expect_redirects_followed &&
+        (block_code == 301 || block_code == 302 || block_code == 303 || block_code == 307 ||
+         block_code == 308);
+    if (is_1xx || is_proxy_established || is_followed_3xx) {
+      continue;
+    }
+    break;
+  }
+
+  if (parsed_any) {
+    raw.erase(0, cursor);
+  }
+  return parsed_any;
+}
+
 // Safe argv-only curl execution (fork + execvp, ZERO shell invocation, cancel-safe, bounded bytes).
+// Uses `--include` so HTTP status code and Content-Type are captured BEFORE the body cap triggers!
 bool run_curl_argv(const std::vector<std::string>& extra_args,
                    size_t max_bytes,
                    int timeout_sec,
                    std::string& out_body,
                    int& out_http_code,
+                   std::string& out_content_type,
+                   std::string& out_location,
                    std::string& out_err,
                    const std::shared_ptr<std::atomic<bool>>& cancel_flag) {
   out_body.clear();
   out_http_code = 0;
+  out_content_type.clear();
+  out_location.clear();
   out_err.clear();
   if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
     out_err = "cancelled";
     return false;
+  }
+
+  bool expect_redirects = false;
+  for (const auto& a : extra_args) {
+    if (a == "--location" || a == "-L") {
+      expect_redirects = true;
+      break;
+    }
   }
 
   int pipefd[2] = {-1, -1};
@@ -244,6 +425,7 @@ bool run_curl_argv(const std::vector<std::string>& extra_args,
   args.push_back("curl");
   args.push_back("--silent");
   args.push_back("--show-error");
+  args.push_back("--include");
   args.push_back("--compressed");
   args.push_back("--connect-timeout");
   args.push_back(std::to_string(std::max(1, std::min(timeout_sec, 4))));
@@ -251,8 +433,6 @@ bool run_curl_argv(const std::vector<std::string>& extra_args,
   args.push_back(std::to_string(std::max(1, timeout_sec)));
   args.push_back("-A");
   args.push_back(kUserAgent);
-  args.push_back("-w");
-  args.push_back("\n__AIT_HTTP_CODE__:%{http_code}");
   for (const auto& a : extra_args) args.push_back(a);
 
   std::vector<char*> argv;
@@ -288,7 +468,8 @@ bool run_curl_argv(const std::vector<std::string>& extra_args,
       std::chrono::steady_clock::now() + std::chrono::seconds(timeout_sec + 2);
   bool killed = false;
   char buf[8192];
-  const size_t read_cap = max_bytes + 128ULL;
+  constexpr size_t kHeaderReserveBytes = 65536ULL;
+  const size_t read_cap = max_bytes + kHeaderReserveBytes;
 
   while (true) {
     if (cancel_flag && cancel_flag->load(std::memory_order_relaxed)) {
@@ -341,16 +522,13 @@ bool run_curl_argv(const std::vector<std::string>& extra_args,
 
   if (!out_err.empty()) return false;
 
-  const std::string marker = "\n__AIT_HTTP_CODE__:";
-  const size_t mpos = out_body.rfind(marker);
-  if (mpos != std::string::npos) {
-    out_http_code = std::atoi(out_body.c_str() + mpos + marker.size());
-    out_body.resize(mpos);
-  }
+  const bool got_headers =
+      split_curl_http_headers(out_body, expect_redirects, out_http_code, out_content_type,
+                              out_location);
   if (out_body.size() > max_bytes) out_body.resize(max_bytes);
 
-  if (killed && out_body.empty()) {
-    out_err = "curl terminated";
+  if (killed && !got_headers) {
+    out_err = "curl terminated before HTTP headers completed";
     return false;
   }
   if (!killed && (!WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0)) {
@@ -362,6 +540,48 @@ bool run_curl_argv(const std::vector<std::string>& extra_args,
     return false;
   }
   return true;
+}
+
+bool run_curl_argv(const std::vector<std::string>& extra_args,
+                   size_t max_bytes,
+                   int timeout_sec,
+                   std::string& out_body,
+                   int& out_http_code,
+                   std::string& out_err,
+                   const std::shared_ptr<std::atomic<bool>>& cancel_flag) {
+  std::string ct, loc;
+  return run_curl_argv(extra_args, max_bytes, timeout_sec, out_body, out_http_code, ct, loc,
+                       out_err, cancel_flag);
+}
+
+std::string resolve_redirect_url(const std::string& base_url, const std::string& location_raw) {
+  const std::string loc = trim_ws(location_raw);
+  if (loc.empty()) return "";
+  if (loc.rfind("http://", 0) == 0 || loc.rfind("https://", 0) == 0) return loc;
+  const size_t scheme_end = base_url.find("://");
+  if (scheme_end == std::string::npos) return loc;
+  const std::string scheme = base_url.substr(0, scheme_end);
+  if (loc.rfind("//", 0) == 0) {
+    return scheme + ":" + loc;
+  }
+  const size_t auth_start = scheme_end + 3;
+  const size_t path_start = base_url.find_first_of("/?#", auth_start);
+  const std::string origin =
+      (path_start == std::string::npos) ? base_url : base_url.substr(0, path_start);
+  if (loc.front() == '/') {
+    return origin + loc;
+  }
+  if (path_start == std::string::npos || base_url[path_start] != '/') {
+    return origin + "/" + loc;
+  }
+  const size_t q_or_f = base_url.find_first_of("?#", path_start);
+  const std::string cur_path = (q_or_f == std::string::npos)
+                                   ? base_url.substr(path_start)
+                                   : base_url.substr(path_start, q_or_f - path_start);
+  const size_t last_slash = cur_path.rfind('/');
+  const std::string dir =
+      (last_slash == std::string::npos) ? "/" : cur_path.substr(0, last_slash + 1);
+  return origin + dir + loc;
 }
 
 std::string extract_xml_tag(const std::string& block, const std::string& tag) {
@@ -664,6 +884,56 @@ std::string current_server_date_iso() {
   return std::string(buf);
 }
 
+std::string utf8_truncate_safe(const std::string& s, size_t max_bytes) {
+  size_t cut = std::min(s.size(), max_bytes);
+  if (cut == 0) return "";
+  // If slicing inside a multi-byte sequence, back off past continuation bytes (0x80..0xBF).
+  if (cut < s.size()) {
+    while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0U) == 0x80U) {
+      --cut;
+    }
+  }
+  // Also trim any trailing incomplete multi-byte leader or stray continuation bytes within s[0..cut).
+  size_t back = 0;
+  while (back < 3 && back < cut &&
+         (static_cast<unsigned char>(s[cut - 1 - back]) & 0xC0U) == 0x80U) {
+    ++back;
+  }
+  if (back < cut) {
+    const unsigned char lead = static_cast<unsigned char>(s[cut - 1 - back]);
+    size_t expected = 1;
+    if (lead >= 0xC2U && lead <= 0xDFU) expected = 2;
+    else if (lead >= 0xE0U && lead <= 0xEFU) expected = 3;
+    else if (lead >= 0xF0U && lead <= 0xF4U) expected = 4;
+    else if (lead >= 0x80U) expected = 0;
+    const size_t have = back + 1;
+    if (expected == 0 || (expected > 1 && have < expected)) {
+      cut -= have;
+    }
+  } else if (back > 0) {
+    cut -= back;
+  }
+  return s.substr(0, cut);
+}
+
+bool is_text_content_type(const std::string& content_type) {
+  std::string ct = content_type;
+  const size_t semi = ct.find(';');
+  if (semi != std::string::npos) ct = ct.substr(0, semi);
+  ct = lower_str(trim_ws(ct));
+  if (ct.empty()) return true;  // Unknown header falls back to binary magic/NUL sniff
+  if (ct.rfind("text/", 0) == 0) return true;
+  if (ct == "application/xhtml+xml" || ct == "application/xml" || ct == "application/json" ||
+      ct == "application/ld+json" || ct == "application/rss+xml" || ct == "application/atom+xml" ||
+      ct == "application/javascript" || ct == "application/x-javascript" ||
+      ct == "application/ecmascript") {
+    return true;
+  }
+  if (ct.size() > 4 && ct.compare(ct.size() - 4, 4, "+xml") == 0) return true;
+  if (ct.size() > 5 && ct.compare(ct.size() - 5, 5, "+json") == 0) return true;
+  return false;
+}
+
 bool validate_public_fetch_url(const std::string& url,
                                std::string& out_host,
                                std::string& out_port,
@@ -675,6 +945,13 @@ bool validate_public_fetch_url(const std::string& url,
   out_error.clear();
 
   const std::string u = trim_ws(url);
+  for (unsigned char c : u) {
+    if (c < 0x20U || c == 0x7FU || std::isspace(c)) {
+      out_error = "URL contains invalid whitespace or control characters";
+      return false;
+    }
+  }
+
   size_t pos = 0;
   bool is_https = false;
   if (u.rfind("https://", 0) == 0) {
@@ -695,8 +972,8 @@ bool validate_public_fetch_url(const std::string& url,
     out_error = "URL missing host";
     return false;
   }
-  if (authority.find('@') != std::string::npos) {
-    out_error = "URL userinfo is not permitted";
+  if (authority.find('@') != std::string::npos || authority.find('\\') != std::string::npos) {
+    out_error = "URL userinfo or backslash is not permitted";
     return false;
   }
 
@@ -709,24 +986,47 @@ bool validate_public_fetch_url(const std::string& url,
       return false;
     }
     host = authority.substr(1, rb - 1);
-    if (rb + 1 < authority.size() && authority[rb + 1] == ':') {
+    if (rb + 1 < authority.size()) {
+      if (authority[rb + 1] != ':') {
+        out_error = "Malformed IPv6 authority";
+        return false;
+      }
       port = authority.substr(rb + 2);
+      if (port.empty()) {
+        out_error = "Empty URL port";
+        return false;
+      }
     }
   } else {
     const size_t colon = authority.rfind(':');
     if (colon != std::string::npos) {
       host = authority.substr(0, colon);
       port = authority.substr(colon + 1);
+      if (port.empty()) {
+        out_error = "Empty URL port";
+        return false;
+      }
     } else {
       host = authority;
     }
   }
 
-  const std::string low_host = lower_str(host);
+  if (host.find('%') != std::string::npos) {
+    out_error = "IPv6 zone identifier is not permitted";
+    return false;
+  }
+
+  std::string low_host = lower_str(host);
+  while (!low_host.empty() && low_host.back() == '.') low_host.pop_back();
   if (low_host.empty() || low_host == "localhost" ||
+      (low_host.size() >= 10 && low_host.compare(low_host.size() - 10, 10, ".localhost") == 0) ||
       (low_host.size() >= 6 && low_host.compare(low_host.size() - 6, 6, ".local") == 0) ||
       (low_host.size() >= 9 && low_host.compare(low_host.size() - 9, 9, ".internal") == 0)) {
     out_error = "Blocked private/local hostname";
+    return false;
+  }
+  if (port.empty() || port.size() > 5) {
+    out_error = "Invalid URL port";
     return false;
   }
   for (char c : port) {
@@ -734,6 +1034,11 @@ bool validate_public_fetch_url(const std::string& url,
       out_error = "Invalid URL port";
       return false;
     }
+  }
+  const int port_num = std::atoi(port.c_str());
+  if (port_num < 1 || port_num > 65535) {
+    out_error = "URL port out of range (1..65535)";
+    return false;
   }
 
   addrinfo hints{};
@@ -839,7 +1144,7 @@ std::string strip_html_to_text(const std::string& html, size_t max_chars) {
     out.push_back(html[i]);
     ++i;
   }
-  return truncate_utf8(collapse_ws(decode_entities(out)), max_chars);
+  return utf8_truncate_safe(collapse_ws(decode_entities(sanitize_utf8_str(out))), max_chars);
 }
 
 std::vector<WebSearchResult> parse_bing_rss_xml(const std::string& xml, int max_results) {
@@ -1034,33 +1339,88 @@ WebFetchResponse web_fetch(const std::string& url,
   WebFetchResponse resp;
   resp.url = trim_ws(url);
 
-  std::string host, port, resolved_ip, verr;
-  if (!validate_public_fetch_url(resp.url, host, port, resolved_ip, verr)) {
-    resp.error = verr;
+  auto finish_ms = [&]() {
     resp.elapsed_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    return resp;
+  };
+
+  constexpr int kMaxFetchRedirects = 3;
+  std::string cur_url = resp.url;
+  std::unordered_set<std::string> visited_urls;
+  std::string body, content_type, location, err;
+  int code = 0;
+
+  for (int hop = 0; hop <= kMaxFetchRedirects; ++hop) {
+    if (!visited_urls.insert(cur_url).second) {
+      resp.error = "Redirect loop detected";
+      finish_ms();
+      return resp;
+    }
+
+    std::string host, port, resolved_ip, verr;
+    if (!validate_public_fetch_url(cur_url, host, port, resolved_ip, verr)) {
+      resp.error = (hop == 0) ? verr : ("Blocked redirect target: " + verr);
+      finish_ms();
+      return resp;
+    }
+
+    // Pin validated IP with --resolve (bracketing literal IPv6 in BOTH host & address) and
+    // disable curl's internal redirects so every hop is re-validated through our SSRF guard!
+    const std::string resolve_host =
+        (host.find(':') != std::string::npos) ? ("[" + host + "]") : host;
+    const std::string pinned_ip =
+        (resolved_ip.find(':') != std::string::npos) ? ("[" + resolved_ip + "]") : resolved_ip;
+    const std::string resolve_arg = resolve_host + ":" + port + ":" + pinned_ip;
+
+    if (!run_curl_argv({"--proto", "=http,https", "--max-redirs", "0", "--resolve", resolve_arg,
+                        cur_url},
+                       kMaxFetchRespBytes, 5, body, code, content_type, location, err,
+                       cancel_flag)) {
+      resp.error = err.empty() ? "Fetch failed" : err;
+      finish_ms();
+      return resp;
+    }
+
+    if (code >= 300 && code < 400) {
+      if (location.empty()) {
+        resp.error = "HTTP " + std::to_string(code) + " redirect missing Location header";
+        finish_ms();
+        return resp;
+      }
+      if (hop == kMaxFetchRedirects) {
+        resp.error = "HTTP " + std::to_string(code) + " exceeded maximum redirect hops";
+        finish_ms();
+        return resp;
+      }
+      cur_url = resolve_redirect_url(cur_url, location);
+      if (cur_url.empty()) {
+        resp.error = "HTTP " + std::to_string(code) + " invalid redirect Location";
+        finish_ms();
+        return resp;
+      }
+      continue;
+    }
+
+    resp.url = cur_url;
+    break;
   }
 
-  // Pin validated IP with --resolve and disable redirects (--max-redirs 0) to eliminate DNS
-  // rebinding and redirect-to-localhost SSRF!
-  const std::string pinned_ip =
-      (resolved_ip.find(':') != std::string::npos) ? ("[" + resolved_ip + "]") : resolved_ip;
-  const std::string resolve_arg = host + ":" + port + ":" + pinned_ip;
-  std::string body, err;
-  int code = 0;
-  if (!run_curl_argv({"--proto", "=http,https", "--max-redirs", "0", "--resolve", resolve_arg,
-                      resp.url},
-                     kMaxFetchRespBytes, 5, body, code, err, cancel_flag)) {
-    resp.error = err.empty() ? "Fetch failed" : err;
-    resp.elapsed_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (!is_text_content_type(content_type)) {
+    std::string short_ct = content_type;
+    const size_t semi = short_ct.find(';');
+    if (semi != std::string::npos) short_ct = short_ct.substr(0, semi);
+    resp.error = "Unsupported non-text Content-Type: " + trim_ws(short_ct);
+    finish_ms();
+    return resp;
+  }
+  if (looks_like_binary_payload(body)) {
+    resp.error = "Rejected binary response payload";
+    finish_ms();
     return resp;
   }
   if (looks_like_antibot_or_captcha(body)) {
     resp.error = "Target page is gated by anti-bot/CAPTCHA challenge";
-    resp.elapsed_ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    finish_ms();
     return resp;
   }
 
@@ -1077,8 +1437,7 @@ WebFetchResponse web_fetch(const std::string& url,
     }
   }
   resp.text = strip_html_to_text(body, kMaxFetchPlainChars);
-  resp.elapsed_ms =
-      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  finish_ms();
   return resp;
 }
 

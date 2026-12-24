@@ -464,11 +464,17 @@ export async function streamChatCompletion(
   history: ChatTurnInput[],
   settings: GenerationSettings,
   callbacks: StreamChatCallbacks,
-  signal: AbortSignal
+  signal: AbortSignal,
+  serverMtpSteps = 4
 ): Promise<void> {
   const startedAt = performance.now();
   let firstTokenAt: number | null = null;
   let tokenChunks = 0;
+
+  const effectiveMtpSteps =
+    settings.mtpEnabled && Number.isFinite(serverMtpSteps)
+      ? Math.max(0, Math.round(serverMtpSteps))
+      : 0;
 
   const body: Record<string, unknown> = {
     model: modelId || 'Qwen/Qwen4-35B-A3B',
@@ -477,7 +483,7 @@ export async function streamChatCompletion(
     temperature: settings.temperature,
     top_p: settings.topP,
     top_k: settings.topK,
-    mtp_steps: settings.mtpEnabled ? 3 : 0,
+    mtp_steps: effectiveMtpSteps,
     reasoning_effort: settings.reasoningEffort,
     enable_thinking: settings.reasoningEffort !== 'off',
     messages: buildApiMessages(history, settings.systemPrompt),

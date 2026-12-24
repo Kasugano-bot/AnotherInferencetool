@@ -14,6 +14,11 @@ namespace ait::host {
 // RFC 4648 Base64 decoder (ignores ASCII whitespace; supports standard and URL-safe alphabet).
 bool base64_decode(const std::string& input, std::vector<uint8_t>& out);
 
+// Reorders consecutive role=="tool" messages to match the preceding assistant.tool_calls[]
+// ID order (matching Qwen4 encoding_qwen4.py::_reorder_tool_results). Call BEFORE
+// extract_media_inputs() so visual embeddings align 1:1 with reordered tool_call_ids.
+void reorder_tool_results_messages(JsonValue& messages);
+
 struct ChatEncodingOptions {
   bool add_generation_prompt = true;
   bool has_enable_thinking = false;
