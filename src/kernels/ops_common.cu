@@ -3839,9 +3839,10 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
   const int32_t lowrank = hc.hc_lowrank;
   cudaStream_t stream = as_stream(cuda_stream);
 
-  // Fast fused Decode/MTP path (total_T <= 4, hc_count == 4, H == 2048):
-  // Slashes 9 GPU ops/call -> 3-4 zero-memset fused launches with ZERO HBM up[8192] round-trip!
-  if (total_T <= 4 && hc_count == 4 && H == 2048 && hc_dim == 8192 && lowrank <= 512) {
+  // Fast fused Decode/MTP path (total_T <= 8, hc_count == 4, H == 2048):
+  // Slashes 9 GPU ops/call -> 3-4 zero-memset FP32-acc fused launches with ZERO HBM up[8192] round-trip
+  // and keeps MTP K=4 (M=5) bit-exact with K=0 (M=1) instead of dequanting 640 MiB/step in FP16!
+  if (total_T <= 8 && hc_count == 4 && H == 2048 && hc_dim == 8192 && lowrank <= 512) {
     const size_t hn_bytes = (static_cast<size_t>(total_T) * hc_dim * 2 + 255ULL) & ~255ULL;
     const size_t down_bytes = (static_cast<size_t>(total_T) * lowrank * 2 + 255ULL) & ~255ULL;
     if (workspace != nullptr && workspace_bytes >= hn_bytes + down_bytes + 65536ULL) {
@@ -3914,7 +3915,11 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
         if (total_T == 1) st = run_dn_w8.template operator()<1>();
         else if (total_T == 2) st = run_dn_w8.template operator()<2>();
         else if (total_T == 3) st = run_dn_w8.template operator()<3>();
-        else st = run_dn_w8.template operator()<4>();
+        else if (total_T == 4) st = run_dn_w8.template operator()<4>();
+        else if (total_T == 5) st = run_dn_w8.template operator()<5>();
+        else if (total_T == 6) st = run_dn_w8.template operator()<6>();
+        else if (total_T == 7) st = run_dn_w8.template operator()<7>();
+        else st = run_dn_w8.template operator()<8>();
         if (!st) return st;
       } else {
         st = quant_linear_bf16(h_norm, hc.input_mix_down, down, false, rem_ws, rem_bytes, cuda_stream);
@@ -3945,7 +3950,11 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
         if (total_T == 1) return run_up_w8.template operator()<1>();
         if (total_T == 2) return run_up_w8.template operator()<2>();
         if (total_T == 3) return run_up_w8.template operator()<3>();
-        return run_up_w8.template operator()<4>();
+        if (total_T == 4) return run_up_w8.template operator()<4>();
+        if (total_T == 5) return run_up_w8.template operator()<5>();
+        if (total_T == 6) return run_up_w8.template operator()<6>();
+        if (total_T == 7) return run_up_w8.template operator()<7>();
+        return run_up_w8.template operator()<8>();
       } else {
         TensorView up = TensorView::make_contiguous(rem_ws, {total_T, hc_dim}, DType::BF16,
                                                     MemorySpace::Device, hc_stream_in.device_id);
@@ -3962,8 +3971,8 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
     }
   }
 
-  // Fast Prefill HC-4 path (total_T > 4): fused norm+inject + vectorized TC down + fused TC up-mix-reduce!
-  if (total_T > 4 && hc_count == 4 && H == 2048 && hc_dim == 8192 && (lowrank % 32) == 0 &&
+  // Fast Prefill HC-4 path (total_T > 8): fused norm+inject + vectorized TC down + fused TC up-mix-reduce!
+  if (total_T > 8 && hc_count == 4 && H == 2048 && hc_dim == 8192 && (lowrank % 32) == 0 &&
       hc.input_mix_up.bias.empty() && workspace != nullptr) {
     Status fst = internal::hc_pre_mix_prefill_fast(
         hc_stream_in, hc, block_input_out, inj_weights_out, eps, workspace, workspace_bytes, cuda_stream);
