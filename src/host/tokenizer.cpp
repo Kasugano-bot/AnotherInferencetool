@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <queue>
 #include <sstream>
 
 namespace ait::host {
@@ -540,43 +541,73 @@ void Qwen4Tokenizer::byte_pair_encode(const std::string& piece, std::vector<int3
     return;
   }
 
-  constexpr int32_t kNoRank = std::numeric_limits<int32_t>::max();
-  // Exact tiktoken byte_pair_merge: parts holds boundary offsets [0, 1, ..., n]
-  // and pair_ranks[i] = rank(piece[parts[i] .. parts[i+2]]).
-  std::vector<size_t> parts(piece.size() + 1);
-  for (size_t i = 0; i <= piece.size(); ++i) parts[i] = i;
+  // Exact tiktoken byte_pair_merge in O(L log L) using doubly-linked byte spans + min-heap
+  // (leftmost tie-break on equal rank, bit-for-bit identical to reference byte_pair_merge).
+  const uint32_t n = static_cast<uint32_t>(piece.size());
+  std::vector<uint32_t> span_start(n);
+  std::vector<uint32_t> span_end(n);
+  std::vector<int32_t> prev_node(n);
+  std::vector<uint32_t> next_node(n);
+  std::vector<uint8_t> alive(n, 1);
 
-  auto get_rank = [&](size_t idx) -> int32_t {
-    if (idx + 2 >= parts.size()) return kNoRank;
-    auto it = bytes_to_id_.find(piece.substr(parts[idx], parts[idx + 2] - parts[idx]));
-    return (it != bytes_to_id_.end()) ? it->second : kNoRank;
+  for (uint32_t i = 0; i < n; ++i) {
+    span_start[i] = i;
+    span_end[i] = i + 1;
+    prev_node[i] = static_cast<int32_t>(i) - 1;
+    next_node[i] = i + 1;
+  }
+
+  struct HeapEntry {
+    int32_t rank;
+    uint32_t left;
+    uint32_t right_end;
+    bool operator>(const HeapEntry& o) const {
+      if (rank != o.rank) return rank > o.rank;
+      return left > o.left;
+    }
   };
 
-  std::vector<int32_t> ranks(piece.size(), kNoRank);
-  for (size_t i = 0; i + 2 < parts.size(); ++i) {
-    ranks[i] = get_rank(i);
-  }
+  std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq;
 
-  while (parts.size() > 2) {
-    int32_t min_rank = kNoRank;
-    size_t min_idx = 0;
-    for (size_t i = 0; i + 2 < parts.size(); ++i) {
-      if (ranks[i] < min_rank) {
-        min_rank = ranks[i];
-        min_idx = i;
-      }
+  auto try_push_pair = [&](uint32_t left) {
+    const uint32_t right = next_node[left];
+    if (right >= n) return;
+    auto it = bytes_to_id_.find(
+        piece.substr(span_start[left], span_end[right] - span_start[left]));
+    if (it != bytes_to_id_.end()) {
+      pq.push(HeapEntry{it->second, left, span_end[right]});
     }
-    if (min_rank == kNoRank) break;
+  };
 
-    parts.erase(parts.begin() + static_cast<ptrdiff_t>(min_idx + 1));
-    ranks.erase(ranks.begin() + static_cast<ptrdiff_t>(min_idx));
-    if (min_idx > 0) ranks[min_idx - 1] = get_rank(min_idx - 1);
-    if (min_idx + 2 < parts.size()) ranks[min_idx] = get_rank(min_idx);
-    else if (min_idx < ranks.size()) ranks[min_idx] = kNoRank;
+  for (uint32_t i = 0; i + 1 < n; ++i) {
+    try_push_pair(i);
   }
 
-  for (size_t i = 0; i + 1 < parts.size(); ++i) {
-    const std::string sub = piece.substr(parts[i], parts[i + 1] - parts[i]);
+  while (!pq.empty()) {
+    const HeapEntry cur = pq.top();
+    pq.pop();
+    const uint32_t left = cur.left;
+    if (!alive[left]) continue;
+    const uint32_t right = next_node[left];
+    if (right >= n || !alive[right] || span_end[right] != cur.right_end) continue;
+
+    // Merge right into left
+    span_end[left] = span_end[right];
+    alive[right] = 0;
+    const uint32_t rr = next_node[right];
+    next_node[left] = rr;
+    if (rr < n) prev_node[rr] = static_cast<int32_t>(left);
+
+    if (prev_node[left] >= 0) {
+      try_push_pair(static_cast<uint32_t>(prev_node[left]));
+    }
+    if (next_node[left] < n) {
+      try_push_pair(left);
+    }
+  }
+
+  for (uint32_t i = 0; i < n; i = next_node[i]) {
+    const std::string sub = piece.substr(span_start[i], span_end[i] - span_start[i]);
     auto it = bytes_to_id_.find(sub);
     if (it != bytes_to_id_.end()) {
       out.push_back(it->second);
@@ -591,11 +622,32 @@ void Qwen4Tokenizer::byte_pair_encode(const std::string& piece, std::vector<int3
 }
 
 void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_t>& out) const {
+  constexpr size_t kMaxBpePretokenBytes = 256;
   size_t pos = 0;
   while (pos < text.size()) {
     const size_t len = match_qwen4_pretoken(text, pos);
     if (len == 0) break;
-    byte_pair_encode(text.substr(pos, len), out);
+    if (len <= kMaxBpePretokenBytes) {
+      byte_pair_encode(text.substr(pos, len), out);
+    } else {
+      // Chunk abnormally long unbroken runs on UTF-8 codepoint boundaries to prevent CPU DoS.
+      size_t sub_pos = pos;
+      const size_t end_pos = pos + len;
+      while (sub_pos < end_pos) {
+        size_t chunk_end = sub_pos;
+        while (chunk_end < end_pos) {
+          const Utf8Char ch = decode_utf8_at(text, chunk_end);
+          const size_t step = std::min(ch.len, end_pos - chunk_end);
+          if (chunk_end > sub_pos && (chunk_end - sub_pos) + step > kMaxBpePretokenBytes) {
+            break;
+          }
+          chunk_end += step;
+        }
+        if (chunk_end == sub_pos) chunk_end = sub_pos + 1;
+        byte_pair_encode(text.substr(sub_pos, chunk_end - sub_pos), out);
+        sub_pos = chunk_end;
+      }
+    }
     pos += len;
   }
 }
@@ -659,6 +711,116 @@ std::string Qwen4Tokenizer::decode(const std::vector<int32_t>& token_ids,
     out.append(decode_token_bytes(id));
   }
   return out;
+}
+
+namespace {
+
+void reorder_tool_results_vec(std::vector<JsonValue>& msgs) {
+  for (size_t i = 0; i < msgs.size(); ++i) {
+    if (!msgs[i].is_object()) continue;
+    if (msgs[i].find("role") == nullptr || msgs[i].find("role")->as_string_or("") != "assistant") {
+      continue;
+    }
+    const JsonValue* tcs = msgs[i].find("tool_calls");
+    if (!tcs || !tcs->is_array() || tcs->as_array().size() < 2) continue;
+    size_t run_start = i + 1;
+    size_t run_end = run_start;
+    while (run_end < msgs.size() && msgs[run_end].is_object() &&
+           msgs[run_end].find("role") != nullptr &&
+           msgs[run_end].find("role")->as_string_or("") == "tool") {
+      ++run_end;
+    }
+    if (run_end - run_start < 2) continue;
+    std::vector<std::string> expected_ids;
+    for (const auto& tc : tcs->as_array()) {
+      if (tc.is_object() && tc.find("id") && tc.find("id")->is_string()) {
+        expected_ids.push_back(tc.find("id")->as_string());
+      }
+    }
+    if (expected_ids.empty()) continue;
+    std::vector<bool> used(run_end - run_start, false);
+    std::vector<JsonValue> reordered;
+    reordered.reserve(run_end - run_start);
+    for (const auto& eid : expected_ids) {
+      for (size_t k = 0; k < run_end - run_start; ++k) {
+        if (used[k]) continue;
+        const auto& tm = msgs[run_start + k];
+        const std::string tcid =
+            (tm.find("tool_call_id") && tm.find("tool_call_id")->is_string())
+                ? tm.find("tool_call_id")->as_string()
+                : "";
+        if (tcid == eid) {
+          reordered.push_back(std::move(msgs[run_start + k]));
+          used[k] = true;
+          break;
+        }
+      }
+    }
+    for (size_t k = 0; k < run_end - run_start; ++k) {
+      if (!used[k]) reordered.push_back(std::move(msgs[run_start + k]));
+    }
+    for (size_t k = 0; k < reordered.size(); ++k) {
+      msgs[run_start + k] = std::move(reordered[k]);
+    }
+    i = run_end - 1;
+  }
+}
+
+std::string sanitize_utf8_bytes(const std::string& raw) {
+  std::string out;
+  out.reserve(raw.size());
+  const size_t n = raw.size();
+  size_t i = 0;
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(raw[i]);
+    if (c0 < 0x80U) {
+      out.push_back(static_cast<char>(c0));
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        out.append(raw.data() + i, 2);
+        i += 2;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xE0U && c1 < 0xA0U);
+      const bool surrogate = (c0 == 0xEDU && c1 >= 0xA0U);
+      if (valid_cont && !overlong && !surrogate) {
+        out.append(raw.data() + i, 3);
+        i += 3;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(raw[i + 3]);
+      const bool valid_cont = ((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U) &&
+                              ((c3 & 0xC0U) == 0x80U);
+      const bool overlong = (c0 == 0xF0U && c1 < 0x90U);
+      const bool above_max = (c0 == 0xF4U && c1 >= 0x90U);
+      if (valid_cont && !overlong && !above_max) {
+        out.append(raw.data() + i, 4);
+        i += 4;
+        continue;
+      }
+    }
+    out.append("\xEF\xBF\xBD", 3);
+    ++i;
+  }
+  return out;
+}
+
+}  // namespace
+
+void reorder_tool_results_messages(JsonValue& messages) {
+  if (!messages.is_array()) return;
+  reorder_tool_results_vec(messages.as_array_mut());
 }
 
 // ---------------------------------------------------------------------------
@@ -739,54 +901,7 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
     }
   }
   // Reorder consecutive role=="tool" results by tool_call_id to match preceding assistant.tool_calls
-  for (size_t i = 0; i < msgs.size(); ++i) {
-    if (!msgs[i].is_object()) continue;
-    if (msgs[i].find("role") == nullptr || msgs[i].find("role")->as_string_or("") != "assistant") {
-      continue;
-    }
-    const JsonValue* tcs = msgs[i].find("tool_calls");
-    if (!tcs || !tcs->is_array() || tcs->as_array().size() < 2) continue;
-    size_t run_start = i + 1;
-    size_t run_end = run_start;
-    while (run_end < msgs.size() && msgs[run_end].is_object() &&
-           msgs[run_end].find("role") != nullptr &&
-           msgs[run_end].find("role")->as_string_or("") == "tool") {
-      ++run_end;
-    }
-    if (run_end - run_start < 2) continue;
-    std::vector<std::string> expected_ids;
-    for (const auto& tc : tcs->as_array()) {
-      if (tc.is_object() && tc.find("id") && tc.find("id")->is_string()) {
-        expected_ids.push_back(tc.find("id")->as_string());
-      }
-    }
-    if (expected_ids.empty()) continue;
-    std::vector<bool> used(run_end - run_start, false);
-    std::vector<JsonValue> reordered;
-    reordered.reserve(run_end - run_start);
-    for (const auto& eid : expected_ids) {
-      for (size_t k = 0; k < run_end - run_start; ++k) {
-        if (used[k]) continue;
-        const auto& tm = msgs[run_start + k];
-        const std::string tcid =
-            (tm.find("tool_call_id") && tm.find("tool_call_id")->is_string())
-                ? tm.find("tool_call_id")->as_string()
-                : "";
-        if (tcid == eid) {
-          reordered.push_back(std::move(msgs[run_start + k]));
-          used[k] = true;
-          break;
-        }
-      }
-    }
-    for (size_t k = 0; k < run_end - run_start; ++k) {
-      if (!used[k]) reordered.push_back(std::move(msgs[run_start + k]));
-    }
-    for (size_t k = 0; k < reordered.size(); ++k) {
-      msgs[run_start + k] = std::move(reordered[k]);
-    }
-    i = run_end - 1;
-  }
+  reorder_tool_results_vec(msgs);
   if (!opts.preserve_thinking && last_user_idx >= 0) {
     for (int i = 0; i < last_user_idx; ++i) {
       auto& obj = msgs[static_cast<size_t>(i)].as_object_mut();
@@ -1196,13 +1311,13 @@ std::string Qwen4StreamParser::flush_utf8_complete(std::string& pending, bool fo
   size_t valid_end = pending.size();
   for (size_t back = 1; back <= 3 && back <= pending.size(); ++back) {
     const unsigned char c = static_cast<unsigned char>(pending[pending.size() - back]);
-    if (c < 0x80) break;  // Complete ASCII at end
-    if ((c & 0xC0) == 0xC0) {
+    if (c < 0x80U) break;  // Complete ASCII at end
+    if ((c & 0xC0U) == 0xC0U) {
       size_t expected = 1;
-      if ((c & 0xE0) == 0xC0) expected = 2;
-      else if ((c & 0xF0) == 0xE0) expected = 3;
-      else if ((c & 0xF8) == 0xF0) expected = 4;
-      if (back < expected) {
+      if (c >= 0xC2U && c <= 0xDFU) expected = 2;
+      else if (c >= 0xE0U && c <= 0xEFU) expected = 3;
+      else if (c >= 0xF0U && c <= 0xF4U) expected = 4;
+      if (expected > 1 && back < expected) {
         valid_end = pending.size() - back;
       }
       break;
@@ -1210,13 +1325,13 @@ std::string Qwen4StreamParser::flush_utf8_complete(std::string& pending, bool fo
   }
   if (force_all) {
     // Drop any incomplete trailing multi-byte sequence on forced finish (e.g. max_tokens mid-CJK)
-    // so emitted JSON is always valid UTF-8.
-    std::string out = pending.substr(0, valid_end);
+    // and sanitize any stray invalid UTF-8 bytes so emitted JSON is always valid UTF-8.
+    std::string out = sanitize_utf8_bytes(pending.substr(0, valid_end));
     pending.clear();
     return out;
   }
   if (valid_end == 0) return "";
-  std::string out = pending.substr(0, valid_end);
+  std::string out = sanitize_utf8_bytes(pending.substr(0, valid_end));
   pending.erase(0, valid_end);
   return out;
 }
@@ -1432,17 +1547,15 @@ StreamDelta Qwen4StreamParser::push_token(int32_t token_id) {
   }
   if (token_id == Qwen4Tokenizer::kToolCallClose) {
     if (state_ == State::InToolCall) {
+      std::string raw_tc = tool_buf_;
+      std::string safe_tc = flush_utf8_complete(raw_tc, true);
       ParsedToolCall tc;
-      if (parse_tool_call_body(tool_buf_, tc)) {
+      if (parse_tool_call_body(safe_tc, tc)) {
         all_tool_calls_.push_back(tc);
         delta.tool_calls.push_back(std::move(tc));
-      } else if (!tool_buf_.empty()) {
-        std::string raw_fb = tool_buf_;
-        std::string safe_fb = flush_utf8_complete(raw_fb, true);
-        if (!safe_fb.empty()) {
-          full_content_ += safe_fb;
-          delta.content_delta += safe_fb;
-        }
+      } else if (!safe_tc.empty()) {
+        full_content_ += safe_tc;
+        delta.content_delta += safe_tc;
       }
       tool_buf_.clear();
       active_tool_announced_ = false;
@@ -1520,17 +1633,15 @@ StreamDelta Qwen4StreamParser::finish() {
   }
   // Never silently discard buffered tool calls if max_tokens / <|im_end|> fires mid-tool-call!
   if (state_ == State::InToolCall && !tool_buf_.empty()) {
+    std::string raw_tc = tool_buf_;
+    std::string safe_tc = flush_utf8_complete(raw_tc, true);
     ParsedToolCall tc;
-    if (parse_tool_call_body(tool_buf_, tc)) {
+    if (parse_tool_call_body(safe_tc, tc)) {
       all_tool_calls_.push_back(tc);
       delta.tool_calls.push_back(std::move(tc));
-    } else {
-      std::string raw_fb = tool_buf_;
-      std::string safe_fb = flush_utf8_complete(raw_fb, true);
-      if (!safe_fb.empty()) {
-        full_content_ += safe_fb;
-        delta.content_delta += safe_fb;
-      }
+    } else if (!safe_tc.empty()) {
+      full_content_ += safe_tc;
+      delta.content_delta += safe_tc;
     }
     tool_buf_.clear();
     active_tool_announced_ = false;

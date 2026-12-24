@@ -93,24 +93,28 @@ export function renderTpsSparkline(
 }
 
 export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResult[]): void {
-  const completed = results.filter(
-    (r) => r.status === 'completed' && (r.decode_tps > 0 || r.prefill_tps > 0)
+  const completedWithDecode = results.filter(
+    (r) => r.status === 'completed' && r.decode_tps > 0
   );
+  const hasAnyCompleted = results.some((r) => r.status === 'completed');
   const width = 460;
   const height = 132;
 
-  if (completed.length === 0) {
+  if (completedWithDecode.length === 0) {
     svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
+    const emptyText = hasAnyCompleted
+      ? '已完成项不含解码吞吐数据；运行解码或全量压测后将展示 MTP 对比图'
+      : '运行单项或 4K / 32K / 256K 压测后，将在此展示实时 TPS 对比图';
     svg.innerHTML = `
       <title>性能压测吞吐对比图</title>
-      <text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#8698b0" font-size="12">
-        运行单项或 4K / 32K / 256K 压测后，将在此展示实时 TPS 对比图
+      <text x="${width / 2}" y="${height / 2}" text-anchor="middle" fill="#8698b0" font-size="11.5">
+        ${emptyText}
       </text>
     `;
     return;
   }
 
-  const slice = completed.slice(-6);
+  const slice = completedWithDecode.slice(-6);
   const padL = 38;
   const padR = 12;
   const padT = 16;
@@ -135,11 +139,12 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
     .map((r, idx) => {
       const cx = padL + idx * groupW + groupW / 2;
       const hMtp = (r.decode_tps / maxTps) * plotH;
-      const hRaw = (r.raw_tps_no_mtp / maxTps) * plotH;
+      const hasRaw = r.raw_tps_no_mtp > 0;
+      const hRaw = hasRaw ? (r.raw_tps_no_mtp / maxTps) * plotH : 0;
       const yMtp = padT + plotH - hMtp;
       const yRaw = padT + plotH - hRaw;
       const xRaw = cx - barW - gap / 2;
-      const xMtp = cx + gap / 2;
+      const xMtp = hasRaw ? cx + gap / 2 : cx - barW / 2;
       const label =
         r.type === 'needle_256k'
           ? '256K 捞针'
@@ -149,9 +154,13 @@ export function renderBenchmarkChart(svg: SVGSVGElement, results: BenchmarkResul
               ? '底层微基准'
               : `${formatCtx(r.prompt_len)} ${r.type === 'prefill' ? '预填充' : '解码'}`;
 
+      const rawRect = hasRaw
+        ? `<rect x="${xRaw.toFixed(1)}" y="${yRaw.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hRaw).toFixed(1)}" rx="2" fill="#4f6078" />`
+        : '';
+
       return `
         <g>
-          <rect x="${xRaw.toFixed(1)}" y="${yRaw.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hRaw).toFixed(1)}" rx="2" fill="#4f6078" />
+          ${rawRect}
           <rect x="${xMtp.toFixed(1)}" y="${yMtp.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(1, hMtp).toFixed(1)}" rx="2" fill="#38bdf8" />
           <text x="${(xMtp + barW / 2).toFixed(1)}" y="${Math.max(11, yMtp - 4).toFixed(1)}" text-anchor="middle" fill="#e2e8f0" font-size="9.5" font-family="var(--font-mono)">${r.decode_tps.toFixed(0)}</text>
           <text x="${cx.toFixed(1)}" y="${height - 8}" text-anchor="middle" fill="#94a3b8" font-size="9.5">${label}</text>

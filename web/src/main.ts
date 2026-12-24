@@ -55,7 +55,9 @@ class ConsoleApp {
       document.getElementById('playground-controls-mount') as HTMLElement,
       {
         getModelId: () => this.activeModelId,
+        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? 4,
         announce: (msg) => this.toast.announce(msg),
+        notify: (msg, variant) => this.toast.show(msg, variant),
       }
     );
 

@@ -208,9 +208,11 @@ export class BenchmarkView {
       const statusText =
         res.status === 'completed'
           ? '已完成'
-          : res.status === 'failed'
-            ? '失败'
-            : `运行中 · ${res.progress_pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
+          : res.status === 'cancelled'
+            ? '已取消'
+            : res.status === 'failed'
+              ? '失败'
+              : `运行中 · ${res.progress_pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
       this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · ${statusText}`;
     }
   }
@@ -306,13 +308,24 @@ export class BenchmarkView {
         const res = await fetchBenchmarkResult(started.run_id, signal);
         consecutiveErrors = 0;
         this.upsertResult(res);
-        this.progressBar.value = Math.min(100, Math.max(5, res.progress_pct));
+        const pct =
+          res.status === 'completed'
+            ? 100
+            : res.status === 'cancelled' || res.status === 'failed'
+              ? Math.min(100, Math.max(0, res.progress_pct))
+              : Math.min(99, Math.max(2, res.progress_pct));
+        this.progressBar.value = pct;
         const elapsedSec = (Date.now() - this.activeStartedAt) / 1000;
-        this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · ${res.progress_pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
+        this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · ${pct.toFixed(0)}% · 已耗时 ${fmtElapsed(elapsedSec)}`;
 
         if (res.status === 'completed') {
           this.activeRunId = null;
           return;
+        }
+        if (res.status === 'cancelled') {
+          this.activeRunId = null;
+          this.statusEl.textContent = `${suiteName(res.type)} (${fmtCtx(res.prompt_len)}) · 已取消`;
+          throw new DOMException('压测已取消', 'AbortError');
         }
         if (res.status === 'failed') {
           this.activeRunId = null;
@@ -362,28 +375,42 @@ export class BenchmarkView {
 
     for (const r of [...this.results].reverse()) {
       const tr = document.createElement('tr');
+      const isRunning = r.status === 'running' || r.status === 'pending';
+      const statusSuffix =
+        r.status === 'cancelled'
+          ? '（已取消）'
+          : r.status === 'failed'
+            ? '（失败）'
+            : '';
       const suiteLabel =
         r.type === 'needle_256k'
-          ? `256K 捞针${r.needle_accuracy > 0 ? ` (${(r.needle_accuracy * 100).toFixed(0)}%)` : ''}`
-          : `${suiteName(r.type)} · ${fmtCtx(r.prompt_len)}`;
+          ? `256K 捞针${r.needle_accuracy > 0 ? ` (${(r.needle_accuracy * 100).toFixed(0)}%)` : ''}${statusSuffix}`
+          : `${suiteName(r.type)} · ${fmtCtx(r.prompt_len)}${statusSuffix}`;
       const peakGib = Math.max(r.peak_vram_gpu0_mb, r.peak_vram_gpu1_mb) / 1024;
       const mtpText = r.mtp_accept_rate > 0 ? `${(r.mtp_accept_rate * 100).toFixed(0)}%` : '—';
+      const emptyCell = isRunning ? '…' : '—';
 
       const ttftText =
-        r.ttft_ms <= 0
-          ? '运行中'
-          : r.ttft_ms >= 1000
+        r.ttft_ms > 0
+          ? r.ttft_ms >= 1000
             ? `${(r.ttft_ms / 1000).toFixed(2)} s`
-            : `${Math.round(r.ttft_ms).toLocaleString('zh-CN')} ms`;
+            : `${Math.round(r.ttft_ms).toLocaleString('zh-CN')} ms`
+          : isRunning
+            ? '运行中'
+            : r.status === 'cancelled'
+              ? '已取消'
+              : r.status === 'failed'
+                ? '失败'
+                : '—';
 
       tr.innerHTML = `
         <th scope="row">${suiteLabel}</th>
         <td class="mono">${fmtProfile(String(r.profile))}</td>
         <td class="mono">${ttftText}</td>
-        <td class="mono">${r.prefill_tps > 0 ? Math.round(r.prefill_tps).toLocaleString('zh-CN') : '…'}</td>
-        <td class="mono accent-cyan">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) : '…'}</td>
+        <td class="mono">${r.prefill_tps > 0 ? Math.round(r.prefill_tps).toLocaleString('zh-CN') : emptyCell}</td>
+        <td class="mono accent-cyan">${r.decode_tps > 0 ? r.decode_tps.toFixed(1) : emptyCell}</td>
         <td class="mono">${mtpText}</td>
-        <td class="mono">${peakGib > 0 ? `${peakGib.toFixed(2)} GiB` : '…'}</td>
+        <td class="mono">${peakGib > 0 ? `${peakGib.toFixed(2)} GiB` : emptyCell}</td>
       `;
       this.tbodyEl.appendChild(tr);
     }

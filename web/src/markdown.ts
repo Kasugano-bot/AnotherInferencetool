@@ -46,10 +46,10 @@ function escapeHtml(text: string): string {
 }
 
 function renderInline(raw: string): string {
-  // Protect inline code spans first
+  // Protect inline code spans first (supports single and multi-backtick spans like ```code```)
   const codeSpans: string[] = [];
-  let text = raw.replace(/`([^`]+)`/g, (_m, code: string) => {
-    const idx = codeSpans.push(`<code>${escapeHtml(code)}</code>`) - 1;
+  let text = raw.replace(/(`+)([^`]+?)\1/g, (_m, _ticks: string, code: string) => {
+    const idx = codeSpans.push(`<code>${escapeHtml(code.trim())}</code>`) - 1;
     return `\u0000CODE${idx}\u0000`;
   });
 
@@ -69,6 +69,43 @@ function renderInline(raw: string): string {
   return text;
 }
 
+interface FenceInfo {
+  markerChar: '`' | '~';
+  markerLen: number;
+  lang: string;
+}
+
+function matchFenceOpen(line: string): FenceInfo | null {
+  // CommonMark backtick fence: 3+ backticks, info string may contain spaces/commas/attrs
+  // (e.g. ```rust,no_run), but MUST NOT contain another backtick (inline ```code``` stays paragraph).
+  const bt = line.match(/^\s*(`{3,})([^`]*)$/);
+  if (bt) {
+    return {
+      markerChar: '`',
+      markerLen: bt[1].length,
+      lang: bt[2].trim(),
+    };
+  }
+  const tl = line.match(/^\s*(~{3,})(.*)$/);
+  if (tl) {
+    return {
+      markerChar: '~',
+      markerLen: tl[1].length,
+      lang: tl[2].trim(),
+    };
+  }
+  return null;
+}
+
+function isFenceClose(line: string, fence: FenceInfo): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < fence.markerLen) return false;
+  for (let k = 0; k < trimmed.length; k += 1) {
+    if (trimmed[k] !== fence.markerChar) return false;
+  }
+  return true;
+}
+
 export function markdownToHtml(md: string): string {
   if (!md) return '';
   const lines = md.replace(/\r\n/g, '\n').split('\n');
@@ -76,19 +113,20 @@ export function markdownToHtml(md: string): string {
   let i = 0;
 
   while (i < lines.length) {
+    const startI = i;
     const line = lines[i];
 
-    // Fenced code block
-    const fenceMatch = line.match(/^```([\w.+-]*)\s*$/);
-    if (fenceMatch) {
-      const lang = fenceMatch[1] ? escapeHtml(fenceMatch[1]) : 'text';
+    // Fenced code block (``` or ```` or ~~~ with arbitrary info strings like rust,no_run)
+    const fence = matchFenceOpen(line);
+    if (fence) {
+      const lang = fence.lang ? escapeHtml(fence.lang) : 'text';
       const codeLines: string[] = [];
       i += 1;
-      while (i < lines.length && !lines[i].startsWith('```')) {
+      while (i < lines.length && !isFenceClose(lines[i], fence)) {
         codeLines.push(lines[i]);
         i += 1;
       }
-      i += 1; // skip closing fence if present
+      if (i < lines.length) i += 1; // skip closing fence if present
       out.push(
         `<div class="md-code-block"><div class="md-code-lang"><span>${lang}</span></div><pre><code>${escapeHtml(codeLines.join('\n'))}</code></pre></div>`
       );
@@ -175,21 +213,33 @@ export function markdownToHtml(md: string): string {
       continue;
     }
 
-    // Paragraph
+    // Paragraph (always consumes at least the current line so `i` strictly advances!)
     const paraLines: string[] = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() !== '' &&
-      !lines[i].startsWith('```') &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
-      !lines[i].startsWith('>')
-    ) {
+    while (i < lines.length) {
+      if (paraLines.length > 0) {
+        const next = lines[i];
+        if (
+          next.trim() === '' ||
+          matchFenceOpen(next) !== null ||
+          /^(#{1,4})\s+(.+)$/.test(next) ||
+          /^(-{3,}|\*{3,})$/.test(next.trim()) ||
+          /^\s*[-*]\s+/.test(next) ||
+          /^\s*\d+\.\s+/.test(next) ||
+          next.startsWith('>')
+        ) {
+          break;
+        }
+      }
       paraLines.push(lines[i]);
       i += 1;
     }
-    out.push(`<p>${paraLines.map(renderInline).join('<br>')}</p>`);
+    if (paraLines.length > 0) {
+      out.push(`<p>${paraLines.map(renderInline).join('<br>')}</p>`);
+    }
+    // Hard progress invariant: impossible to loop infinitely on any input.
+    if (i <= startI) {
+      i = startI + 1;
+    }
   }
 
   return out.join('');

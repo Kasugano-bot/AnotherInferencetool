@@ -322,6 +322,85 @@ void test_pack_format_and_safetensors_and_uring() {
   std::system(("rm -rf " + dir).c_str());
 }
 
+bool is_valid_utf8(const std::string& s) {
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n) {
+    const unsigned char c0 = static_cast<unsigned char>(s[i]);
+    if (c0 < 0x80U) {
+      ++i;
+      continue;
+    }
+    if (c0 >= 0xC2U && c0 <= 0xDFU && i + 1 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      if ((c1 & 0xC0U) == 0x80U) {
+        i += 2;
+        continue;
+      }
+    } else if (c0 >= 0xE0U && c0 <= 0xEFU && i + 2 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      if (((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U) &&
+          !(c0 == 0xE0U && c1 < 0xA0U) && !(c0 == 0xEDU && c1 >= 0xA0U)) {
+        i += 3;
+        continue;
+      }
+    } else if (c0 >= 0xF0U && c0 <= 0xF4U && i + 3 < n) {
+      const unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      const unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      const unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      if (((c1 & 0xC0U) == 0x80U) && ((c2 & 0xC0U) == 0x80U) && ((c3 & 0xC0U) == 0x80U) &&
+          !(c0 == 0xF0U && c1 < 0x90U) && !(c0 == 0xF4U && c1 >= 0x90U)) {
+        i += 4;
+        continue;
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+void test_json_utf8_sanitization() {
+  // 1. Valid CJK + 4-byte emoji preserved losslessly
+  {
+    const std::string valid = "你好世界🚀🎉Rust编程";
+    ait::JsonValue obj = ait::JsonValue::object();
+    obj["text"] = valid;
+    const std::string dumped = obj.dump();
+    CHECK(is_valid_utf8(dumped));
+    ait::JsonValue parsed;
+    std::string err;
+    CHECK(ait::parse_json(dumped, parsed, err));
+    CHECK(parsed.find("text")->as_string() == valid);
+  }
+
+  // 2. Raw PNG header byte 0x89, truncated 3-byte CJK, truncated 4-byte emoji,
+  //    stray continuation 0x80, overlong 0xC0 0xAF, UTF-16 surrogate 0xED 0xA0 0x80
+  {
+    const std::string hostile[] = {
+        std::string("\x89PNG\r\n\x1a\n", 8),
+        std::string("你好\xE4\xBD", 8),               // truncated 3-byte CJK
+        std::string("🚀\xF0\x9F\x9A", 7),            // truncated 4-byte emoji
+        std::string("abc\x80\xBFxyz", 8),            // stray continuation bytes
+        std::string("\xC0\xAF", 2),                  // overlong slash
+        std::string("\xED\xA0\x80", 3),              // UTF-16 surrogate
+        std::string("ok\xFF", 3),                    // invalid byte 0xFF
+    };
+    for (const auto& raw : hostile) {
+      ait::JsonValue obj = ait::JsonValue::object();
+      obj["snippet"] = raw;
+      const std::string dumped = obj.dump();
+      CHECK(is_valid_utf8(dumped));
+      // Must contain U+FFFD replacement character for every hostile input
+      CHECK(dumped.find("\xEF\xBF\xBD") != std::string::npos);
+      ait::JsonValue parsed;
+      std::string err;
+      CHECK(ait::parse_json(dumped, parsed, err));
+      CHECK(is_valid_utf8(parsed.find("snippet")->as_string()));
+    }
+  }
+}
+
 void test_telemetry_json_schema() {
   ait::TelemetrySnapshot snap;
   snap.timestamp_ms = 1797943200123LL;
@@ -353,6 +432,7 @@ void test_telemetry_json_schema() {
 
 int main() {
   test_json_roundtrip();
+  test_json_utf8_sanitization();
   test_config_cli_and_vram_budget();
   test_arena_and_pinned_pool();
   test_pack_format_and_safetensors_and_uring();
