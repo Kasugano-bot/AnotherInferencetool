@@ -1138,9 +1138,10 @@ void test_qsa_sparse_attn() {
 
     char label[64];
     std::snprintf(label, sizeof(label), "QSA Sparse Decode+Gate (%s, tail=3)", kv_mode_name(mode));
-    assert_cos(label, from_bf16_vec(dout.copy_to()), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+    auto h_m1 = dout.copy_to();
+    assert_cos(label, from_bf16_vec(h_m1), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
 
-    // Verify Split-KV MTP K=4 (num_q=5) and num_q=8 parity + bit-exact determinism!
+    // Verify Split-KV MTP K=4 (num_q=5) bit-exactness with num_q=1, plus num_q=8 determinism & parity!
     for (int32_t nq : {5, 8}) {
       DevBuf<uint16_t> dqn(nq * Hq * D), dgn(nq * Hq * D), don1(nq * Hq * D), don2(nq * Hq * D);
       std::vector<uint16_t> q_tail(q_all.begin() + (S - nq) * Hq * D, q_all.end());
@@ -1169,6 +1170,11 @@ void test_qsa_sparse_attn() {
         std::exit(1);
       }
       std::vector<uint16_t> last_row(h1.begin() + (nq - 1) * Hq * D, h1.end());
+      if (nq <= 5 && last_row != h_m1) {
+        std::fprintf(stderr, "FAIL: QSA Split-KV num_q=%d (%s) not bit-exact with num_q=1!\n",
+                     nq, kv_mode_name(mode));
+        std::exit(1);
+      }
       char nlabel[96];
       std::snprintf(nlabel, sizeof(nlabel), "QSA Split-KV num_q=%d (%s, tail=3)", nq, kv_mode_name(mode));
       assert_cos(nlabel, from_bf16_vec(last_row), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
@@ -2488,13 +2494,18 @@ void test_continuous_batching_b1_b4() {
 
         auto hb1 = dout_bat.copy_to();
         auto hb2 = dout_bat2.copy_to();
+        auto href = dout_ref.copy_to();
         if (hb1 != hb2) {
           std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) non-deterministic!\n", M, sh_mode ? "W8" : "W4");
           std::exit(1);
         }
+        if (hb1 != href) {
+          std::fprintf(stderr, "FAIL: Marlin MoE M=%d (sh=%s) not bit-exact with M=1!\n", M, sh_mode ? "W8" : "W4");
+          std::exit(1);
+        }
         char label[96];
-        std::snprintf(label, sizeof(label), "MoE Batched M=%d overlap (%s shared)", M, sh_mode ? "W8" : "W4");
-        assert_cos(label, from_bf16_vec(hb1), from_bf16_vec(dout_ref.copy_to()), 0.99999);
+        std::snprintf(label, sizeof(label), "MoE Batched M=%d overlap (%s shared, bit-exact)", M, sh_mode ? "W8" : "W4");
+        assert_cos(label, from_bf16_vec(hb1), from_bf16_vec(href), 0.99999);
       }
     }
   }
@@ -3395,7 +3406,22 @@ void test_decode_turbo_kernels() {
         auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
         CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
         CHECK_OK(strm.synchronize());
-        auto got_all = from_bf16_vec(dc.copy_to());
+        auto got_bits = dc.copy_to();
+        // Verify M=4 & M=5 (MTP K=3/K=4) are 100% bit-exact with M=1 (K=0)!
+        if (M == 4 || M == 5) {
+          DevBuf<uint16_t> dc1(static_cast<size_t>(M) * N);
+          for (int32_t m = 0; m < M; ++m) {
+            auto va1 = TensorView::make_contiguous(da.ptr + static_cast<size_t>(m) * K, {1, K}, DType::BF16);
+            auto vc1 = TensorView::make_contiguous(dc1.ptr + static_cast<size_t>(m) * N, {1, N}, DType::BF16);
+            CHECK_OK(kernels::ops::quant_linear_bf16(va1, desc, vc1, false, ws.ptr, ws.count, cs));
+          }
+          CHECK_OK(strm.synchronize());
+          if (got_bits != dc1.copy_to()) {
+            std::fprintf(stderr, "FATAL: W8A16 %s M=%d not bit-exact with M=1!\n", scase.name, M);
+            std::exit(1);
+          }
+        }
+        auto got_all = from_bf16_vec(got_bits);
         std::vector<float> got_sub(static_cast<size_t>(M) * check_n);
         for (int32_t m = 0; m < M; ++m) {
           for (int32_t n = 0; n < check_n; ++n) {
