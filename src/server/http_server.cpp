@@ -953,7 +953,8 @@ struct ServerContext {
   };
   struct PreprocCacheEntry {
     PreprocCacheKey key;
-    std::array<int32_t, 3> grid_thw = {0, 0, 0};
+    std::vector<std::array<int32_t, 3>> grids;
+    std::vector<std::string> tile_labels;
     std::vector<double> video_pair_timestamps;
     std::vector<uint16_t> patches_bf16;
   };
@@ -962,7 +963,7 @@ struct ServerContext {
       preproc_map;
   size_t preproc_cache_bytes = 0;
   static constexpr size_t kMaxPreprocCacheEntries = 64;
-  static constexpr size_t kMaxPreprocCacheBytes = 256ULL * 1024 * 1024;
+  static constexpr size_t kMaxPreprocCacheBytes = 512ULL * 1024 * 1024;
 
   static PreprocCacheKey make_preproc_key(const host::MediaInput& mi) {
     PreprocCacheKey k{};
@@ -1018,12 +1019,16 @@ struct ServerContext {
 
     int32_t running_patches = 0;
     int32_t lru_hits = 0;
+    std::vector<host::MediaInput> expanded_media_inputs;
+    expanded_media_inputs.reserve(greq.media_inputs.size());
+
     for (const auto& item : greq.media_inputs) {
       const bool is_vid = (item.kind == host::MediaInput::Kind::VideoBytes ||
                            item.kind == host::MediaInput::Kind::VideoFile);
       const PreprocCacheKey key = make_preproc_key(item);
 
-      std::array<int32_t, 3> g = {0, 0, 0};
+      std::vector<std::array<int32_t, 3>> grids;
+      std::vector<std::string> tile_labels;
       std::vector<double> pair_ts;
       std::vector<uint16_t> patches;
       bool hit = false;
@@ -1034,7 +1039,8 @@ struct ServerContext {
           auto it = preproc_map.find(key);
           if (it != preproc_map.end()) {
             preproc_lru.splice(preproc_lru.begin(), preproc_lru, it->second);
-            g = it->second->grid_thw;
+            grids = it->second->grids;
+            tile_labels = it->second->tile_labels;
             pair_ts = it->second->video_pair_timestamps;
             patches = it->second->patches_bf16;
             hit = true;
@@ -1049,9 +1055,10 @@ struct ServerContext {
                      true);
             return vst;
           }
-          if (one.grid_thw.size() >= 3) {
-            g = {one.grid_thw[0], one.grid_thw[1], one.grid_thw[2]};
+          for (size_t gi = 0; gi + 2 < one.grid_thw.size(); gi += 3) {
+            grids.push_back({one.grid_thw[gi], one.grid_thw[gi + 1], one.grid_thw[gi + 2]});
           }
+          tile_labels = one.tile_labels;
           if (!one.video_pair_timestamps.empty()) {
             pair_ts = one.video_pair_timestamps[0];
           }
@@ -1070,27 +1077,47 @@ struct ServerContext {
               preproc_map.erase(bk.key);
               preproc_lru.pop_back();
             }
-            preproc_lru.push_front(PreprocCacheEntry{key, g, pair_ts, patches});
+            preproc_lru.push_front(PreprocCacheEntry{key, grids, tile_labels, pair_ts, patches});
             preproc_map[key] = preproc_lru.begin();
             preproc_cache_bytes += eb;
           }
         }
       }
 
-      greq.precomputed_grid_thw.push_back(g[0]);
-      greq.precomputed_grid_thw.push_back(g[1]);
-      greq.precomputed_grid_thw.push_back(g[2]);
+      if (grids.empty()) continue;
       greq.precomputed_patches_bf16.insert(greq.precomputed_patches_bf16.end(), patches.begin(),
                                            patches.end());
-      const int32_t frame_seqlen = g[1] * g[2];
-      for (int32_t t = 0; t < g[0]; ++t) {
-        running_patches += frame_seqlen;
-        greq.precomputed_cu_seqlens.push_back(running_patches);
+
+      for (size_t ti = 0; ti < grids.size(); ++ti) {
+        const auto& g = grids[ti];
+        greq.precomputed_grid_thw.push_back(g[0]);
+        greq.precomputed_grid_thw.push_back(g[1]);
+        greq.precomputed_grid_thw.push_back(g[2]);
+        const int32_t frame_seqlen = g[1] * g[2];
+        for (int32_t t = 0; t < g[0]; ++t) {
+          running_patches += frame_seqlen;
+          greq.precomputed_cu_seqlens.push_back(running_patches);
+        }
+        if (frame_seqlen > greq.precomputed_max_seqlen) greq.precomputed_max_seqlen = frame_seqlen;
+        greq.precomputed_total_vis_tokens += (g[0] * g[1] * g[2]) / merge_area;
+
+        if (grids.size() == 1) {
+          expanded_media_inputs.push_back(item);
+        } else {
+          // Deterministic per-tile fingerprint keeps ModelRunner Vision LRU & Radix hashing 1:1!
+          host::MediaInput tile_mi;
+          tile_mi.kind = host::MediaInput::Kind::ImageBytes;
+          tile_mi.path_or_mime = "image/x-ait-tile";
+          tile_mi.raw_bytes.resize(32);
+          uint64_t sig[4] = {key.h1, key.h2, static_cast<uint64_t>(key.byte_len),
+                             static_cast<uint64_t>(ti) | (static_cast<uint64_t>(grids.size()) << 32)};
+          std::memcpy(tile_mi.raw_bytes.data(), sig, sizeof(sig));
+          expanded_media_inputs.push_back(std::move(tile_mi));
+        }
       }
-      if (frame_seqlen > greq.precomputed_max_seqlen) greq.precomputed_max_seqlen = frame_seqlen;
-      greq.precomputed_total_vis_tokens += (g[0] * g[1] * g[2]) / merge_area;
 
       if (is_vid) {
+        const auto& g = grids[0];
         vexp.video_grids.push_back(g);
         if (static_cast<int32_t>(pair_ts.size()) >= g[0]) {
           vexp.video_timestamps.push_back(std::move(pair_ts));
@@ -1103,9 +1130,14 @@ struct ServerContext {
           vexp.video_timestamps.push_back(std::move(ts));
         }
       } else {
-        vexp.image_grids.push_back(g);
+        vexp.image_tile_counts.push_back(static_cast<int32_t>(grids.size()));
+        for (size_t ti = 0; ti < grids.size(); ++ti) {
+          vexp.image_grids.push_back(grids[ti]);
+          vexp.image_tile_labels.push_back(ti < tile_labels.size() ? tile_labels[ti] : "");
+        }
       }
     }
+    greq.media_inputs = std::move(expanded_media_inputs);
     greq.precomputed_preproc_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     {

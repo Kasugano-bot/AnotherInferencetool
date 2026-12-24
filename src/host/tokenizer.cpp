@@ -1104,15 +1104,47 @@ Status Qwen4Tokenizer::encode_chat(const JsonValue& messages,
   const int32_t merge_area =
       std::max<int32_t>(1, vision->spatial_merge_size * vision->spatial_merge_size);
   size_t img_idx = 0;
+  size_t img_slot_idx = 0;
   size_t vid_idx = 0;
   out_ids.reserve(raw_ids.size() + 2048);
 
   for (size_t i = 0; i < raw_ids.size(); ++i) {
     const int32_t tid = raw_ids[i];
     if (tid == kImagePad && img_idx < vision->image_grids.size()) {
-      const auto g = vision->image_grids[img_idx++];
-      const int32_t n_tok = std::max<int32_t>(1, (g[0] * g[1] * g[2]) / merge_area);
-      out_ids.insert(out_ids.end(), static_cast<size_t>(n_tok), kImagePad);
+      const int32_t tile_count =
+          (img_slot_idx < vision->image_tile_counts.size() &&
+           vision->image_tile_counts[img_slot_idx] > 1)
+              ? vision->image_tile_counts[img_slot_idx]
+              : 1;
+      ++img_slot_idx;
+
+      if (tile_count <= 1) {
+        const auto g = vision->image_grids[img_idx++];
+        const int32_t n_tok = std::max<int32_t>(1, (g[0] * g[1] * g[2]) / merge_area);
+        out_ids.insert(out_ids.end(), static_cast<size_t>(n_tok), kImagePad);
+      } else {
+        // High-res auto-tiled (>4K/8K) image: emit 1 labeled overview + 4 labeled detail tiles,
+        // each inside its own <|vision_start|>..<<|vision_end|> so mRoPE assigns exact per-tile 2D coords!
+        const bool had_vs = (!out_ids.empty() && out_ids.back() == kVisionStart);
+        if (had_vs) out_ids.pop_back();
+        const bool has_ve = (i + 1 < raw_ids.size() && raw_ids[i + 1] == kVisionEnd);
+        if (has_ve) ++i;
+
+        for (int32_t t = 0; t < tile_count && img_idx < vision->image_grids.size(); ++t) {
+          const std::string label =
+              (img_idx < vision->image_tile_labels.size() &&
+               !vision->image_tile_labels[img_idx].empty())
+                  ? vision->image_tile_labels[img_idx]
+                  : ("[Tile " + std::to_string(t + 1) + "/" + std::to_string(tile_count) + "]");
+          auto lbl_ids = tokenize_segment(label + "\n", false);
+          out_ids.insert(out_ids.end(), lbl_ids.begin(), lbl_ids.end());
+          const auto g = vision->image_grids[img_idx++];
+          const int32_t n_tok = std::max<int32_t>(1, (g[0] * g[1] * g[2]) / merge_area);
+          out_ids.push_back(kVisionStart);
+          out_ids.insert(out_ids.end(), static_cast<size_t>(n_tok), kImagePad);
+          out_ids.push_back(kVisionEnd);
+        }
+      }
     } else if (tid == kVideoPad && vid_idx < vision->video_grids.size()) {
       // Remove surrounding single <|vision_start|> / <|vision_end|> if we emit per-frame pairs
       // matching processing_qwen4.py::replace_video_token:
