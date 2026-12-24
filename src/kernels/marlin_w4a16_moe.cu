@@ -1720,13 +1720,14 @@ __global__ void shared_expert_w4_gu_silu_and_gate_batched_kernel(
       const float wv = bf16_to_f32(__ldg(&sh_gate_w[d]));
       #pragma unroll
       for (int m = 0; m < kM; ++m) {
-        dot[m] += bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]) * wv;
+        dot[m] = fmaf(bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]), wv, dot[m]);
       }
     }
     #pragma unroll
     for (int m = 0; m < kM; ++m) {
       float sum = block_reduce_sum<kWarps * 32>(dot[m]);
       if (threadIdx.x == 0) sh_gate_scalar_out[m] = sigmoid_f32(sum);
+      __syncthreads();
     }
     return;
   }
@@ -1936,13 +1937,14 @@ __global__ void shared_expert_w8_gu_silu_and_gate_batched_kernel(
       const float wv = bf16_to_f32(__ldg(&sh_gate_w[d]));
       #pragma unroll
       for (int m = 0; m < kM; ++m) {
-        dot[m] += bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]) * wv;
+        dot[m] = fmaf(bf16_to_f32(hidden[static_cast<int64_t>(m) * H + d]), wv, dot[m]);
       }
     }
     #pragma unroll
     for (int m = 0; m < kM; ++m) {
       float sum = block_reduce_sum<256>(dot[m]);
       if (threadIdx.x == 0) sh_gate_scalar_out[m] = sigmoid_f32(sum);
+      __syncthreads();
     }
     return;
   }
@@ -1997,8 +1999,8 @@ __global__ void shared_expert_w8_gu_silu_and_gate_batched_kernel(
         lu += fa0.x * uf[2 * p] + fa0.y * uf[2 * p + 1] +
               fa1.x * uf[8 + 2 * p] + fa1.y * uf[8 + 2 * p + 1];
       }
-      acc_g[m] += lg * sg;
-      acc_u[m] += lu * su;
+      acc_g[m] = fmaf(lg, sg, acc_g[m]);
+      acc_u[m] = fmaf(lu, su, acc_u[m]);
     }
   }
   #pragma unroll
@@ -2170,14 +2172,14 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
                                               __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 4, sc0))));
           float2 p1v = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j] >> 8, sc1),
                                               __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 12, sc1))));
-          const float v0 = rw0 * (p0v.x + p0v.y);
-          const float v1 = rw0 * (p1v.x + p1v.y);
-          // Bit-exact match with multi-hit path & saves 8 e_acc registers for 3 CTAs/SM at kM=5!
+          const float s0 = p0v.x + p0v.y;
+          const float s1 = p1v.x + p1v.y;
+          // Explicit fmaf forces identical FFMA rounding across kM=1 and kM=2..8 (no FMUL+FADD split!)
           #pragma unroll
           for (int m = 0; m < kM; ++m) {
             if (m == m0) {
-              acc[m][2 * j]     += v0;
-              acc[m][2 * j + 1] += v1;
+              acc[m][2 * j]     = fmaf(rw0, s0, acc[m][2 * j]);
+              acc[m][2 * j + 1] = fmaf(rw0, s1, acc[m][2 * j + 1]);
             }
           }
         }
@@ -2232,14 +2234,14 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
                 float2 p0v = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
                 float2 p1v = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
                 const float rw_r = s_hit_rw[h_base + ho + r];
-                const float v0 = rw_r * (p0v.x + p0v.y);
-                const float v1 = rw_r * (p1v.x + p1v.y);
+                const float s0 = p0v.x + p0v.y;
+                const float s1 = p1v.x + p1v.y;
                 const int32_t m_r = s_hit_m[h_base + ho + r];
                 #pragma unroll
                 for (int m = 0; m < kM; ++m) {
                   if (m == m_r) {
-                    acc[m][2 * j]     += v0;
-                    acc[m][2 * j + 1] += v1;
+                    acc[m][2 * j]     = fmaf(rw_r, s0, acc[m][2 * j]);
+                    acc[m][2 * j + 1] = fmaf(rw_r, s1, acc[m][2 * j + 1]);
                   }
                 }
               }
@@ -2297,8 +2299,8 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
         for (int m = 0; m < kM; ++m) {
           float2 p0v = __half22float2(__hfma2(a0[m], b00, __hmul2(a1[m], b01)));
           float2 p1v = __half22float2(__hfma2(a0[m], b10, __hmul2(a1[m], b11)));
-          acc[m][2 * j]     += sh_g[m] * (p0v.x + p0v.y);
-          acc[m][2 * j + 1] += sh_g[m] * (p1v.x + p1v.y);
+          acc[m][2 * j]     = fmaf(sh_g[m], p0v.x + p0v.y, acc[m][2 * j]);
+          acc[m][2 * j + 1] = fmaf(sh_g[m], p1v.x + p1v.y, acc[m][2 * j + 1]);
         }
       }
     }
@@ -2358,7 +2360,7 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
           loc += fa0.x * wf[2 * p] + fa0.y * wf[2 * p + 1] +
                  fa1.x * wf[8 + 2 * p] + fa1.y * wf[8 + 2 * p + 1];
         }
-        sh_dot[m] += loc * sc;
+        sh_dot[m] = fmaf(loc, sc, sh_dot[m]);
       }
     }
     #pragma unroll
@@ -2369,7 +2371,7 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
         float routed = 0.0f;
         #pragma unroll
         for (int w = 0; w < kWarps; ++w) routed += s_out[w][m][ln];
-        const float tot = routed + sh_gate_scalar[m] * sh_dot[m];
+        const float tot = fmaf(sh_gate_scalar[m], sh_dot[m], routed);
         if (sk_cnt == 1) {
           out_partial_bf16[static_cast<int64_t>(m) * H + gn] = f32_to_bf16(tot);
         } else {
