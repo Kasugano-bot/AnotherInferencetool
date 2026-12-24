@@ -204,6 +204,9 @@ struct RuntimeConfig {
   // Tier 1 (64 GB Pinned DDR4 RAM) budgets
   uint64_t engram_ram_cache_bytes = 14ULL * 1024 * 1024 * 1024;
   uint64_t radix_ram_bytes = 16ULL * 1024 * 1024 * 1024;
+  // Optional whole-host RAM ceiling (0 = disabled; 50..95 = dynamically grow L1 Radix RAM
+  // cache up to MemTotal * pct/100 while enforcing MemAvailable >= MemTotal * (100 - pct)/100).
+  uint32_t radix_ram_target_pct = 0;
 
   // Tier 2 (1 TB Gen4 NVMe) settings
   std::string radix_nvme_dir = "/data/radix_cache";

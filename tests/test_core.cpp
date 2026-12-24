@@ -113,16 +113,31 @@ void test_config_cli_and_vram_budget() {
     CHECK(!ait::parse_cli_args(3, const_cast<char**>(argv_bad), rt_bad, err));
   }
 
-  // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB) + --radix-cache-dir alias
+  // Fidelity profile CLI (tiered KV fits comfortably < 11.1 GiB) + --radix-cache-dir & cache caps
   const char* argv2[] = {"ait-server", "--profile", "fidelity", "--engram-mode", "nvme-bf16",
                          "--kv-mode", "fp8-tiered", "--mtp-steps", "3",
-                         "--radix-cache-dir", "/data/cache/radix"};
+                         "--radix-cache-dir", "/data/cache/radix",
+                         "--radix-ram-target-pct", "95", "--radix-nvme-gb", "500"};
   ait::RuntimeConfig rt2;
-  CHECK(ait::parse_cli_args(11, const_cast<char**>(argv2), rt2, err));
+  CHECK(ait::parse_cli_args(15, const_cast<char**>(argv2), rt2, err));
   CHECK(rt2.profile == ait::Profile::Fidelity);
   CHECK(rt2.kv_mode == ait::KvMode::Fp8Tiered);
   CHECK(rt2.engram_mode == ait::EngramMode::NvmeBf16);
   CHECK(rt2.radix_nvme_dir == "/data/cache/radix");
+  CHECK(rt2.radix_ram_target_pct == 95);
+  CHECK(rt2.radix_nvme_max_bytes == 500ULL * 1024ULL * 1024ULL * 1024ULL);
+  {
+    const char* argv_ram[] = {"ait-server", "--radix-ram-gb", "32", "--radix-nvme-gb", "500"};
+    ait::RuntimeConfig rt_ram;
+    CHECK(ait::parse_cli_args(5, const_cast<char**>(argv_ram), rt_ram, err));
+    CHECK(rt_ram.radix_ram_bytes == 32ULL * 1024ULL * 1024ULL * 1024ULL);
+    CHECK(rt_ram.radix_ram_target_pct == 0);
+    CHECK(rt_ram.radix_nvme_max_bytes == 500ULL * 1024ULL * 1024ULL * 1024ULL);
+
+    const char* argv_bad_pct[] = {"ait-server", "--radix-ram-target-pct", "99"};
+    ait::RuntimeConfig rt_bad_pct;
+    CHECK(!ait::parse_cli_args(3, const_cast<char**>(argv_bad_pct), rt_bad_pct, err));
+  }
   const auto b2 = ait::estimate_vram_budget(mc, rt2);
   CHECK(!b2.exceeds_usable_vram);
   CHECK(b2.total_per_gpu_gib < ait::VramBudgetEstimate::kTargetSafeCapGiB);

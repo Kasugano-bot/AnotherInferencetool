@@ -6,13 +6,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <deque>
 #include <fcntl.h>
 #include <filesystem>
+#include <iomanip>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -30,6 +33,33 @@ inline constexpr uint64_t kPageAlign = 4096ULL;
 
 inline uint64_t align_up_page(uint64_t v) {
   return (v + kPageAlign - 1ULL) & ~(kPageAlign - 1ULL);
+}
+
+bool read_host_meminfo_bytes(uint64_t& total_bytes, uint64_t& avail_bytes) {
+  total_bytes = 0;
+  avail_bytes = 0;
+#ifdef __linux__
+  std::FILE* f = std::fopen("/proc/meminfo", "r");
+  if (!f) return false;
+  char line[256];
+  bool got_total = false;
+  bool got_avail = false;
+  while (std::fgets(line, sizeof(line), f)) {
+    unsigned long long kb = 0;
+    if (!got_total && std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) {
+      total_bytes = static_cast<uint64_t>(kb) * 1024ULL;
+      got_total = true;
+    } else if (!got_avail && std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) {
+      avail_bytes = static_cast<uint64_t>(kb) * 1024ULL;
+      got_avail = true;
+    }
+    if (got_total && got_avail) break;
+  }
+  std::fclose(f);
+  return got_total && got_avail && total_bytes > 0;
+#else
+  return false;
+#endif
 }
 
 struct alignas(64) RadixFileHeader {
@@ -130,6 +160,7 @@ struct RadixPrefixCache::Impl {
   RuntimeConfig rt_cfg;
   std::string nvme_dir;
   uint64_t l1_max_bytes = 16ULL * 1024 * 1024 * 1024;
+  uint64_t l1_min_avail_bytes = 0;
   uint64_t l2_max_bytes = 256ULL * 1024 * 1024 * 1024;
 
   mutable std::mutex mu;
@@ -222,7 +253,16 @@ struct RadixPrefixCache::Impl {
   }
 
   void evict_l1_if_needed_locked() {
-    while (l1_ram_bytes > l1_max_bytes && !l1_lru.empty()) {
+    uint64_t pressure_deficit = 0;
+    if (l1_min_avail_bytes > 0) {
+      uint64_t mem_total = 0;
+      uint64_t mem_avail = 0;
+      if (read_host_meminfo_bytes(mem_total, mem_avail) && mem_avail < l1_min_avail_bytes) {
+        pressure_deficit = l1_min_avail_bytes - mem_avail;
+      }
+    }
+    uint64_t freed_bytes = 0;
+    while (!l1_lru.empty() && (l1_ram_bytes > l1_max_bytes || freed_bytes < pressure_deficit)) {
       const uint64_t victim_id = l1_lru.back();
       auto it = snapshots.find(victim_id);
       if (it == snapshots.end()) {
@@ -237,6 +277,7 @@ struct RadixPrefixCache::Impl {
         entry.qsa_kv_ram.reset();
         entry.in_l1_ram = false;
         l1_ram_bytes = (l1_ram_bytes >= sz) ? (l1_ram_bytes - sz) : 0;
+        freed_bytes += sz;
       }
       l1_lru.pop_back();
     }
@@ -533,8 +574,28 @@ Status RadixPrefixCache::init(const ModelConfig& model_cfg, const RuntimeConfig&
   impl_->model_cfg = model_cfg;
   impl_->rt_cfg = rt_cfg;
   impl_->l1_max_bytes = rt_cfg.radix_ram_bytes;
+  impl_->l1_min_avail_bytes = 0;
   impl_->l2_max_bytes = rt_cfg.radix_nvme_max_bytes;
   impl_->nvme_dir = rt_cfg.radix_nvme_dir;
+  if (rt_cfg.radix_ram_target_pct >= 50 && rt_cfg.radix_ram_target_pct <= 95) {
+    uint64_t mem_total = 0;
+    uint64_t mem_avail = 0;
+    if (read_host_meminfo_bytes(mem_total, mem_avail)) {
+      impl_->l1_min_avail_bytes =
+          (mem_total * static_cast<uint64_t>(100U - rt_cfg.radix_ram_target_pct)) / 100ULL;
+      impl_->l1_max_bytes =
+          (mem_total * static_cast<uint64_t>(rt_cfg.radix_ram_target_pct)) / 100ULL;
+      std::ostringstream oss;
+      oss << std::fixed << std::setprecision(2)
+          << "dynamic L1 RAM budget: target_host_ram=" << rt_cfg.radix_ram_target_pct << "%"
+          << " (MemTotal=" << (static_cast<double>(mem_total) / (1024.0 * 1024.0 * 1024.0))
+          << " GiB, min_avail_reserve="
+          << (static_cast<double>(impl_->l1_min_avail_bytes) / (1024.0 * 1024.0 * 1024.0))
+          << " GiB), L2 NVMe cap="
+          << (static_cast<double>(impl_->l2_max_bytes) / (1024.0 * 1024.0 * 1024.0)) << " GiB";
+      ait::log_diag_line("ait-radix", oss.str());
+    }
+  }
 
   Status st = impl_->uring.init(rt_cfg.io_uring_queue_depth);
   if (!st) return st;
