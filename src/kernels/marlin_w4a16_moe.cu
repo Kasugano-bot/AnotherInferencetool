@@ -2013,10 +2013,11 @@ __global__ void shared_expert_w8_gu_silu_and_gate_batched_kernel(
   }
 }
 
-// Batched Stage 3: Deduplicated Routed Down + Shared Expert Down Reduce (M = 2..8, 100% deterministic!)
+// Batched Stage 3: Deduplicated Routed Down + Shared Expert Down Reduce (M = 1..8, 100% batch-invariant!)
 // Reads each unique active local expert's Down weights ONCE + Shared Expert Down weights ONCE across all kM tokens!
-// Optional gridDim.y split-K (1 or 2) eliminates 32-CTA vs 28-SM wave quantization!
-template <int kM, int kWarps = 8, int kSharedMode = 0, int kMinBlocks = (kM <= 4 ? 3 : 2)>
+// Visits local experts in canonical ascending local_e order for bit-exact M=1..8 FP32 parity!
+// kMinBlocks = 3 for kM <= 5 guarantees 64 CTAs fit in 1 wave on RTX 3060 (28 SMs x 3 = 84 >= 64)!
+template <int kM, int kWarps = 8, int kSharedMode = 0, int kMinBlocks = (kM <= 5 ? 3 : 2)>
 __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_shared_reduce_batched_kernel(
     const __nv_bfloat16* __restrict__ inter_buf,      // [kM * top_k, I]
     const uint32_t* __restrict__ down_qweight,        // [E_local, I/16, H*2]
@@ -2085,6 +2086,22 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
       s_hit_cnt[u_cnt] = cnt;
       ++u_cnt;
     }
+    // Canonical ascending local_e order guarantees 100% batch-invariant FP32 reduction across M=1..8!
+    for (int32_t i = 1; i < u_cnt; ++i) {
+      const int32_t ke = s_unique_le[i];
+      const int32_t ks = s_hit_start[i];
+      const int32_t kc = s_hit_cnt[i];
+      int32_t j = i - 1;
+      while (j >= 0 && s_unique_le[j] > ke) {
+        s_unique_le[j + 1] = s_unique_le[j];
+        s_hit_start[j + 1] = s_hit_start[j];
+        s_hit_cnt[j + 1] = s_hit_cnt[j];
+        --j;
+      }
+      s_unique_le[j + 1] = ke;
+      s_hit_start[j + 1] = ks;
+      s_hit_cnt[j + 1] = kc;
+    }
     s_num_unique = u_cnt;
   }
   __syncthreads();
@@ -2128,7 +2145,6 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
       const float rw0 = s_hit_rw[h_base];
       const __nv_bfloat16* a_row = inter_buf + static_cast<int64_t>(p0) * I;
 
-      float e_acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
       int32_t cached_g = -1;
       __half s_reg[8];
 
@@ -2152,36 +2168,26 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
           const __half2 sc1 = __half2half2(s_reg[2 * j + 1]);
           float2 p0v = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j], sc0),
                                               __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 4, sc0))));
-          e_acc[2 * j] += p0v.x + p0v.y;
           float2 p1v = __half22float2(__hfma2(a0, dequant_u4x2_to_f16x2(wd[j] >> 8, sc1),
                                               __hmul2(a1, dequant_u4x2_to_f16x2(wd[j] >> 12, sc1))));
-          e_acc[2 * j + 1] += p1v.x + p1v.y;
-        }
-      }
-      // Compile-time unrolled update keeps acc[kM][8] 100% in registers (ZERO local-memory stack frame!)
-      #pragma unroll
-      for (int m = 0; m < kM; ++m) {
-        if (m == m0) {
+          const float v0 = rw0 * (p0v.x + p0v.y);
+          const float v1 = rw0 * (p1v.x + p1v.y);
+          // Bit-exact match with multi-hit path & saves 8 e_acc registers for 3 CTAs/SM at kM=5!
           #pragma unroll
-          for (int m8 = 0; m8 < 8; ++m8) acc[m][m8] += rw0 * e_acc[m8];
+          for (int m = 0; m < kM; ++m) {
+            if (m == m0) {
+              acc[m][2 * j]     += v0;
+              acc[m][2 * j + 1] += v1;
+            }
+          }
         }
       }
-    } else {
-      // Multi-hit overlapping expert: read & dequant Down weights ONCE across up to kHitChunk hits
-      // (capped at 4 to keep register pressure spill-free for kM = 5..8)!
-      constexpr int kHitChunk = (kM <= 4) ? kM : 4;
+    } else if constexpr (kM > 1) {
+      // Multi-hit overlapping expert: read & dequant Down weights ONCE across up to kHitChunk hits!
+      // Reads s_hit_pair/m/rw directly from uniform __shared__ (0 R-regs!) and skips r >= cur slots!
+      constexpr int kHitChunk = (kM <= 5) ? kM : 4;
       for (int32_t ho = 0; ho < h_cnt; ho += kHitChunk) {
         const int32_t cur = min(kHitChunk, h_cnt - ho);
-        int32_t p_idx[kHitChunk];
-        int32_t m_idx[kHitChunk];
-        float rw_idx[kHitChunk];
-        #pragma unroll
-        for (int r = 0; r < kHitChunk; ++r) {
-          const int32_t ri = min(r, cur - 1);
-          p_idx[r] = s_hit_pair[h_base + ho + ri];
-          m_idx[r] = s_hit_m[h_base + ho + ri];
-          rw_idx[r] = (r < cur) ? s_hit_rw[h_base + ho + r] : 0.0f;
-        }
 
         int32_t cached_g = -1;
         __half s_reg[8];
@@ -2194,12 +2200,19 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
                                  scale_dtype, tn, col, s_reg);
           }
           const int32_t k0 = tk << 4;
+          const __half2 zero2 = __float2half2_rn(0.0f);
           __half2 a0[kHitChunk], a1[kHitChunk];
           #pragma unroll
           for (int r = 0; r < kHitChunk; ++r) {
-            const __nv_bfloat16* ar = inter_buf + static_cast<int64_t>(p_idx[r]) * I + k0;
-            a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
-            a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+            if (r < cur) {
+              const __nv_bfloat16* ar =
+                  inter_buf + static_cast<int64_t>(s_hit_pair[h_base + ho + r]) * I + k0;
+              a0[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t)));
+              a1[r] = __float22half2_rn(__bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(ar + 2 * t + 8)));
+            } else {
+              a0[r] = zero2;
+              a1[r] = zero2;
+            }
           }
           const uint4 qd = __ldg(reinterpret_cast<const uint4*>(
               q_base + static_cast<int64_t>(tk) * (H * 2) + tn * 128 + lane * 4));
@@ -2215,15 +2228,19 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
             const __half2 b11 = dequant_u4x2_to_f16x2(wd[j] >> 12, sc1);
             #pragma unroll
             for (int r = 0; r < kHitChunk; ++r) {
-              float2 p0v = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
-              float2 p1v = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
-              const float v0 = rw_idx[r] * (p0v.x + p0v.y);
-              const float v1 = rw_idx[r] * (p1v.x + p1v.y);
-              #pragma unroll
-              for (int m = 0; m < kM; ++m) {
-                if (m == m_idx[r]) {
-                  acc[m][2 * j]     += v0;
-                  acc[m][2 * j + 1] += v1;
+              if (r < cur) {
+                float2 p0v = __half22float2(__hfma2(a0[r], b00, __hmul2(a1[r], b01)));
+                float2 p1v = __half22float2(__hfma2(a0[r], b10, __hmul2(a1[r], b11)));
+                const float rw_r = s_hit_rw[h_base + ho + r];
+                const float v0 = rw_r * (p0v.x + p0v.y);
+                const float v1 = rw_r * (p1v.x + p1v.y);
+                const int32_t m_r = s_hit_m[h_base + ho + r];
+                #pragma unroll
+                for (int m = 0; m < kM; ++m) {
+                  if (m == m_r) {
+                    acc[m][2 * j]     += v0;
+                    acc[m][2 * j + 1] += v1;
+                  }
                 }
               }
             }
@@ -3661,7 +3678,8 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   cudaStream_t stream = as_stream(cuda_stream);
 
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
-  const int32_t split_k_gu = (M == 1 && H >= 1024 && (H % 256) == 0) ? 2 : 1;
+  const bool use_batched = (M >= 1 && M <= 8 && M * top_k <= 64);
+  const int32_t split_k_gu = (!use_batched && M == 1 && H >= 1024 && (H % 256) == 0) ? 2 : 1;
   const bool has_sh = (!weights.shared_gate_up.qweight.empty() && !weights.shared_down.qweight.empty());
   const int32_t I_sh = has_sh ? (weights.shared_gate_up.out_features / 2) : 0;
   const bool sh_is_w4 = has_sh &&
@@ -3698,11 +3716,12 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   uint8_t* extra_ws = ws + used_ws;
   const size_t extra_ws_bytes = workspace_bytes - used_ws;
 
-  // Optimized Multi-Token Continuous Batching & MTP Verify Decode Path (M = 2..8):
+  // Unified Deduplicated Fused Decode & MTP Verify Path (M = 1..8):
+  //   - Identical Stage 1/2/3 kernels + canonical ascending expert order across M=1..8 -> 100% bit-exact K=0..K=4 parity!
   //   - Deduplicates overlapping local experts across tokens (zero host sync, 100% deterministic!)
   //   - Batches Shared Expert W4/W8 Gate+Up and Down across all M tokens (reads weights ONCE!)
-  //   - Optional deterministic Split-K saturates all 28 SMs of RTX 3060!
-  if (M >= 2 && M <= 8 && M * top_k <= 64) {
+  //   - Deterministic Split-K=2 Stage 3 saturates all 28 SMs of RTX 3060 in 1 wave for M=1..5!
+  if (use_batched) {
     // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul
     {
       dim3 grid(I / 64, M * top_k);
@@ -3822,6 +3841,7 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
       return Status::ok();
     };
 
+    if (M == 1) return run_batched_stage2_3.template operator()<1>();
     if (M == 2) return run_batched_stage2_3.template operator()<2>();
     if (M == 3) return run_batched_stage2_3.template operator()<3>();
     if (M == 4) return run_batched_stage2_3.template operator()<4>();

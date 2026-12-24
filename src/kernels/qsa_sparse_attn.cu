@@ -3297,12 +3297,12 @@ Status qsa_sparse_decode_attn(const TensorView& q_bf16,
   const int32_t K_sel = selected_blocks.empty() ? 0 : static_cast<int32_t>(tensor_last_dim(selected_blocks));
 
   // Engage FlashDecoding Split-KV for Decode/MTP (num_q <= 8, covering K=0..7 including K=4 -> M=5!)
-  // with identical fixed split count across eager & CUDA Graph so eager warmup step 1 matches
-  // steady-state CUDA Graph replay bit-for-bit!
+  // Use identical num_splits=16 across num_q=1..5 (K=0..4) for 100% bit-exact K=0..K=4 parity AND
+  // higher SM wave utilization (80 CTAs vs 40 CTAs on 28 SMs at M=5; 660 KiB << 64 MiB workspace)!
   auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
   int32_t num_splits = 1;
   if (num_q <= 8 && workspace != nullptr) {
-    const int32_t target = (num_q == 1) ? 16 : 8;
+    const int32_t target = (num_q <= 5) ? 16 : 8;
     const size_t o_need = align256(static_cast<size_t>(target) * num_q * Hq * D * sizeof(float));
     const size_t m_need = align256(static_cast<size_t>(target) * num_q * Hq * sizeof(float));
     const size_t need = o_need + 2ULL * m_need;

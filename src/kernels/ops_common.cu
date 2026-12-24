@@ -1548,10 +1548,11 @@ Status w8a16_linear(const TensorView& input,
     const bool vec16_ok = ((K & 15) == 0) && (per_channel || (gsize & 15) == 0) &&
                           ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 15u) == 0);
-    // For M = 5..16 (K=4 MTP verify M=5 and Batched Decode M=6..16), use sm_86 BF16 Tensor Core MMA
-    // (m16n8k16 with FP32 accumulation) to stay GDDR6 bandwidth-bound (~308-317 GB/s) instead of FP32 ALU-bound!
-    // (M=1..4 stays on w8a16_gemv_smem_kernel which saturates GDDR6 with 128-thread coalescing on small-N layers.)
-    const bool tc_ok = (M >= 5) && vec16_ok && ((K & 127) == 0) &&
+    // For M = 6..16 (Batched Decode B=6..16), use sm_86 BF16 Tensor Core MMA (m16n8k16 with FP32 acc)
+    // to stay GDDR6 bandwidth-bound instead of FP32 ALU-bound. Keep M = 1..5 (Decode K=0 & MTP K=1..4
+    // verify M=2..5) on lossless FP32 w8a16_gemv_smem_kernel for 100% bit-exact K=0..K=4 parity and
+    // optimal GDDR6 bandwidth saturation (avoiding 11/16 wasted MMA rows at M=5)!
+    const bool tc_ok = (M >= 6) && vec16_ok && ((K & 127) == 0) &&
                        (per_channel || (gsize >= 64 && (gsize & 63) == 0));
     if (tc_ok) {
       if (N < 1024 && K >= 1024) {
@@ -1626,7 +1627,7 @@ Status w8a16_linear(const TensorView& input,
             w8a16_gemv_smem_kernel<false, kCapM, 2, 1><<<blocks, 256, 0, stream>>>(
                 A, W, weight.scales.data, weight.scales.dtype, bias, C, M, N, K, gsize);
           }
-        } else if constexpr (kCapM <= 4) {
+        } else if constexpr (kCapM <= 5) {
           if (N >= 2048) {
             // 1 warp / 2 rows = 16 rows/CTA: 2x MLP + 16x SMEM reuse of A (optimal for lm_head/qkv/q_proj!)
             const int blocks = (N + 15) / 16;
@@ -1648,7 +1649,7 @@ Status w8a16_linear(const TensorView& input,
             }
           }
         } else {
-          // M = 5..16, large N: 1 warp/row = 8 rows/CTA reading W ONCE across all M tokens!
+          // M = 6..16, large N: 1 warp/row = 8 rows/CTA reading W ONCE across all M tokens!
           const int blocks = (N + 7) / 8;
           if (is_fp8) {
             w8a16_gemv_smem_kernel<true, kCapM, 1, 1><<<blocks, 256, 0, stream>>>(
