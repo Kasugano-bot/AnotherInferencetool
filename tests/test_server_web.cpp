@@ -244,12 +244,142 @@ void test_bpe_non_quadratic_and_tool_reorder_and_stream_utf8() {
   std::cout << "[PASS] reorder_tool_results_messages & truncated <tool_call> UTF-8 sanitization\n";
 }
 
+void test_forced_tool_prefill_stream_parser() {
+  ait::host::Qwen4Tokenizer tok;
+  tok.init_minimal_fallback();
+
+  ait::JsonValue tools_schema;
+  std::string err;
+  CHECK(ait::parse_json(
+      R"([
+        {"type":"function","function":{"name":"get_time","parameters":{"type":"object","properties":{"tz":{"type":"string"}}}}},
+        {"type":"function","function":{"name":"add_numbers","parameters":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}}}
+      ])",
+      tools_schema, err));
+
+  // Case 1: Mode::Required (>= 2 tools) prefill: <tool_call>\n<function + model "=get_time>\n..."
+  {
+    ait::host::Qwen4StreamParser sp(tok, /*prefilled_think_open=*/false, &tools_schema);
+    std::vector<int32_t> prefill;
+    prefill.push_back(ait::host::Qwen4Tokenizer::kToolCallOpen);
+    auto pfn = tok.tokenize_segment("\n<function", false);
+    prefill.insert(prefill.end(), pfn.begin(), pfn.end());
+
+    int starts = 0;
+    int completions = 0;
+    std::string start_id;
+    ait::host::ParsedToolCall done_tc;
+
+    for (int32_t id : prefill) {
+      auto d = sp.push_token(id);
+      starts += static_cast<int>(d.tool_call_starts.size());
+      completions += static_cast<int>(d.tool_calls.size());
+    }
+    CHECK(starts == 0);
+    CHECK(completions == 0);
+
+    auto gen = tok.tokenize_segment(
+        "=get_time>\n<parameter=tz>\nUTC\n</parameter>\n</function>\n", false);
+    gen.push_back(ait::host::Qwen4Tokenizer::kToolCallClose);
+    gen.push_back(ait::host::Qwen4Tokenizer::kImEnd);
+    for (int32_t id : gen) {
+      auto d = sp.push_token(id);
+      for (const auto& st : d.tool_call_starts) {
+        ++starts;
+        start_id = st.id;
+        CHECK(st.name == "get_time");
+      }
+      for (const auto& tc : d.tool_calls) {
+        ++completions;
+        done_tc = tc;
+      }
+    }
+    CHECK(starts == 1);
+    CHECK(completions == 1);
+    CHECK(done_tc.id == start_id);
+    CHECK(done_tc.name == "get_time");
+    ait::JsonValue parsed;
+    CHECK(ait::parse_json(done_tc.arguments_json, parsed, err));
+    CHECK(parsed.find("tz")->as_string() == "UTC");
+    CHECK(sp.all_tool_calls().size() == 1);
+  }
+
+  // Case 2: Mode::Specific (or 1-tool Mode::Required) prefill: <tool_call>\n<function=add_numbers>\n
+  // Prefill emits tool_call_starts ONCE; model continuation emits arguments + </tool_call> with
+  // matching ID and ZERO duplicate starts!
+  {
+    ait::host::Qwen4StreamParser sp(tok, /*prefilled_think_open=*/false, &tools_schema);
+    std::vector<int32_t> prefill;
+    prefill.push_back(ait::host::Qwen4Tokenizer::kToolCallOpen);
+    auto pfn = tok.tokenize_segment("\n<function=add_numbers>\n", false);
+    prefill.insert(prefill.end(), pfn.begin(), pfn.end());
+
+    int starts = 0;
+    int completions = 0;
+    std::string start_id;
+    ait::host::ParsedToolCall done_tc;
+
+    for (int32_t id : prefill) {
+      auto d = sp.push_token(id);
+      for (const auto& st : d.tool_call_starts) {
+        ++starts;
+        start_id = st.id;
+        CHECK(st.name == "add_numbers");
+      }
+      completions += static_cast<int>(d.tool_calls.size());
+    }
+    CHECK(starts == 1);
+    CHECK(completions == 0);
+
+    auto gen = tok.tokenize_segment(
+        "<parameter=a>\n12\n</parameter>\n<parameter=b>\n30\n</parameter>\n</function>\n", false);
+    gen.push_back(ait::host::Qwen4Tokenizer::kToolCallClose);
+    gen.push_back(ait::host::Qwen4Tokenizer::kImEnd);
+    for (int32_t id : gen) {
+      auto d = sp.push_token(id);
+      starts += static_cast<int>(d.tool_call_starts.size());
+      for (const auto& tc : d.tool_calls) {
+        ++completions;
+        done_tc = tc;
+      }
+    }
+    CHECK(starts == 1);
+    CHECK(completions == 1);
+    CHECK(done_tc.id == start_id);
+    CHECK(done_tc.name == "add_numbers");
+    ait::JsonValue parsed;
+    CHECK(ait::parse_json(done_tc.arguments_json, parsed, err));
+    CHECK(parsed.find("a")->as_int() == 12);
+    CHECK(parsed.find("b")->as_int() == 30);
+    CHECK(sp.all_tool_calls().size() == 1);
+  }
+
+  // Case 3: Mode::Specific with zero-arg tool finishing immediately on </function></tool_call>
+  {
+    ait::host::Qwen4StreamParser sp(tok, /*prefilled_think_open=*/false, &tools_schema);
+    std::vector<int32_t> prefill;
+    prefill.push_back(ait::host::Qwen4Tokenizer::kToolCallOpen);
+    auto pfn = tok.tokenize_segment("\n<function=get_time>\n", false);
+    prefill.insert(prefill.end(), pfn.begin(), pfn.end());
+    for (int32_t id : prefill) (void)sp.push_token(id);
+    auto gen = tok.tokenize_segment("</function>\n", false);
+    gen.push_back(ait::host::Qwen4Tokenizer::kToolCallClose);
+    for (int32_t id : gen) (void)sp.push_token(id);
+    CHECK(sp.all_tool_calls().size() == 1);
+    CHECK(sp.all_tool_calls()[0].name == "get_time");
+    CHECK(sp.all_tool_calls()[0].arguments_json == "{}");
+  }
+
+  std::cout << "[PASS] Forced tool_choice prefill Qwen4StreamParser (required/specific/zero-arg)\n";
+}
+
 }  // namespace
 
 int main() {
   test_utf8_truncate_safe();
   test_content_type_and_ssrf_edge_cases();
   test_bpe_non_quadratic_and_tool_reorder_and_stream_utf8();
+  test_forced_tool_prefill_stream_parser();
   std::cout << "[PASS] All server/web C++20 unit tests passed!\n";
   return 0;
 }
