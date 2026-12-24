@@ -670,7 +670,7 @@ Status vit_varlen_flash_attn_bf16(const TensorView& q_bf16,
               (static_cast<size_t>(actual_max_L) * (sizeof(float) + sizeof(__nv_bfloat16)) +
                2ULL * static_cast<size_t>(head_dim) * sizeof(__nv_bfloat16)) +
           1024ULL;
-      if (actual_max_L > 64 && workspace_bytes > 2ULL * act_kv_bytes + act_row_bytes * 16ULL) {
+      if (actual_max_L > 64 && workspace_bytes > 2ULL * act_kv_bytes + act_row_bytes * 4ULL) {
       const __nv_bfloat16* Q_base = q_bf16.as<__nv_bfloat16>();
       const __nv_bfloat16* K_base = k_bf16.as<__nv_bfloat16>();
       const __nv_bfloat16* V_base = v_bf16.as<__nv_bfloat16>();
