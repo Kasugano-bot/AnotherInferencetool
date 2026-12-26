@@ -3886,31 +3886,83 @@ void test_v2_comm_and_w8a16_tc() {
         std::exit(1);
       }
 
-      // Verify T=5 is 100% BIT-EXACT with 5x T=1 (guarantees K=0 == K=4 greedy parity!)
+      // Verify T=5 is 100% BIT-EXACT with 5x T=1 across wide-range multi-seed inputs + final_hc_mixer!
+      // Catches even a 1-ULP FP32 contraction/order drift (guarantees K=0 == K=4 greedy parity!).
       if (T == 5) {
-        DevBuf<uint16_t> s1_hc0(T * HCD, 0), s1_hc1(T * HCD, 1), s1_x0(T * H, 0), s1_x1(T * H, 1);
-        DevBuf<float> s1_inj0(T * HC, 0), s1_inj1(T * HC, 1);
-        s1_hc0.copy_from(hc_init); s1_hc1.copy_from(hc_init);
-        s1_inj0.copy_from(prev_inj); s1_inj1.copy_from(prev_inj);
-        for (int32_t t = 0; t < 5; ++t) {
-          auto vx0 = TensorView::make_contiguous(s1_x0.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 0);
-          auto vx1 = TensorView::make_contiguous(s1_x1.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 1);
-          auto vi0 = TensorView::make_contiguous(s1_inj0.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 0);
-          auto vi1 = TensorView::make_contiguous(s1_inj1.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 1);
+        auto check_bitexact_5_vs_1 = [&](const char* sublbl,
+                                         const HyperConnectionDesc& desc0,
+                                         const HyperConnectionDesc& desc1,
+                                         bool with_inj,
+                                         uint32_t seed_base,
+                                         float amp_scale) {
+          auto wp0 = rand_vec(5 * H, seed_base + 1, amp_scale);
+          auto wp1 = rand_vec(5 * H, seed_base + 2, amp_scale);
+          auto whc = rand_vec(5 * HCD, seed_base + 3, amp_scale * 1.5f);
+          auto winj = rand_vec(5 * HC, seed_base + 4, 1.5f);
+          // Inject realistic LLM channel outliers so BF16 rounding boundaries are heavily exercised
+          for (size_t i = 0; i < wp0.size(); i += 97) { wp0[i] *= 8.0f; wp1[i] *= -7.0f; }
+          for (size_t i = 0; i < whc.size(); i += 131) { whc[i] *= 9.0f; }
+          auto wp0_16 = to_bf16_vec(wp0), wp1_16 = to_bf16_vec(wp1), whc_16 = to_bf16_vec(whc);
+
+          DevBuf<uint16_t> dp0(5 * H, 0), dp1(5 * H, 1);
+          dp0.copy_from(wp0_16); dp1.copy_from(wp1_16);
+
+          // Batched T=5 run
+          DevBuf<uint16_t> b5_hc0(5 * HCD, 0), b5_hc1(5 * HCD, 1), b5_x0(5 * H, 0), b5_x1(5 * H, 1);
+          DevBuf<float> b5_inj0(5 * HC, 0), b5_inj1(5 * HC, 1);
+          b5_hc0.copy_from(whc_16); b5_hc1.copy_from(whc_16);
+          b5_inj0.copy_from(winj);  b5_inj1.copy_from(winj);
+          auto vb5_x0 = TensorView::make_contiguous(b5_x0.ptr, {5, H}, DType::BF16, MemorySpace::Device, 0);
+          auto vb5_x1 = TensorView::make_contiguous(b5_x1.ptr, {5, H}, DType::BF16, MemorySpace::Device, 1);
+          auto vb5_i0 = with_inj ? TensorView::make_contiguous(b5_inj0.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
+          auto vb5_i1 = with_inj ? TensorView::make_contiguous(b5_inj1.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
           CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-              0, fp0.ptr + t * H, s1_inj0.ptr + t * HC, s1_hc0.ptr + t * HCD, hc0, eps, vx0, vi0, 1,
+              0, dp0.ptr, b5_inj0.ptr, b5_hc0.ptr, desc0, eps, vb5_x0, vb5_i0, 5,
               ws0.ptr, ws0.count, s0.native_handle()));
           CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-              1, fp1.ptr + t * H, s1_inj1.ptr + t * HC, s1_hc1.ptr + t * HCD, hc1, eps, vx1, vi1, 1,
+              1, dp1.ptr, b5_inj1.ptr, b5_hc1.ptr, desc1, eps, vb5_x1, vb5_i1, 5,
               ws1.ptr, ws1.count, s1.native_handle()));
-        }
-        CHECK_OK(s0.synchronize());
-        CHECK_OK(s1.synchronize());
-        if (got_hc0 != s1_hc0.copy_to() || got_x0 != s1_x0.copy_to() || got_inj0 != s1_inj0.copy_to()) {
-          std::fprintf(stderr, "FATAL: Fused AR+HC-PreMix (%s) T=5 not BIT-EXACT with T=1!\n", mname);
-          std::exit(1);
-        }
-        std::printf("  [PARITY] Fused AR+HC-PreMix %-18s T=5 == 5x(T=1) BIT-EXACT PASS\n", mname);
+          CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+
+          // 5x T=1 runs
+          DevBuf<uint16_t> s1_hc0(5 * HCD, 0), s1_hc1(5 * HCD, 1), s1_x0(5 * H, 0), s1_x1(5 * H, 1);
+          DevBuf<float> s1_inj0(5 * HC, 0), s1_inj1(5 * HC, 1);
+          s1_hc0.copy_from(whc_16); s1_hc1.copy_from(whc_16);
+          s1_inj0.copy_from(winj);  s1_inj1.copy_from(winj);
+          for (int32_t t = 0; t < 5; ++t) {
+            auto vx0 = TensorView::make_contiguous(s1_x0.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 0);
+            auto vx1 = TensorView::make_contiguous(s1_x1.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 1);
+            auto vi0 = with_inj ? TensorView::make_contiguous(s1_inj0.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
+            auto vi1 = with_inj ? TensorView::make_contiguous(s1_inj1.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                0, dp0.ptr + t * H, s1_inj0.ptr + t * HC, s1_hc0.ptr + t * HCD, desc0, eps, vx0, vi0, 1,
+                ws0.ptr, ws0.count, s0.native_handle()));
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                1, dp1.ptr + t * H, s1_inj1.ptr + t * HC, s1_hc1.ptr + t * HCD, desc1, eps, vx1, vi1, 1,
+                ws1.ptr, ws1.count, s1.native_handle()));
+          }
+          CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+
+          auto r5_hc = b5_hc0.copy_to(), r1_hc = s1_hc0.copy_to();
+          auto r5_x  = b5_x0.copy_to(),  r1_x  = s1_x0.copy_to();
+          auto r5_i  = b5_inj0.copy_to(), r1_i = s1_inj0.copy_to();
+          if (r5_hc != r1_hc || r5_x != r1_x || (with_inj && r5_i != r1_i)) {
+            std::fprintf(stderr,
+                         "FATAL: Fused AR+HC-PreMix (%s %s seed=%u) T=5 not BIT-EXACT with 5x(T=1)! "
+                         "hc_eq=%d x_eq=%d inj_eq=%d\n",
+                         mname, sublbl, seed_base,
+                         int(r5_hc == r1_hc), int(r5_x == r1_x), int(!with_inj || r5_i == r1_i));
+            std::exit(1);
+          }
+        };
+
+        // Original seed + 4 wide-range outlier seeds + final_hc_mixer (empty d_next_inj_out)
+        check_bitexact_5_vs_1("std-s0", hc0, hc1, true, 12000 + mode * 100 + 5, 0.4f);
+        check_bitexact_5_vs_1("wide-s1", hc0, hc1, true, 14100 + mode * 100, 1.5f);
+        check_bitexact_5_vs_1("wide-s2", hc0, hc1, true, 14200 + mode * 100, 3.0f);
+        check_bitexact_5_vs_1("wide-s3", hc0, hc1, true, 14300 + mode * 100, 0.85f);
+        check_bitexact_5_vs_1("final-mix", fmx0, fmx1, false, 14400 + mode * 100, 2.5f);
+        std::printf("  [PARITY] Fused AR+HC-PreMix %-18s T=5 == 5x(T=1) 5x-seed + final_mix BIT-EXACT PASS\n", mname);
       }
 
       // Verify empty d_next_inj_out (final_hc_mixer) at T=1

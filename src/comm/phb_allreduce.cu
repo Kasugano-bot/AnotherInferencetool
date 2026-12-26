@@ -1966,32 +1966,48 @@ __global__ __launch_bounds__(256, 5) void allreduce_hc_inject_pre_mix_coop_w8_m1
       const uint4 wv = __ldg(&w_vec[sub_lane]);
       const int32_t grp = up_pch ? 0 : ((sub_lane << 4) / P.w_up_g);
       const float sc = comm_load_scale_f32(P.w_up_s, static_cast<int64_t>(gn) * up_ng + grp, P.w_up_s_dt);
-      const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
-
       float up_acc[kCapM];
       #pragma unroll
       for (int m = 0; m < kCapM; ++m) up_acc[m] = 0.0f;
 
-      #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const uint32_t u = wa[q];
-        float w0, w1, w2, w3;
-        if constexpr (kIsFp8) {
-          w0 = s_fp8_lut[u & 0xffu] * sc;
-          w1 = s_fp8_lut[(u >> 8) & 0xffu] * sc;
-          w2 = s_fp8_lut[(u >> 16) & 0xffu] * sc;
-          w3 = s_fp8_lut[u >> 24] * sc;
-        } else {
-          w0 = static_cast<float>(static_cast<int8_t>(u)) * sc;
-          w1 = static_cast<float>(static_cast<int8_t>(u >> 8)) * sc;
-          w2 = static_cast<float>(static_cast<int8_t>(u >> 16)) * sc;
-          w3 = static_cast<float>(static_cast<int8_t>(u >> 24)) * sc;
-        }
+      if constexpr (!kIsFp8) {
+        // Match ops_common.cu::w8a16_hc_up_mix_reduce_kernel instruction-for-instruction so
+        // T=1 (Fast Path 2) and T=2..5 (Fast Path 1 Coop) are 100% BIT-EXACT (K=0 == K=4)!
+        const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
         #pragma unroll
         for (int m = 0; m < kCapM; ++m) {
           if (m < T) {
-            const uint2 aq = reinterpret_cast<const uint2*>(&s_down[m][0])[4 * sub_lane + q];
-            up_acc[m] += comm_dot_bf16x4_f32(aq, w0, w1, w2, w3);
+            const uint4* a_vec = reinterpret_cast<const uint4*>(&s_down[m][0]);
+            uint4 av0 = a_vec[2 * sub_lane];
+            uint4 av1 = a_vec[2 * sub_lane + 1];
+            const __nv_bfloat162* ab0 = reinterpret_cast<const __nv_bfloat162*>(&av0);
+            const __nv_bfloat162* ab1 = reinterpret_cast<const __nv_bfloat162*>(&av1);
+            float loc = 0.0f;
+            #pragma unroll
+            for (int p = 0; p < 4; ++p) {
+              float2 fa0 = __bfloat1622float2(ab0[p]);
+              float2 fa1 = __bfloat1622float2(ab1[p]);
+              loc += fa0.x * float(wb[2 * p]) + fa0.y * float(wb[2 * p + 1]) +
+                     fa1.x * float(wb[8 + 2 * p]) + fa1.y * float(wb[8 + 2 * p + 1]);
+            }
+            up_acc[m] += loc * sc;
+          }
+        }
+      } else {
+        const uint32_t wa[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          const uint32_t u = wa[q];
+          const float w0 = s_fp8_lut[u & 0xffu] * sc;
+          const float w1 = s_fp8_lut[(u >> 8) & 0xffu] * sc;
+          const float w2 = s_fp8_lut[(u >> 16) & 0xffu] * sc;
+          const float w3 = s_fp8_lut[u >> 24] * sc;
+          #pragma unroll
+          for (int m = 0; m < kCapM; ++m) {
+            if (m < T) {
+              const uint2 aq = reinterpret_cast<const uint2*>(&s_down[m][0])[4 * sub_lane + q];
+              up_acc[m] += comm_dot_bf16x4_f32(aq, w0, w1, w2, w3);
+            }
           }
         }
       }
@@ -3581,10 +3597,12 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
                        : reinterpret_cast<const void*>(allreduce_hc_inject_pre_mix_coop_w8_m1_m5_kernel<false, 1>);
             launch_blocks = impl_->coop_blocks_w8_m1[r][fp8_idx];
           } else if (num_tokens <= 5) {
-            func = fp8_idx
-                       ? reinterpret_cast<const void*>(allreduce_hc_inject_pre_mix_coop_w8_m1_m5_kernel<true, 5>)
-                       : reinterpret_cast<const void*>(allreduce_hc_inject_pre_mix_coop_w8_m1_m5_kernel<false, 5>);
-            launch_blocks = impl_->coop_blocks_w8_m5[r][fp8_idx];
+            // For FP8 T<=5, Fast Path 2 dispatches quant_linear_bf16 (different reduction order),
+            // so route FP8 T<=5 through Fast Path 2 as well for 100% K=0 == K=4 bit-exactness!
+            if (fp8_idx == 0) {
+              func = reinterpret_cast<const void*>(allreduce_hc_inject_pre_mix_coop_w8_m1_m5_kernel<false, 5>);
+              launch_blocks = impl_->coop_blocks_w8_m5[r][0];
+            }
           } else {
             sk_div = 32;
             func = fp8_idx
@@ -3603,6 +3621,11 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
           const size_t slice_bytes = static_cast<size_t>(num_tokens) * 256ULL * sizeof(float);
           const int max_sk = (slice_bytes > 0) ? static_cast<int>(sk_avail / slice_bytes) : 0;
           launch_blocks = std::min<int>(launch_blocks, max_sk * sk_div);
+        }
+        // For W4A16 T<=5, require exact 56 CTAs (sk_cnt=14) matching internal::hc_w4a16_down_silu
+        // so T=1 (Fast Path 2) and T=2..5 (Coop) share identical Split-K reduction order (bit-exact K=0==K=4!).
+        if (both_w4 && num_tokens <= 5 && launch_blocks != 56) {
+          launch_blocks = 0;
         }
         if (launch_blocks >= ((sk_div > 0) ? sk_div : 4)) {
           void* args[] = {&P};
