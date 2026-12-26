@@ -122,7 +122,7 @@ class VisionStreamer {
   std::unique_ptr<Impl> impl_;
 };
 
-// Native Multi-Token Prediction (MTP) speculative draft & verify coordinator (K=0..4).
+// Native Multi-Token Prediction (MTP) speculative draft & verify coordinator (K=0..5 adaptive).
 class MtpScheduler {
  public:
   MtpScheduler();
@@ -133,6 +133,13 @@ class MtpScheduler {
   void record_acceptance(uint32_t proposed, uint32_t accepted);
   double acceptance_rate() const;
   double avg_accepted_tokens() const;
+
+  // Dynamic adaptive K selection for solo B=1 decode (K=2..5) and Batched MTP (B=2..4).
+  static uint32_t choose_adaptive_solo_k(uint32_t base_k,
+                                         uint32_t decode_steps,
+                                         double ema_acc,
+                                         bool allow_boost_k5);
+  static uint32_t choose_batched_k(uint32_t min_slot_k, int32_t batch_size);
 
  private:
   struct Impl;
