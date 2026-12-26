@@ -69,4 +69,25 @@ double MtpScheduler::avg_accepted_tokens() const {
          static_cast<double>(impl_->total_accepted) / static_cast<double>(impl_->total_rounds);
 }
 
+uint32_t MtpScheduler::choose_adaptive_solo_k(uint32_t base_k,
+                                              uint32_t decode_steps,
+                                              double ema_acc,
+                                              bool allow_boost_k5) {
+  if (base_k == 0U) return 0U;
+  uint32_t k = std::min<uint32_t>(base_k, 4U);
+  if (allow_boost_k5 && base_k >= 4U && decode_steps >= 6U && ema_acc >= 0.78) {
+    return 5U;
+  }
+  if (decode_steps >= 8U && ema_acc < 0.42) {
+    return std::min<uint32_t>(k, 2U);
+  }
+  return k;
+}
+
+uint32_t MtpScheduler::choose_batched_k(uint32_t min_slot_k, int32_t batch_size) {
+  if (min_slot_k == 0U || batch_size < 2 || batch_size > 4) return 0U;
+  if (batch_size == 2) return std::min<uint32_t>(min_slot_k, 3U);  // M <= 8
+  return std::min<uint32_t>(min_slot_k, 2U);                       // B=3 -> M<=9, B=4 -> M<=12
+}
+
 }  // namespace ait::runtime
