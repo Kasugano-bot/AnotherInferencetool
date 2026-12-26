@@ -84,6 +84,31 @@ class DualGpuComm {
                                    int32_t hc_count,
                                    void* cuda_stream);
 
+  // Fused PHB Spin-Wait AllReduce + 4-stream HC Inject + Next Sublayer HC Pre-Mix.
+  // Eliminates 79 kernel launches and 79 full d_hc [T, 4, 2048] HBM read/write round-trips per step.
+  // Equivalent to:
+  //   all_reduce_hc_inject_bf16(gpu_id, d_partial_in, d_prev_inj_weights, d_hc_stream_inout,
+  //                             num_tokens, next_hc.hidden_size, next_hc.hc_count, cuda_stream);
+  //   kernels::ops::hc_pre_mix_bf16(d_hc_stream_inout, next_hc, d_next_x_out, d_next_inj_out,
+  //                                 rms_eps, workspace, workspace_bytes, cuda_stream);
+  // - Updates d_hc_stream_inout [T, hc_count*hidden_size] BF16 in-place.
+  // - Safe when d_prev_inj_weights == d_next_inj_out.data (in-place d_inj reuse).
+  // - d_next_inj_out may be empty TensorView{} (e.g. final_hc_mixer / mtp_weights.hc_mixer).
+  // - Supports any num_tokens >= 1 (fast fused CUDA-Graph-capturable path for T <= 16 decode/MTP/batched-MTP,
+  //   clean fallback for prefill T > 16).
+  Status all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
+                                           const void* d_partial_in,
+                                           const void* d_prev_inj_weights,
+                                           void* d_hc_stream_inout,
+                                           const HyperConnectionDesc& next_hc,
+                                           float rms_eps,
+                                           TensorView d_next_x_out,
+                                           TensorView d_next_inj_out,
+                                           int32_t num_tokens,
+                                           void* workspace,
+                                           size_t workspace_bytes,
+                                           void* cuda_stream);
+
   // AllGather along dim-1 (used for TP=2 lm_head logits or TP=2 ViT patches).
   Status all_gather_bf16(int gpu_id,
                          const void* d_local_in,

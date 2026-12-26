@@ -391,6 +391,64 @@ void test_dual_gpu_comm() {
     std::printf("  [BENCH]  CUDA-Graph 80x Spin-Wait AllReduce (%zu KB): %.2f us/call (%.3f ms/token, PASS!)\n",
                 (elems * 2) / 1024, us, (us * 80.0) / 1000.0);
   }
+
+  // 1e. 10,000-Iteration Dual-GPU Ordering & Memory Consistency Stress Test (WB + st.release.sys!)
+  //     Alternates non-zero per-element payloads across both ping-pong mailbox slots at full CUDA-Graph speed.
+  {
+    const size_t elems = 2048;  // 4 KB (decode hot path)
+    DevBuf<uint16_t> d0(elems, 0), d1(elems, 1);
+
+    constexpr int kBatches = 1000;
+    constexpr int kOpsPerBatch = 10;  // 1000 * 10 = 10,000 AllReduces!
+    CudaGraph gb0, gb1;
+    CHECK_CUDA(cudaSetDevice(0));
+    CHECK_OK(gb0.begin_capture(s0));
+    for (int j = 0; j < kOpsPerBatch; ++j)
+      CHECK_OK(comm.all_reduce_sum_bf16(0, d0.ptr, elems, s0.native_handle()));
+    CHECK_OK(gb0.end_capture(s0));
+
+    CHECK_CUDA(cudaSetDevice(1));
+    CHECK_OK(gb1.begin_capture(s1));
+    for (int j = 0; j < kOpsPerBatch; ++j)
+      CHECK_OK(comm.all_reduce_sum_bf16(1, d1.ptr, elems, s1.native_handle()));
+    CHECK_OK(gb1.end_capture(s1));
+
+    // Seed with distinct powers-of-two / exact BF16 mantissa values so 10x doubling stays 100% exact!
+    // GPU0 starts with a_i, GPU1 starts with b_i -> after 1st AR both have (a_i+b_i), after 10 ARs
+    // both have 512 * (a_i + b_i) — EVERY SINGLE BIT of all 2048 elements must match on BOTH GPUs!
+    std::vector<uint16_t> h0(elems), h1(elems);
+    for (int batch = 0; batch < kBatches; ++batch) {
+      const float base0 = static_cast<float>((batch % 13) + 1) * 0.25f;
+      const float base1 = static_cast<float>(((batch * 7) % 11) + 1) * 0.25f;
+      for (size_t i = 0; i < elems; ++i) {
+        const float off = static_cast<float>((i + batch) & 7) * 0.125f;
+        h0[i] = f32_to_bf16_bits(base0 + off);
+        h1[i] = f32_to_bf16_bits(base1 - off);
+      }
+      d0.copy_from(h0);
+      d1.copy_from(h1);
+      CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(gb0.launch(s0));
+      CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(gb1.launch(s1));
+      CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+
+      // Verify exact result on both GPUs every 100 batches and on the last batch (and always spot-check)
+      if ((batch % 50) == 0 || batch == kBatches - 1) {
+        auto r0 = d0.copy_to();
+        auto r1 = d1.copy_to();
+        const uint16_t exp_bits = f32_to_bf16_bits(512.0f * (base0 + base1));
+        for (size_t i = 0; i < elems; ++i) {
+          if (r0[i] != exp_bits || r1[i] != exp_bits) {
+            std::fprintf(stderr,
+                         "FAIL: 10000-iter AllReduce ordering mismatch at batch=%d idx=%zu: "
+                         "r0=0x%04x r1=0x%04x exp=0x%04x\n",
+                         batch, i, r0[i], r1[i], exp_bits);
+            std::exit(1);
+          }
+        }
+      }
+    }
+    std::printf("  [STRESS] 10,000-iter Dual-GPU AllReduce Ordering (WB+release.sys, 0 bit errors): PASS\n");
+  }
   comm.shutdown();
 }
 
@@ -3463,7 +3521,7 @@ void test_decode_turbo_kernels() {
                            {}, {}, {}};
       DevBuf<uint16_t> da(static_cast<size_t>(16) * bs.K), dc(static_cast<size_t>(16) * bs.N);
       da.copy_from_zero();
-      for (int32_t M : {1, 4, 5, 8, 16}) {
+      for (int32_t M : {1, 4, 5, 6, 8, 12, 16}) {
         auto va = TensorView::make_contiguous(da.ptr, {M, bs.K}, DType::BF16);
         auto vc = TensorView::make_contiguous(dc.ptr, {M, bs.N}, DType::BF16);
         for (int i = 0; i < 8; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
@@ -3484,6 +3542,538 @@ void test_decode_turbo_kernels() {
   }
 }
 
+// ===========================================================================
+// TEST 10: Track B — Fused AllReduce + HC-4 Inject + HC-PreMix (W8A16, W4A16, BF16)
+//          + Turbocharged M=6..16 W8A16 TC Decode Parity, Bit-Exactness & Perf!
+// ===========================================================================
+void test_v2_comm_and_w8a16_tc() {
+  std::printf("\n=== TEST 10: Fused AllReduce+HC-PreMix (T=1..16) & M=6..16 W8A16 TC ===\n");
+
+  // -------------------------------------------------------------------------
+  // 10a. Turbocharged M=6..16 W8A16 TC Parity (ALL Qwen4 shapes, INT8 & FP8, bias & no-bias)
+  // -------------------------------------------------------------------------
+  {
+    CHECK_CUDA(cudaSetDevice(0));
+    CudaStream strm;
+    CHECK_OK(strm.create(0));
+    void* cs = strm.native_handle();
+    DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+
+    struct TcShape {
+      const char* name;
+      int32_t N;
+      int32_t K;
+      int32_t g;
+      bool has_bias;
+      int32_t iters;
+    };
+    const TcShape shapes[] = {
+        {"qsa_kv    [256x2048]   ", 256, 2048, 128, false, 200},
+        {"hc_down   [256x8192]   ", 256, 8192, 128, false, 150},
+        {"sh_gateup [512x2048]   ", 512, 2048, 128, false, 150},
+        {"idx_qk    [640x2048]   ", 640, 2048, 128, false, 150},
+        {"dn_out    [2048x2048]  ", 2048, 2048, 128, true, 120},
+        {"shared_dn [2048x256]   ", 2048, 256, 128, false, 200},
+        {"dn_in_qkv [4096x2048]  ", 4096, 2048, 128, false, 100},
+        {"qsa_q     [8192x2048]  ", 8192, 2048, 128, false, 60},
+    };
+    CudaEvent ev0, ev1;
+    CHECK_OK(ev0.create(0));
+    CHECK_OK(ev1.create(0));
+
+    for (const auto& sh : shapes) {
+      const int32_t N = sh.N, K = sh.K, g = sh.g;
+      const int32_t ng = K / g;
+      auto wf = rand_vec(static_cast<size_t>(N) * K, 10100 + N + K, 0.08f);
+      std::vector<int8_t> qi8(static_cast<size_t>(N) * K);
+      std::vector<uint16_t> sc(static_cast<size_t>(N) * ng);
+      std::vector<float> w_deq(static_cast<size_t>(N) * K);
+      for (int32_t n = 0; n < N; ++n) {
+        for (int32_t gr = 0; gr < ng; ++gr) {
+          float amax = 1e-6f;
+          for (int32_t i = 0; i < g; ++i) {
+            amax = std::max(amax, std::fabs(wf[static_cast<size_t>(n) * K + gr * g + i]));
+          }
+          uint16_t sf16 = f32_to_f16_bits(amax / 127.0f);
+          sc[static_cast<size_t>(n) * ng + gr] = sf16;
+          float s = f16_bits_to_f32(sf16);
+          for (int32_t i = 0; i < g; ++i) {
+            int32_t k = gr * g + i;
+            int q = std::clamp<int>(static_cast<int>(std::lrint(wf[static_cast<size_t>(n) * K + k] / s)),
+                                    -127, 127);
+            qi8[static_cast<size_t>(n) * K + k] = static_cast<int8_t>(q);
+            w_deq[static_cast<size_t>(n) * K + k] = static_cast<float>(q) * s;
+          }
+        }
+      }
+      auto bias_f = rand_vec(N, 10200 + N, 0.1f);
+      auto bias16 = to_bf16_vec(bias_f);
+      DevBuf<int8_t> dw(qi8.size());
+      DevBuf<uint16_t> dsc(sc.size()), dbias(N);
+      dw.copy_from(qi8);
+      dsc.copy_from(sc);
+      dbias.copy_from(bias16);
+
+      QuantLinearDesc desc{
+          QuantScheme::W8A16_G128,
+          K,
+          N,
+          g,
+          TensorView::make_contiguous(dw.ptr, {N, K}, DType::INT8),
+          TensorView::make_contiguous(dsc.ptr, {N, ng}, DType::FP16),
+          {},
+          {},
+          sh.has_bias ? TensorView::make_contiguous(dbias.ptr, {N}, DType::BF16) : TensorView{}};
+
+      for (int32_t M : {6, 8, 9, 12, 15, 16}) {
+        auto a16 = to_bf16_vec(rand_vec(static_cast<size_t>(M) * K, 10300 + M, 0.3f));
+        const int32_t check_n = std::min<int32_t>(N, 128);
+        std::vector<float> ref(static_cast<size_t>(M) * check_n, 0.0f);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < check_n; ++n) {
+            double acc = 0.0;
+            for (int32_t k = 0; k < K; ++k) {
+              acc += static_cast<double>(bf16_bits_to_f32(a16[static_cast<size_t>(m) * K + k])) *
+                     w_deq[static_cast<size_t>(n) * K + k];
+            }
+            if (sh.has_bias) acc += bf16_bits_to_f32(bias16[n]);
+            ref[static_cast<size_t>(m) * check_n + n] = static_cast<float>(acc);
+          }
+        }
+        DevBuf<uint16_t> da(a16.size()), dc(static_cast<size_t>(M) * N);
+        da.copy_from(a16);
+        auto va = TensorView::make_contiguous(da.ptr, {M, K}, DType::BF16);
+        auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
+        CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        auto got_all = from_bf16_vec(dc.copy_to());
+        std::vector<float> got_sub(static_cast<size_t>(M) * check_n);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t n = 0; n < check_n; ++n) {
+            got_sub[static_cast<size_t>(m) * check_n + n] = got_all[static_cast<size_t>(m) * N + n];
+          }
+        }
+        double c = cosine_sim(got_sub, ref);
+        if (c < 0.99995) {
+          std::fprintf(stderr, "FATAL: W8A16 TC %s M=%d cos=%.6f < 0.99995\n", sh.name, M, c);
+          std::exit(1);
+        }
+      }
+
+      // Bench M=8 and M=12 (Batched MTP hot spots!)
+      DevBuf<uint16_t> da(static_cast<size_t>(16) * K), dc(static_cast<size_t>(16) * N);
+      da.copy_from_zero();
+      double gbps8 = 0.0, gbps12 = 0.0, us8 = 0.0, us12 = 0.0;
+      for (int32_t M : {8, 12}) {
+        auto va = TensorView::make_contiguous(da.ptr, {M, K}, DType::BF16);
+        auto vc = TensorView::make_contiguous(dc.ptr, {M, N}, DType::BF16);
+        for (int i = 0; i < 8; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        CHECK_OK(ev0.record(strm));
+        for (int i = 0; i < sh.iters; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
+        CHECK_OK(ev1.record(strm));
+        CHECK_OK(ev1.synchronize());
+        double us = CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / sh.iters;
+        double bytes = static_cast<double>(N) * K + static_cast<double>(N) * ng * 2.0 +
+                       static_cast<double>(M) * (K + N) * 2.0;
+        double gbps = (bytes / 1e9) / (us / 1e6);
+        if (M == 8) { us8 = us; gbps8 = gbps; } else { us12 = us; gbps12 = gbps; }
+      }
+      std::printf("  [BENCH]  W8A16-TC %s M=8: %6.1f us (%5.1f GB/s) | M=12: %6.1f us (%5.1f GB/s) PASS\n",
+                  sh.name, us8, gbps8, us12, gbps12);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 10b. Dual-GPU Fused all_reduce_hc_inject_pre_mix_bf16 Parity, Bit-Exactness,
+  //      In-Place Aliasing, Final Mixer, CUDA Graph 80x Capture & Speedup Bench!
+  // -------------------------------------------------------------------------
+  int dev_count = 0;
+  CHECK_CUDA(cudaGetDeviceCount(&dev_count));
+  if (dev_count < 2) {
+    std::printf("  [SKIP] Dual-GPU fused AllReduce+HC-PreMix requires 2 GPUs\n");
+    return;
+  }
+
+  comm::DualGpuComm comm;
+  CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
+  CudaStream s0, s1;
+  CHECK_OK(s0.create(0));
+  CHECK_OK(s1.create(1));
+  DevBuf<uint8_t> ws0(32ULL * 1024 * 1024, 0), ws1(32ULL * 1024 * 1024, 1);
+
+  const int32_t H = 2048, HC = 4, HCD = 8192, LR = 256;
+  const float eps = 1e-6f;
+
+  // Build shared HC norm & block_inject weights on both GPUs
+  auto h_norm_w = to_bf16_vec(rand_vec(HCD, 11001, 0.2f));
+  auto h_inj_w = to_bf16_vec(rand_vec(HC * HCD, 11002, 0.05f));
+  auto h_wd_f = rand_vec(LR * HCD, 11003, 0.06f);
+  auto h_wu_f = rand_vec(HCD * LR, 11004, 0.06f);
+
+  DevBuf<uint16_t> d_nw0(HCD, 0), d_nw1(HCD, 1);
+  DevBuf<uint16_t> d_iw0(HC * HCD, 0), d_iw1(HC * HCD, 1);
+  d_nw0.copy_from(h_norm_w); d_nw1.copy_from(h_norm_w);
+  d_iw0.copy_from(h_inj_w);  d_iw1.copy_from(h_inj_w);
+
+  // Quantize W_down & W_up in BOTH W8A16-g128 AND Marlin W4A16-g64!
+  std::vector<int8_t> wd_i8(LR * HCD), wu_i8(HCD * LR);
+  std::vector<uint16_t> wd_s8(LR * (HCD / 128)), wu_s8(HCD * (LR / 128));
+  auto quant_i8 = [](const std::vector<float>& wf, int32_t N, int32_t K, int32_t g,
+                     std::vector<int8_t>& qout, std::vector<uint16_t>& sout) {
+    int32_t ng = K / g;
+    for (int32_t n = 0; n < N; ++n) {
+      for (int32_t gr = 0; gr < ng; ++gr) {
+        float amax = 1e-6f;
+        for (int32_t i = 0; i < g; ++i) amax = std::max(amax, std::fabs(wf[static_cast<size_t>(n) * K + gr * g + i]));
+        uint16_t sf16 = f32_to_f16_bits(amax / 127.0f);
+        sout[static_cast<size_t>(n) * ng + gr] = sf16;
+        float s = f16_bits_to_f32(sf16);
+        for (int32_t i = 0; i < g; ++i) {
+          int32_t k = gr * g + i;
+          qout[static_cast<size_t>(n) * K + k] = static_cast<int8_t>(
+              std::clamp<int>(static_cast<int>(std::lrint(wf[static_cast<size_t>(n) * K + k] / s)), -127, 127));
+        }
+      }
+    }
+  };
+  quant_i8(h_wd_f, LR, HCD, 128, wd_i8, wd_s8);
+  quant_i8(h_wu_f, HCD, LR, 128, wu_i8, wu_s8);
+
+  std::vector<uint32_t> wd_q4, wu_q4;
+  std::vector<uint16_t> wd_s4, wu_s4;
+  std::vector<float> wd_deq4, wu_deq4;
+  pack_marlin_w4_host(h_wd_f, LR, HCD, 64, wd_q4, wd_s4, wd_deq4);
+  pack_marlin_w4_host(h_wu_f, HCD, LR, 64, wu_q4, wu_s4, wu_deq4);
+
+  // Upload W8 & W4 weights to GPU 0 and GPU 1
+  DevBuf<int8_t> d_wd8_0(wd_i8.size(), 0), d_wd8_1(wd_i8.size(), 1);
+  DevBuf<uint16_t> d_wds8_0(wd_s8.size(), 0), d_wds8_1(wd_s8.size(), 1);
+  DevBuf<int8_t> d_wu8_0(wu_i8.size(), 0), d_wu8_1(wu_i8.size(), 1);
+  DevBuf<uint16_t> d_wus8_0(wu_s8.size(), 0), d_wus8_1(wu_s8.size(), 1);
+  d_wd8_0.copy_from(wd_i8); d_wd8_1.copy_from(wd_i8);
+  d_wds8_0.copy_from(wd_s8); d_wds8_1.copy_from(wd_s8);
+  d_wu8_0.copy_from(wu_i8); d_wu8_1.copy_from(wu_i8);
+  d_wus8_0.copy_from(wu_s8); d_wus8_1.copy_from(wu_s8);
+
+  DevBuf<uint32_t> d_wd4_0(wd_q4.size(), 0), d_wd4_1(wd_q4.size(), 1);
+  DevBuf<uint16_t> d_wds4_0(wd_s4.size(), 0), d_wds4_1(wd_s4.size(), 1);
+  DevBuf<uint32_t> d_wu4_0(wu_q4.size(), 0), d_wu4_1(wu_q4.size(), 1);
+  DevBuf<uint16_t> d_wus4_0(wu_s4.size(), 0), d_wus4_1(wu_s4.size(), 1);
+  d_wd4_0.copy_from(wd_q4); d_wd4_1.copy_from(wd_q4);
+  d_wds4_0.copy_from(wd_s4); d_wds4_1.copy_from(wd_s4);
+  d_wu4_0.copy_from(wu_q4); d_wu4_1.copy_from(wu_q4);
+  d_wus4_0.copy_from(wu_s4); d_wus4_1.copy_from(wu_s4);
+
+  auto make_hc_w8 = [&](int g, bool with_inj) {
+    const int8_t dev = static_cast<int8_t>(g);
+    HyperConnectionDesc hc;
+    hc.hc_count = HC; hc.hc_lowrank = LR; hc.hidden_size = H;
+    hc.hc_norm = TensorView::make_contiguous(g == 0 ? d_nw0.ptr : d_nw1.ptr, {HCD}, DType::BF16, MemorySpace::Device, dev);
+    hc.input_mix_down = QuantLinearDesc{
+        QuantScheme::W8A16_G128, HCD, LR, 128,
+        TensorView::make_contiguous(g == 0 ? d_wd8_0.ptr : d_wd8_1.ptr, {LR, HCD}, DType::INT8, MemorySpace::Device, dev),
+        TensorView::make_contiguous(g == 0 ? d_wds8_0.ptr : d_wds8_1.ptr, {LR, HCD / 128}, DType::FP16, MemorySpace::Device, dev),
+        {}, {}, {}};
+    hc.input_mix_up = QuantLinearDesc{
+        QuantScheme::W8A16_G128, LR, HCD, 128,
+        TensorView::make_contiguous(g == 0 ? d_wu8_0.ptr : d_wu8_1.ptr, {HCD, LR}, DType::INT8, MemorySpace::Device, dev),
+        TensorView::make_contiguous(g == 0 ? d_wus8_0.ptr : d_wus8_1.ptr, {HCD, LR / 128}, DType::FP16, MemorySpace::Device, dev),
+        {}, {}, {}};
+    if (with_inj) {
+      hc.block_inject_weight = TensorView::make_contiguous(
+          g == 0 ? d_iw0.ptr : d_iw1.ptr, {HC, HCD}, DType::BF16, MemorySpace::Device, dev);
+    }
+    return hc;
+  };
+  auto make_hc_w4 = [&](int g, bool with_inj) {
+    const int8_t dev = static_cast<int8_t>(g);
+    HyperConnectionDesc hc;
+    hc.hc_count = HC; hc.hc_lowrank = LR; hc.hidden_size = H;
+    hc.hc_norm = TensorView::make_contiguous(g == 0 ? d_nw0.ptr : d_nw1.ptr, {HCD}, DType::BF16, MemorySpace::Device, dev);
+    hc.input_mix_down = QuantLinearDesc{
+        QuantScheme::MarlinW4A16_G64, HCD, LR, 64,
+        TensorView::make_contiguous(g == 0 ? d_wd4_0.ptr : d_wd4_1.ptr, {HCD / 16, LR * 2}, DType::UINT32, MemorySpace::Device, dev),
+        TensorView::make_contiguous(g == 0 ? d_wds4_0.ptr : d_wds4_1.ptr, {HCD / 64, LR}, DType::FP16, MemorySpace::Device, dev),
+        {}, {}, {}};
+    hc.input_mix_up = QuantLinearDesc{
+        QuantScheme::MarlinW4A16_G64, LR, HCD, 64,
+        TensorView::make_contiguous(g == 0 ? d_wu4_0.ptr : d_wu4_1.ptr, {LR / 16, HCD * 2}, DType::UINT32, MemorySpace::Device, dev),
+        TensorView::make_contiguous(g == 0 ? d_wus4_0.ptr : d_wus4_1.ptr, {LR / 64, HCD}, DType::FP16, MemorySpace::Device, dev),
+        {}, {}, {}};
+    if (with_inj) {
+      hc.block_inject_weight = TensorView::make_contiguous(
+          g == 0 ? d_iw0.ptr : d_iw1.ptr, {HC, HCD}, DType::BF16, MemorySpace::Device, dev);
+    }
+    return hc;
+  };
+
+  for (int mode = 0; mode < 2; ++mode) {
+    const char* mname = (mode == 0) ? "W8A16-g128" : "W4A16-g64";
+    auto hc0 = (mode == 0) ? make_hc_w8(0, true) : make_hc_w4(0, true);
+    auto hc1 = (mode == 0) ? make_hc_w8(1, true) : make_hc_w4(1, true);
+    auto fmx0 = (mode == 0) ? make_hc_w8(0, false) : make_hc_w4(0, false);
+    auto fmx1 = (mode == 0) ? make_hc_w8(1, false) : make_hc_w4(1, false);
+
+    for (int32_t T : {1, 5, 8, 12, 16}) {
+      auto p0_16 = to_bf16_vec(rand_vec(T * H, 12000 + mode * 100 + T, 0.3f));
+      auto p1_16 = to_bf16_vec(rand_vec(T * H, 12100 + mode * 100 + T, 0.3f));
+      auto hc_init = to_bf16_vec(rand_vec(T * HCD, 12200 + mode * 100 + T, 0.4f));
+      auto prev_inj = rand_vec(T * HC, 12300 + mode * 100 + T, 0.8f);
+
+      // Reference: unfused all_reduce_hc_inject_bf16 + hc_pre_mix_bf16
+      DevBuf<uint16_t> rp0(T * H, 0), rp1(T * H, 1), rhc0(T * HCD, 0), rhc1(T * HCD, 1);
+      DevBuf<uint16_t> rx0(T * H, 0), rx1(T * H, 1);
+      DevBuf<float> rinj0(T * HC, 0), rinj1(T * HC, 1);
+      rp0.copy_from(p0_16); rp1.copy_from(p1_16);
+      rhc0.copy_from(hc_init); rhc1.copy_from(hc_init);
+      rinj0.copy_from(prev_inj); rinj1.copy_from(prev_inj);
+
+      CHECK_OK(comm.all_reduce_hc_inject_bf16(0, rp0.ptr, rinj0.ptr, rhc0.ptr, T, H, HC, s0.native_handle()));
+      CHECK_OK(comm.all_reduce_hc_inject_bf16(1, rp1.ptr, rinj1.ptr, rhc1.ptr, T, H, HC, s1.native_handle()));
+      auto vrhc0 = TensorView::make_contiguous(rhc0.ptr, {T, HCD}, DType::BF16, MemorySpace::Device, 0);
+      auto vrhc1 = TensorView::make_contiguous(rhc1.ptr, {T, HCD}, DType::BF16, MemorySpace::Device, 1);
+      auto vrx0 = TensorView::make_contiguous(rx0.ptr, {T, H}, DType::BF16, MemorySpace::Device, 0);
+      auto vrx1 = TensorView::make_contiguous(rx1.ptr, {T, H}, DType::BF16, MemorySpace::Device, 1);
+      auto vrinj0 = TensorView::make_contiguous(rinj0.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 0);
+      auto vrinj1 = TensorView::make_contiguous(rinj1.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 1);
+      CHECK_CUDA(cudaSetDevice(0));
+      CHECK_OK(kernels::ops::hc_pre_mix_bf16(vrhc0, hc0, vrx0, vrinj0, eps, ws0.ptr, ws0.count, s0.native_handle()));
+      CHECK_CUDA(cudaSetDevice(1));
+      CHECK_OK(kernels::ops::hc_pre_mix_bf16(vrhc1, hc1, vrx1, vrinj1, eps, ws1.ptr, ws1.count, s1.native_handle()));
+      CHECK_OK(s0.synchronize());
+      CHECK_OK(s1.synchronize());
+
+      // Fused (WITH IN-PLACE prev_inj == next_inj ALIASING!)
+      DevBuf<uint16_t> fp0(T * H, 0), fp1(T * H, 1), fhc0(T * HCD, 0), fhc1(T * HCD, 1);
+      DevBuf<uint16_t> fx0(T * H, 0), fx1(T * H, 1);
+      DevBuf<float> finj0(T * HC, 0), finj1(T * HC, 1);
+      fp0.copy_from(p0_16); fp1.copy_from(p1_16);
+      fhc0.copy_from(hc_init); fhc1.copy_from(hc_init);
+      finj0.copy_from(prev_inj); finj1.copy_from(prev_inj);
+
+      auto vfx0 = TensorView::make_contiguous(fx0.ptr, {T, H}, DType::BF16, MemorySpace::Device, 0);
+      auto vfx1 = TensorView::make_contiguous(fx1.ptr, {T, H}, DType::BF16, MemorySpace::Device, 1);
+      auto vfinj0 = TensorView::make_contiguous(finj0.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 0);
+      auto vfinj1 = TensorView::make_contiguous(finj1.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 1);
+      CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+          0, fp0.ptr, finj0.ptr, fhc0.ptr, hc0, eps, vfx0, vfinj0, T, ws0.ptr, ws0.count, s0.native_handle()));
+      CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+          1, fp1.ptr, finj1.ptr, fhc1.ptr, hc1, eps, vfx1, vfinj1, T, ws1.ptr, ws1.count, s1.native_handle()));
+      CHECK_OK(s0.synchronize());
+      CHECK_OK(s1.synchronize());
+
+      auto got_hc0 = fhc0.copy_to(), got_hc1 = fhc1.copy_to();
+      auto got_x0 = fx0.copy_to(), got_x1 = fx1.copy_to();
+      auto got_inj0 = finj0.copy_to(), got_inj1 = finj1.copy_to();
+
+      // Verify 100% BIT-EXACT GPU0 == GPU1 symmetry!
+      if (got_hc0 != got_hc1 || got_x0 != got_x1 || got_inj0 != got_inj1) {
+        std::fprintf(stderr, "FATAL: Fused AR+HC-PreMix (%s, T=%d) GPU0 != GPU1!\n", mname, T);
+        std::exit(1);
+      }
+
+      char lbl[96];
+      std::snprintf(lbl, sizeof(lbl), "Fused AR+HC-PreMix %s T=%2d (hc/x/inj)", mname, T);
+      double c_hc = cosine_sim(from_bf16_vec(got_hc0), from_bf16_vec(rhc0.copy_to()));
+      double c_x = cosine_sim(from_bf16_vec(got_x0), from_bf16_vec(rx0.copy_to()));
+      double c_inj = cosine_sim(got_inj0, rinj0.copy_to());
+      std::printf("  [PARITY] %-44s hc=%.6f x=%.6f inj=%.6f %s\n",
+                  lbl, c_hc, c_x, c_inj,
+                  (c_hc >= 0.99999 && c_x >= 0.99995 && c_inj >= 0.99999) ? "PASS" : "FAIL");
+      if (c_hc < 0.99999 || c_x < 0.99995 || c_inj < 0.99999) {
+        std::fprintf(stderr, "FATAL: Fused AR+HC-PreMix parity failed!\n");
+        std::exit(1);
+      }
+
+      // Verify T=5 is 100% BIT-EXACT with 5x T=1 across wide-range multi-seed inputs + final_hc_mixer!
+      // Catches even a 1-ULP FP32 contraction/order drift (guarantees K=0 == K=4 greedy parity!).
+      if (T == 5) {
+        auto check_bitexact_5_vs_1 = [&](const char* sublbl,
+                                         const HyperConnectionDesc& desc0,
+                                         const HyperConnectionDesc& desc1,
+                                         bool with_inj,
+                                         uint32_t seed_base,
+                                         float amp_scale) {
+          auto wp0 = rand_vec(5 * H, seed_base + 1, amp_scale);
+          auto wp1 = rand_vec(5 * H, seed_base + 2, amp_scale);
+          auto whc = rand_vec(5 * HCD, seed_base + 3, amp_scale * 1.5f);
+          auto winj = rand_vec(5 * HC, seed_base + 4, 1.5f);
+          // Inject realistic LLM channel outliers so BF16 rounding boundaries are heavily exercised
+          for (size_t i = 0; i < wp0.size(); i += 97) { wp0[i] *= 8.0f; wp1[i] *= -7.0f; }
+          for (size_t i = 0; i < whc.size(); i += 131) { whc[i] *= 9.0f; }
+          auto wp0_16 = to_bf16_vec(wp0), wp1_16 = to_bf16_vec(wp1), whc_16 = to_bf16_vec(whc);
+
+          DevBuf<uint16_t> dp0(5 * H, 0), dp1(5 * H, 1);
+          dp0.copy_from(wp0_16); dp1.copy_from(wp1_16);
+
+          // Batched T=5 run
+          DevBuf<uint16_t> b5_hc0(5 * HCD, 0), b5_hc1(5 * HCD, 1), b5_x0(5 * H, 0), b5_x1(5 * H, 1);
+          DevBuf<float> b5_inj0(5 * HC, 0), b5_inj1(5 * HC, 1);
+          b5_hc0.copy_from(whc_16); b5_hc1.copy_from(whc_16);
+          b5_inj0.copy_from(winj);  b5_inj1.copy_from(winj);
+          auto vb5_x0 = TensorView::make_contiguous(b5_x0.ptr, {5, H}, DType::BF16, MemorySpace::Device, 0);
+          auto vb5_x1 = TensorView::make_contiguous(b5_x1.ptr, {5, H}, DType::BF16, MemorySpace::Device, 1);
+          auto vb5_i0 = with_inj ? TensorView::make_contiguous(b5_inj0.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
+          auto vb5_i1 = with_inj ? TensorView::make_contiguous(b5_inj1.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
+          CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+              0, dp0.ptr, b5_inj0.ptr, b5_hc0.ptr, desc0, eps, vb5_x0, vb5_i0, 5,
+              ws0.ptr, ws0.count, s0.native_handle()));
+          CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+              1, dp1.ptr, b5_inj1.ptr, b5_hc1.ptr, desc1, eps, vb5_x1, vb5_i1, 5,
+              ws1.ptr, ws1.count, s1.native_handle()));
+          CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+
+          // 5x T=1 runs
+          DevBuf<uint16_t> s1_hc0(5 * HCD, 0), s1_hc1(5 * HCD, 1), s1_x0(5 * H, 0), s1_x1(5 * H, 1);
+          DevBuf<float> s1_inj0(5 * HC, 0), s1_inj1(5 * HC, 1);
+          s1_hc0.copy_from(whc_16); s1_hc1.copy_from(whc_16);
+          s1_inj0.copy_from(winj);  s1_inj1.copy_from(winj);
+          for (int32_t t = 0; t < 5; ++t) {
+            auto vx0 = TensorView::make_contiguous(s1_x0.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 0);
+            auto vx1 = TensorView::make_contiguous(s1_x1.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 1);
+            auto vi0 = with_inj ? TensorView::make_contiguous(s1_inj0.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
+            auto vi1 = with_inj ? TensorView::make_contiguous(s1_inj1.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                0, dp0.ptr + t * H, s1_inj0.ptr + t * HC, s1_hc0.ptr + t * HCD, desc0, eps, vx0, vi0, 1,
+                ws0.ptr, ws0.count, s0.native_handle()));
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                1, dp1.ptr + t * H, s1_inj1.ptr + t * HC, s1_hc1.ptr + t * HCD, desc1, eps, vx1, vi1, 1,
+                ws1.ptr, ws1.count, s1.native_handle()));
+          }
+          CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+
+          auto r5_hc = b5_hc0.copy_to(), r1_hc = s1_hc0.copy_to();
+          auto r5_x  = b5_x0.copy_to(),  r1_x  = s1_x0.copy_to();
+          auto r5_i  = b5_inj0.copy_to(), r1_i = s1_inj0.copy_to();
+          if (r5_hc != r1_hc || r5_x != r1_x || (with_inj && r5_i != r1_i)) {
+            std::fprintf(stderr,
+                         "FATAL: Fused AR+HC-PreMix (%s %s seed=%u) T=5 not BIT-EXACT with 5x(T=1)! "
+                         "hc_eq=%d x_eq=%d inj_eq=%d\n",
+                         mname, sublbl, seed_base,
+                         int(r5_hc == r1_hc), int(r5_x == r1_x), int(!with_inj || r5_i == r1_i));
+            std::exit(1);
+          }
+        };
+
+        // Original seed + 4 wide-range outlier seeds + final_hc_mixer (empty d_next_inj_out)
+        check_bitexact_5_vs_1("std-s0", hc0, hc1, true, 12000 + mode * 100 + 5, 0.4f);
+        check_bitexact_5_vs_1("wide-s1", hc0, hc1, true, 14100 + mode * 100, 1.5f);
+        check_bitexact_5_vs_1("wide-s2", hc0, hc1, true, 14200 + mode * 100, 3.0f);
+        check_bitexact_5_vs_1("wide-s3", hc0, hc1, true, 14300 + mode * 100, 0.85f);
+        check_bitexact_5_vs_1("final-mix", fmx0, fmx1, false, 14400 + mode * 100, 2.5f);
+        std::printf("  [PARITY] Fused AR+HC-PreMix %-18s T=5 == 5x(T=1) 5x-seed + final_mix BIT-EXACT PASS\n", mname);
+      }
+
+      // Verify empty d_next_inj_out (final_hc_mixer) at T=1
+      if (T == 1) {
+        fhc0.copy_from(hc_init); fhc1.copy_from(hc_init);
+        finj0.copy_from(prev_inj); finj1.copy_from(prev_inj);
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            0, fp0.ptr, finj0.ptr, fhc0.ptr, fmx0, eps, vfx0, TensorView{}, 1,
+            ws0.ptr, ws0.count, s0.native_handle()));
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            1, fp1.ptr, finj1.ptr, fhc1.ptr, fmx1, eps, vfx1, TensorView{}, 1,
+            ws1.ptr, ws1.count, s1.native_handle()));
+        CHECK_OK(s0.synchronize());
+        CHECK_OK(s1.synchronize());
+        double cf = cosine_sim(from_bf16_vec(fx0.copy_to()), from_bf16_vec(rx0.copy_to()));
+        if (cf < 0.99995) {
+          std::fprintf(stderr, "FATAL: Fused AR+HC-FinalMix (%s) cos=%.6f!\n", mname, cf);
+          std::exit(1);
+        }
+      }
+    }
+
+    // CUDA Graph 80x Capture + Replay Benchmark: Fused vs Unfused across T = {1, 5, 8, 12, 16}!
+    for (int32_t T : {1, 5, 8, 12, 16}) {
+      DevBuf<uint16_t> bp0(T * H, 0), bp1(T * H, 1), bhc0(T * HCD, 0), bhc1(T * HCD, 1);
+      DevBuf<uint16_t> bx0(T * H, 0), bx1(T * H, 1);
+      DevBuf<float> binj0(T * HC, 0), binj1(T * HC, 1);
+      bp0.copy_from_zero(); bp1.copy_from_zero();
+      bhc0.copy_from_zero(); bhc1.copy_from_zero();
+      binj0.copy_from_zero(); binj1.copy_from_zero();
+      auto vbhc0 = TensorView::make_contiguous(bhc0.ptr, {T, HCD}, DType::BF16, MemorySpace::Device, 0);
+      auto vbhc1 = TensorView::make_contiguous(bhc1.ptr, {T, HCD}, DType::BF16, MemorySpace::Device, 1);
+      auto vbx0 = TensorView::make_contiguous(bx0.ptr, {T, H}, DType::BF16, MemorySpace::Device, 0);
+      auto vbx1 = TensorView::make_contiguous(bx1.ptr, {T, H}, DType::BF16, MemorySpace::Device, 1);
+      auto vbinj0 = TensorView::make_contiguous(binj0.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 0);
+      auto vbinj1 = TensorView::make_contiguous(binj1.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 1);
+
+      constexpr int kOps = 79;
+      constexpr int kBench = 20;
+
+      // Capture Unfused 79x
+      CudaGraph ug0, ug1;
+      CHECK_CUDA(cudaSetDevice(0));
+      CHECK_OK(ug0.begin_capture(s0));
+      for (int i = 0; i < kOps; ++i) {
+        CHECK_OK(comm.all_reduce_hc_inject_bf16(0, bp0.ptr, binj0.ptr, bhc0.ptr, T, H, HC, s0.native_handle()));
+        CHECK_OK(kernels::ops::hc_pre_mix_bf16(vbhc0, hc0, vbx0, vbinj0, eps, ws0.ptr, ws0.count, s0.native_handle()));
+      }
+      CHECK_OK(ug0.end_capture(s0));
+
+      CHECK_CUDA(cudaSetDevice(1));
+      CHECK_OK(ug1.begin_capture(s1));
+      for (int i = 0; i < kOps; ++i) {
+        CHECK_OK(comm.all_reduce_hc_inject_bf16(1, bp1.ptr, binj1.ptr, bhc1.ptr, T, H, HC, s1.native_handle()));
+        CHECK_OK(kernels::ops::hc_pre_mix_bf16(vbhc1, hc1, vbx1, vbinj1, eps, ws1.ptr, ws1.count, s1.native_handle()));
+      }
+      CHECK_OK(ug1.end_capture(s1));
+
+      for (int i = 0; i < 4; ++i) {
+        CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(ug0.launch(s0));
+        CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(ug1.launch(s1));
+      }
+      CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+      auto ut0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kBench; ++i) {
+        CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(ug0.launch(s0));
+        CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(ug1.launch(s1));
+      }
+      CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+      auto ut1 = std::chrono::steady_clock::now();
+      double unfused_ms = std::chrono::duration<double, std::milli>(ut1 - ut0).count() / kBench;
+
+      // Capture Fused 79x
+      CudaGraph fg0, fg1;
+      CHECK_CUDA(cudaSetDevice(0));
+      CHECK_OK(fg0.begin_capture(s0));
+      for (int i = 0; i < kOps; ++i) {
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            0, bp0.ptr, binj0.ptr, bhc0.ptr, hc0, eps, vbx0, vbinj0, T, ws0.ptr, ws0.count, s0.native_handle()));
+      }
+      CHECK_OK(fg0.end_capture(s0));
+
+      CHECK_CUDA(cudaSetDevice(1));
+      CHECK_OK(fg1.begin_capture(s1));
+      for (int i = 0; i < kOps; ++i) {
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            1, bp1.ptr, binj1.ptr, bhc1.ptr, hc1, eps, vbx1, vbinj1, T, ws1.ptr, ws1.count, s1.native_handle()));
+      }
+      CHECK_OK(fg1.end_capture(s1));
+
+      for (int i = 0; i < 4; ++i) {
+        CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(fg0.launch(s0));
+        CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(fg1.launch(s1));
+      }
+      CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+      auto ft0 = std::chrono::steady_clock::now();
+      for (int i = 0; i < kBench; ++i) {
+        CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(fg0.launch(s0));
+        CHECK_CUDA(cudaSetDevice(1)); CHECK_OK(fg1.launch(s1));
+      }
+      CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+      auto ft1 = std::chrono::steady_clock::now();
+      double fused_ms = std::chrono::duration<double, std::milli>(ft1 - ft0).count() / kBench;
+
+      std::printf("  [BENCH]  79x AR+HC-PreMix (%s, T=%2d): unfused=%.3f ms -> fused=%.3f ms (%.2fx, save=%.3f ms/step)\n",
+                  mname, T, unfused_ms, fused_ms, unfused_ms / std::max(fused_ms, 1e-6), unfused_ms - fused_ms);
+    }
+  }
+  comm.shutdown();
+}
+
 }  // namespace
 
 int main() {
@@ -3496,6 +4086,7 @@ int main() {
   test_perf_and_graph_regressions();
   test_continuous_batching_b1_b4();
   test_decode_turbo_kernels();
+  test_v2_comm_and_w8a16_tc();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");
   return 0;
 }

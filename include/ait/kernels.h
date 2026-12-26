@@ -527,6 +527,15 @@ struct QsaLayerCacheView {
   // pool), qsa_indexer_compress_k_bf16 and qsa_indexer_topk translate `logical_blk -> indexer_block_table[logical_blk]`.
   TensorView indexer_block_table;  // optional int32 [max_blocks]
 
+  // Optional GPU-accessible UVA pointers to Tier-1 Pinned Cold RAM archive (indexed by phys_blk).
+  // When a selected block has block_table[logical_blk] < 0, QSA attention kernels read directly
+  // from cold_*_uva_ptr[phys_blk] over PCIe 4.0 UVA with ZERO host sync & ZERO hot-pool thrashing!
+  const void* cold_k_uva_ptr = nullptr;
+  const void* cold_v_uva_ptr = nullptr;
+  const void* cold_k_scales_uva_ptr = nullptr;
+  const void* cold_v_scales_uva_ptr = nullptr;
+  int32_t cold_max_phys_blocks = 0;
+
   // Optional device-side dynamic position pointers for CUDA Graph capture (Decode/MTP M <= 8).
   // When nullptr, kernels fall back to host `start_pos` and `cache.seq_len` (100% backwards compatible).
   const int32_t* d_start_pos = nullptr;  // device int32[1]: dynamic start_pos for compress_k & kv_append
