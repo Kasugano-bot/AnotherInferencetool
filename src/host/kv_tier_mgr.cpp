@@ -14,9 +14,57 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+#include <cuda_runtime.h>
+#endif
+
 namespace ait::host {
 
 namespace {
+
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+const void* resolve_uva_device_ptr_for_gpu(int device_id, const void* host_ptr) {
+  if (!host_ptr || device_id < 0) return nullptr;
+  int dev_count = 0;
+  if (cudaGetDeviceCount(&dev_count) != cudaSuccess || device_id >= dev_count) {
+    cudaGetLastError();
+    return nullptr;
+  }
+  int prev_dev = 0;
+  const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+  if (!had_prev) cudaGetLastError();
+  if (cudaSetDevice(device_id) != cudaSuccess) {
+    cudaGetLastError();
+    if (had_prev) cudaSetDevice(prev_dev);
+    return nullptr;
+  }
+  int can_map = 0;
+  int unified_addr = 0;
+  cudaDeviceGetAttribute(&can_map, cudaDevAttrCanMapHostMemory, device_id);
+  cudaDeviceGetAttribute(&unified_addr, cudaDevAttrUnifiedAddressing, device_id);
+  const void* out_ptr = nullptr;
+  if (can_map && unified_addr) {
+    cudaPointerAttributes attr{};
+    if (cudaPointerGetAttributes(&attr, host_ptr) == cudaSuccess &&
+        attr.type == cudaMemoryTypeHost && attr.devicePointer != nullptr) {
+      out_ptr = attr.devicePointer;
+    } else {
+      cudaGetLastError();
+      void* dp = nullptr;
+      if (cudaHostGetDevicePointer(&dp, const_cast<void*>(host_ptr), 0) == cudaSuccess &&
+          dp != nullptr) {
+        out_ptr = dp;
+      } else {
+        cudaGetLastError();
+      }
+    }
+  }
+  if (had_prev && prev_dev != device_id) {
+    cudaSetDevice(prev_dev);
+  }
+  return out_ptr;
+}
+#endif
 
 // O(1) array-backed LRU table over a fixed number of GPU hot pool slots.
 // Zero dynamic allocations on the hot decode path.
@@ -301,6 +349,10 @@ struct KvTierState {
     std::vector<int32_t> phys_owner_slot;      // [max_blocks] -> owning slot_id (or -1)
     std::vector<int32_t> phys_owner_logical;   // [max_blocks] -> owning logical_blk (or -1)
     std::atomic<uint64_t> evictions_this_seq{0};
+    KvColdUvaView cold_uva_view{};
+    void* archive_done_event = nullptr;  // cudaEvent_t (cudaEventDisableTiming) on rt_cfg.gpu_ids[gpu_idx]
+    int archive_event_dev_id = -1;
+    std::atomic<bool> archive_event_recorded{false};
 
     ColdLayerPtrs cold_ptrs() const {
       return ColdLayerPtrs{
@@ -423,6 +475,110 @@ struct KvTierState {
 
     cold_ram_allocated.fetch_add(2ULL * tensor_bytes + 2ULL * scale_bytes + bt_bytes,
                                  std::memory_order_relaxed);
+
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+    const int dev_id = rt_cfg.gpu_ids[static_cast<size_t>(gpu_idx)];
+    const void* k_uva = resolve_uva_device_ptr_for_gpu(dev_id, st.cold_k.host_ptr);
+    const void* v_uva = resolve_uva_device_ptr_for_gpu(dev_id, st.cold_v.host_ptr);
+    const void* ks_uva = (scale_bytes > 0)
+                             ? resolve_uva_device_ptr_for_gpu(dev_id, st.cold_k_scales.host_ptr)
+                             : nullptr;
+    const void* vs_uva = (scale_bytes > 0)
+                             ? resolve_uva_device_ptr_for_gpu(dev_id, st.cold_v_scales.host_ptr)
+                             : nullptr;
+    const bool scales_ok = (scale_bytes == 0) || (ks_uva != nullptr && vs_uva != nullptr);
+    if (k_uva != nullptr && v_uva != nullptr && scales_ok) {
+      st.cold_uva_view.k_uva_ptr = k_uva;
+      st.cold_uva_view.v_uva_ptr = v_uva;
+      st.cold_uva_view.k_scales_uva_ptr = ks_uva;
+      st.cold_uva_view.v_scales_uva_ptr = vs_uva;
+      st.cold_uva_view.max_phys_blocks = max_blocks;
+    } else {
+      st.cold_uva_view = {};
+    }
+
+    if (st.archive_done_event == nullptr) {
+      int dev_count = 0;
+      if (cudaGetDeviceCount(&dev_count) == cudaSuccess && dev_id >= 0 && dev_id < dev_count) {
+        int prev_dev = 0;
+        const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (!had_prev) cudaGetLastError();
+        if (cudaSetDevice(dev_id) == cudaSuccess) {
+          cudaEvent_t ev = nullptr;
+          if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess) {
+            st.archive_done_event = reinterpret_cast<void*>(ev);
+            st.archive_event_dev_id = dev_id;
+          } else {
+            cudaGetLastError();
+          }
+          if (had_prev && prev_dev != dev_id) {
+            cudaSetDevice(prev_dev);
+          }
+        } else {
+          cudaGetLastError();
+        }
+      } else {
+        cudaGetLastError();
+      }
+    }
+#endif
+    return Status::ok();
+  }
+
+  Status record_archive_event(PerLayerState& layer, void* copy_stream) const {
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+    if (layer.archive_done_event == nullptr) return Status::ok();
+    int prev_dev = 0;
+    bool switched = false;
+    if (copy_stream == nullptr && layer.archive_event_dev_id >= 0) {
+      if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != layer.archive_event_dev_id) {
+        if (cudaSetDevice(layer.archive_event_dev_id) == cudaSuccess) {
+          switched = true;
+        }
+      }
+    }
+    cudaError_t err = cudaEventRecord(reinterpret_cast<cudaEvent_t>(layer.archive_done_event),
+                                      reinterpret_cast<cudaStream_t>(copy_stream));
+    if (switched) cudaSetDevice(prev_dev);
+    if (err != cudaSuccess) {
+      return Status::error(std::string("KvTierManager archive cudaEventRecord failed: ") +
+                           cudaGetErrorString(err));
+    }
+    layer.archive_event_recorded.store(true, std::memory_order_release);
+#else
+    (void)layer;
+    (void)copy_stream;
+#endif
+    return Status::ok();
+  }
+
+  Status wait_archive_event(const PerLayerState& layer, void* compute_stream) const {
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+    if (layer.archive_done_event == nullptr ||
+        !layer.archive_event_recorded.load(std::memory_order_acquire)) {
+      return Status::ok();
+    }
+    int prev_dev = 0;
+    bool switched = false;
+    if (compute_stream == nullptr && layer.archive_event_dev_id >= 0) {
+      if (cudaGetDevice(&prev_dev) == cudaSuccess && prev_dev != layer.archive_event_dev_id) {
+        if (cudaSetDevice(layer.archive_event_dev_id) == cudaSuccess) {
+          switched = true;
+        }
+      }
+    }
+    cudaError_t err =
+        cudaStreamWaitEvent(reinterpret_cast<cudaStream_t>(compute_stream),
+                            reinterpret_cast<cudaEvent_t>(layer.archive_done_event), 0);
+    if (switched) cudaSetDevice(prev_dev);
+    if (err != cudaSuccess) {
+      return Status::error(std::string("KvTierManager archive cudaStreamWaitEvent failed: ") +
+                           cudaGetErrorString(err));
+    }
+#else
+    (void)layer;
+    (void)compute_stream;
+#endif
     return Status::ok();
   }
 
@@ -549,6 +705,25 @@ void KvTierManager::shutdown() {
     g_kv_reg.erase(this);
   }
   if (!impl_) return;
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+  {
+    int prev_dev = 0;
+    const bool had_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+    if (!had_prev) cudaGetLastError();
+    for (int g = 0; g < 2; ++g) {
+      for (auto& st_ptr : impl_->layers[static_cast<size_t>(g)]) {
+        if (!st_ptr || st_ptr->archive_done_event == nullptr) continue;
+        if (st_ptr->archive_event_dev_id >= 0) {
+          cudaSetDevice(st_ptr->archive_event_dev_id);
+        }
+        cudaEventDestroy(reinterpret_cast<cudaEvent_t>(st_ptr->archive_done_event));
+        st_ptr->archive_done_event = nullptr;
+        st_ptr->archive_event_recorded.store(false, std::memory_order_relaxed);
+      }
+    }
+    if (had_prev) cudaSetDevice(prev_dev);
+  }
+#endif
   if (impl_->pinned_pool) {
     for (int g = 0; g < 2; ++g) {
       for (auto& st_ptr : impl_->layers[static_cast<size_t>(g)]) {
@@ -630,7 +805,8 @@ Status KvTierManager::archive_blocks_async(int32_t gpu_id,
                                   MemorySpace::PinnedHost, MemorySpace::Device, copy_stream);
     if (!st) return st;
   }
-  return Status::ok();
+  auto& layer = *impl_->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  return impl_->record_archive_event(layer, copy_stream);
 }
 
 Status KvTierManager::resolve_and_fetch_misses(int32_t gpu_id,
@@ -780,6 +956,14 @@ Status kv_tier_prepare_write_slots(KvTierManager& mgr,
     }
   }
 
+  // Ensure any in-flight archive on copy_stream finishes BEFORE overwriting evicted hot slots,
+  // restoring partial cold blocks, or exposing evicted cold blocks to direct-UVA reads!
+  if (out_any_evicted || !partial_restores.empty()) {
+    const auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    Status wst = s->wait_archive_event(layer, compute_stream);
+    if (!wst) return wst;
+  }
+
   Status st = issue_coalesced_kv_copies(cp, partial_restores, /*cold_to_hot=*/true,
                                         s->block_bytes_per_tensor, s->scale_bytes_per_block,
                                         d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
@@ -824,11 +1008,18 @@ Status kv_tier_archive_blocks_with_scales(KvTierManager& mgr,
       transfers.push_back({blk0, slot0});
     }
   }
-  return issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false, s->block_bytes_per_tensor,
-                                   s->scale_bytes_per_block, const_cast<void*>(d_hot_k_pool),
-                                   const_cast<void*>(d_hot_v_pool),
-                                   const_cast<void*>(d_hot_k_scales),
-                                   const_cast<void*>(d_hot_v_scales), copy_stream);
+  Status st = issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        const_cast<void*>(d_hot_k_pool),
+                                        const_cast<void*>(d_hot_v_pool),
+                                        const_cast<void*>(d_hot_k_scales),
+                                        const_cast<void*>(d_hot_v_scales), copy_stream);
+  if (!st) return st;
+  if (!transfers.empty()) {
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    return s->record_archive_event(layer, copy_stream);
+  }
+  return Status::ok();
 }
 
 bool kv_tier_has_evictions(const KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx) {
@@ -1116,7 +1307,16 @@ Status kv_tier_prepare_write_slots_paged(KvTierManager& mgr,
     }
   }
 
-  // Issue ALL CUDA copies strictly OUTSIDE gpu_mu!
+  // Issue ALL CUDA sync/copies strictly OUTSIDE gpu_mu!
+  // If any hot slot is evicted OR a partial block is restored from cold RAM, wait (GPU-only,
+  // ZERO host sync!) on this layer's last archive_done_event so evicted blocks are guaranteed
+  // freshly archived before overwriting their old hot slot or reading them via direct UVA!
+  if (out_any_evicted || !partial_restores.empty()) {
+    const auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    Status wst = s->wait_archive_event(layer, compute_stream);
+    if (!wst) return wst;
+  }
+
   Status st = issue_coalesced_kv_copies(cp, partial_restores, /*cold_to_hot=*/true,
                                         s->block_bytes_per_tensor, s->scale_bytes_per_block,
                                         d_hot_k_pool, d_hot_v_pool, d_hot_k_scales, d_hot_v_scales,
@@ -1162,11 +1362,18 @@ Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
       transfers.push_back({p, h});
     }
   }
-  return issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false, s->block_bytes_per_tensor,
-                                   s->scale_bytes_per_block, const_cast<void*>(d_hot_k_pool),
-                                   const_cast<void*>(d_hot_v_pool),
-                                   const_cast<void*>(d_hot_k_scales),
-                                   const_cast<void*>(d_hot_v_scales), copy_stream);
+  Status st = issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/false,
+                                        s->block_bytes_per_tensor, s->scale_bytes_per_block,
+                                        const_cast<void*>(d_hot_k_pool),
+                                        const_cast<void*>(d_hot_v_pool),
+                                        const_cast<void*>(d_hot_k_scales),
+                                        const_cast<void*>(d_hot_v_scales), copy_stream);
+  if (!st) return st;
+  if (!transfers.empty()) {
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    return s->record_archive_event(layer, copy_stream);
+  }
+  return Status::ok();
 }
 
 Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
@@ -1385,6 +1592,39 @@ bool kv_tier_copy_block_from_cold(const KvTierManager& mgr,
     if (dst_vs && cp.cold_vs) std::memcpy(dst_vs, cp.cold_vs + sc_off, s->scale_bytes_per_block);
   }
   return true;
+}
+
+KvColdUvaView kv_tier_get_cold_uva_view(const KvTierManager& mgr,
+                                        int32_t gpu_id,
+                                        int32_t qsa_layer_idx) {
+  KvColdUvaView out{};
+  KvTierState* s = lookup_state(mgr);
+  if (!s || !s->is_tiered || gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 ||
+      qsa_layer_idx >= s->num_qsa_layers) {
+    return out;
+  }
+  // cold_uva_view is populated during init() before registration and immutable until shutdown().
+  return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]->cold_uva_view;
+}
+
+Status kv_tier_sync_archive_to_compute(KvTierManager& mgr,
+                                       int32_t gpu_id,
+                                       int32_t qsa_layer_idx,
+                                       void* copy_stream,
+                                       void* compute_stream) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s) return Status::error("kv_tier_sync_archive_to_compute: KvTierManager not initialized");
+  if (!s->is_tiered) return Status::ok();
+  if (gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 || qsa_layer_idx >= s->num_qsa_layers) {
+    return Status::error("kv_tier_sync_archive_to_compute: invalid gpu_id or qsa_layer_idx");
+  }
+  if (copy_stream != nullptr && copy_stream == compute_stream) return Status::ok();
+  auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+  if (copy_stream != nullptr) {
+    Status st = s->record_archive_event(layer, copy_stream);
+    if (!st) return st;
+  }
+  return s->wait_archive_event(layer, compute_stream);
 }
 
 }  // namespace ait::host

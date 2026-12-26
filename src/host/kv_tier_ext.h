@@ -171,4 +171,28 @@ bool kv_tier_copy_block_from_cold(const KvTierManager& mgr,
                                   void* dst_ks,
                                   void* dst_vs);
 
+// ===========================================================================
+// Zero-Host-Sync Direct-UVA Cold-KV View & GPU-Only Archive Synchronization
+// ===========================================================================
+struct KvColdUvaView {
+  const void* k_uva_ptr = nullptr;
+  const void* v_uva_ptr = nullptr;
+  const void* k_scales_uva_ptr = nullptr;
+  const void* v_scales_uva_ptr = nullptr;
+  int32_t max_phys_blocks = 0;
+};
+
+KvColdUvaView kv_tier_get_cold_uva_view(const KvTierManager& mgr,
+                                        int32_t gpu_id,
+                                        int32_t qsa_layer_idx);
+
+// Records a GPU event after archiving written blocks on copy_stream; if any hot slot
+// was evicted in prepare_write_slots, inserts a GPU-only cudaStreamWaitEvent(compute_stream, archive_done)
+// (ZERO host CPU synchronize!) so cold UVA reads always see freshly archived bytes!
+Status kv_tier_sync_archive_to_compute(KvTierManager& mgr,
+                                       int32_t gpu_id,
+                                       int32_t qsa_layer_idx,
+                                       void* copy_stream,
+                                       void* compute_stream);
+
 }  // namespace ait::host
