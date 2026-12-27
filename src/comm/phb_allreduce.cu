@@ -1944,7 +1944,9 @@ __global__ __launch_bounds__(256, 5) void allreduce_hc_inject_pre_mix_coop_w8_m1
         for (int m = 0; m < kCapM; ++m) {
           if (m < T) {
             const uint2* au2 = reinterpret_cast<const uint2*>(d_hnorm + static_cast<size_t>(m) * 8192);
-            acc[m] += comm_dot_bf16x4_f32(__ldg(&au2[4 * i + q]), w0, w1, w2, w3);
+            // d_hnorm is produced by this cooperative grid before grid.sync().
+            // Only immutable weights may use the non-coherent read-only cache.
+            acc[m] += comm_dot_bf16x4_f32(au2[4 * i + q], w0, w1, w2, w3);
           }
         }
       }
@@ -2152,15 +2154,15 @@ __global__ __launch_bounds__(256, 5) void allreduce_hc_inject_pre_mix_coop_w8_tc
         const int32_t kb = k_tile + ks * 16;
         if (r0 < T) {
           const __nv_bfloat16* ar0 = d_hnorm + static_cast<size_t>(r0) * 8192 + kb;
-          a_reg[ks][0] = __ldg(reinterpret_cast<const uint32_t*>(ar0 + 2 * tid));
-          a_reg[ks][2] = __ldg(reinterpret_cast<const uint32_t*>(ar0 + 2 * tid + 8));
+          a_reg[ks][0] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * tid);
+          a_reg[ks][2] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * tid + 8);
         } else {
           a_reg[ks][0] = 0u; a_reg[ks][2] = 0u;
         }
         if (r1 < T) {
           const __nv_bfloat16* ar1 = d_hnorm + static_cast<size_t>(r1) * 8192 + kb;
-          a_reg[ks][1] = __ldg(reinterpret_cast<const uint32_t*>(ar1 + 2 * tid));
-          a_reg[ks][3] = __ldg(reinterpret_cast<const uint32_t*>(ar1 + 2 * tid + 8));
+          a_reg[ks][1] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * tid);
+          a_reg[ks][3] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * tid + 8);
         } else {
           a_reg[ks][1] = 0u; a_reg[ks][3] = 0u;
         }
@@ -2600,13 +2602,13 @@ __global__ void allreduce_hc_inject_pre_mix_coop_w4_tc_m16_kernel(CoopHcArParams
       uint32_t frag_a[4] = {0u, 0u, 0u, 0u};
       if (r0 < T) {
         const __nv_bfloat16* ar0 = d_hnorm + static_cast<size_t>(r0) * 8192 + k0;
-        frag_a[0] = __ldg(reinterpret_cast<const uint32_t*>(ar0 + 2 * t_lane));
-        frag_a[2] = __ldg(reinterpret_cast<const uint32_t*>(ar0 + 2 * t_lane + 8));
+        frag_a[0] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t_lane);
+        frag_a[2] = *reinterpret_cast<const uint32_t*>(ar0 + 2 * t_lane + 8);
       }
       if (r1 < T) {
         const __nv_bfloat16* ar1 = d_hnorm + static_cast<size_t>(r1) * 8192 + k0;
-        frag_a[1] = __ldg(reinterpret_cast<const uint32_t*>(ar1 + 2 * t_lane));
-        frag_a[3] = __ldg(reinterpret_cast<const uint32_t*>(ar1 + 2 * t_lane + 8));
+        frag_a[1] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t_lane);
+        frag_a[3] = *reinterpret_cast<const uint32_t*>(ar1 + 2 * t_lane + 8);
       }
       const uint4 qw = __ldg(reinterpret_cast<const uint4*>(
           Bq + static_cast<size_t>(tk) * 512 + tn_dn * 128 + lane * 4));

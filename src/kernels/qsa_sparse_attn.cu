@@ -192,6 +192,24 @@ __global__ void qsa_indexer_update_tail_kernel(
 // ===========================================================================
 // 2. QSA KV Cache Append Kernel (FP4-QAT g16, FP8-E4M3, and BF16)
 // ===========================================================================
+// A single paired reduction avoids reusing scratch for V before every warp
+// has read K. All 256 threads participate, even for a narrower head.
+__device__ __forceinline__ float2 kv_absmax_256(float k, float v) {
+  __shared__ float2 partial[8];
+  const int warp = threadIdx.x >> 5;
+  const int lane = threadIdx.x & 31;
+  const float mk = warp_reduce_max(fabsf(k));
+  const float mv = warp_reduce_max(fabsf(v));
+  if (lane == 0) partial[warp] = make_float2(mk, mv);
+  __syncthreads();
+  // Each warp reads the same eight entries. No subsequent shared writes.
+  float2 pair = lane < 8 ? partial[lane] : make_float2(0.f, 0.f);
+  const float k_max = warp_reduce_max(pair.x);
+  const float v_max = warp_reduce_max(pair.y);
+  return make_float2(__shfl_sync(0xffffffffu, k_max, 0),
+                     __shfl_sync(0xffffffffu, v_max, 0));
+}
+
 __global__ void qsa_kv_append_kernel(
     const __nv_bfloat16* __restrict__ k_in,    // [T, Hkv, D]
     const __nv_bfloat16* __restrict__ v_in,    // [T, Hkv, D]
@@ -222,7 +240,9 @@ __global__ void qsa_kv_append_kernel(
   if (slot < 0) return;
 
   const int32_t d = threadIdx.x;
-  if (d >= head_dim) return;
+  const bool single_fp8 = kv_mode != KvMode::Bf16Tiered && kv_mode != KvMode::Fp4Vram &&
+                          scales_per_tok == 1;
+  if (d >= head_dim && !single_fp8) return;
 
   const int64_t src_off = (static_cast<int64_t>(t) * num_kv_heads + hkv) * head_dim + d;
   const int64_t tok_slot_idx = (static_cast<int64_t>(slot) * num_kv_heads + hkv) * block_size + in_blk;
@@ -233,8 +253,8 @@ __global__ void qsa_kv_append_kernel(
     return;
   }
 
-  const float kv = bf16_to_f32(k_in[src_off]);
-  const float vv = bf16_to_f32(v_in[src_off]);
+  const float kv = d < head_dim ? bf16_to_f32(k_in[src_off]) : 0.f;
+  const float vv = d < head_dim ? bf16_to_f32(v_in[src_off]) : 0.f;
 
   if (kv_mode == KvMode::Fp4Vram) {
     // Group-16 QAT FP4-E2M1: 16 groups of 16 elements across 256 dims (2 groups per warp)
@@ -274,10 +294,10 @@ __global__ void qsa_kv_append_kernel(
   // FP8-E4M3 (Fp8Vram or Fp8Tiered)
   const int32_t gsize = head_dim / max(1, scales_per_tok);
   if (scales_per_tok == 1) {
-    float kamax = block_reduce_max<256>(fabsf(kv));
-    float vamax = block_reduce_max<256>(fabsf(vv));
-    float ks = fmaxf(kamax / 448.0f, 1e-12f);
-    float vs = fmaxf(vamax / 448.0f, 1e-12f);
+    const float2 maximum = kv_absmax_256(kv, vv);
+    if (d >= head_dim) return;
+    float ks = fmaxf(maximum.x / 448.0f, 1e-12f);
+    float vs = fmaxf(maximum.y / 448.0f, 1e-12f);
     if (d == 0) {
       k_scales[tok_slot_idx] = f32_to_f16(ks);
       v_scales[tok_slot_idx] = f32_to_f16(vs);
@@ -2909,7 +2929,9 @@ __global__ void qsa_kv_append_batched_kernel(
   if (phys_blk < 0) return;
 
   const int32_t d = threadIdx.x;
-  if (d >= head_dim) return;
+  const bool single_fp8 = kv_mode != KvMode::Bf16Tiered && kv_mode != KvMode::Fp4Vram &&
+                          scales_per_tok == 1;
+  if (d >= head_dim && !single_fp8) return;
 
   const int64_t src_off = (static_cast<int64_t>(b) * num_kv_heads + hkv) * head_dim + d;
   const int64_t tok_slot_idx =
@@ -2921,8 +2943,8 @@ __global__ void qsa_kv_append_batched_kernel(
     return;
   }
 
-  const float kv = bf16_to_f32(k_in[src_off]);
-  const float vv = bf16_to_f32(v_in[src_off]);
+  const float kv = d < head_dim ? bf16_to_f32(k_in[src_off]) : 0.f;
+  const float vv = d < head_dim ? bf16_to_f32(v_in[src_off]) : 0.f;
 
   if (kv_mode == KvMode::Fp4Vram) {
     constexpr int32_t kG = 16;
@@ -2959,10 +2981,10 @@ __global__ void qsa_kv_append_batched_kernel(
   // FP8-E4M3 (Fp8Vram or Fp8Tiered)
   const int32_t gsize = head_dim / max(1, scales_per_tok);
   if (scales_per_tok == 1) {
-    float kamax = block_reduce_max<256>(fabsf(kv));
-    float vamax = block_reduce_max<256>(fabsf(vv));
-    float ks = fmaxf(kamax / 448.0f, 1e-12f);
-    float vs = fmaxf(vamax / 448.0f, 1e-12f);
+    const float2 maximum = kv_absmax_256(kv, vv);
+    if (d >= head_dim) return;
+    float ks = fmaxf(maximum.x / 448.0f, 1e-12f);
+    float vs = fmaxf(maximum.y / 448.0f, 1e-12f);
     if (d == 0) {
       k_scales[tok_slot_idx] = f32_to_f16(ks);
       v_scales[tok_slot_idx] = f32_to_f16(vs);

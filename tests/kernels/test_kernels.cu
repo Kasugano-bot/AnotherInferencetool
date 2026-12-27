@@ -1255,6 +1255,33 @@ void test_qsa_sparse_attn() {
     TensorView empty;
     auto vk = TensorView::make_contiguous(dk.ptr, {S, Hkv, D}, DType::BF16);
     auto vv = TensorView::make_contiguous(dv.ptr, {S, Hkv, D}, DType::BF16);
+    if (mode == KvMode::Fp8Vram) {
+      // Put disjoint K/V peaks in different warps. Check every encoded
+      // element, since a bad broadcast can leave the lane-0 scales correct.
+      std::vector<float> kh(S * D, 0.5f), vh(S * D, 32.f);
+      for (int t = 0; t < S; ++t) {
+        kh[t * D + (t % D)] = 1.f;
+        vh[t * D + (D - 1 - t % D)] = 64.f;
+      }
+      dk.copy_from(to_bf16_vec(kh)); dv.copy_from(to_bf16_vec(vh));
+      for (int repeat = 0; repeat < 8; ++repeat) {
+        CHECK_OK(kernels::qsa::qsa_kv_append(vk, vv, empty, cache, 0, cs));
+        CHECK_OK(strm.synchronize());
+        auto k_bytes = kp.copy_to(), v_bytes = vp.copy_to();
+        auto k_scale = ks.copy_to(), v_scale = vs.copy_to();
+        for (int n = 0; n < S * D; ++n) {
+          if (k_bytes[n] != (kh[n] == 1.f ? 0x7e : 0x76) ||
+              v_bytes[n] != (vh[n] == 64.f ? 0x7e : 0x76) ||
+              k_scale[n / D] != f32_to_f16_bits(1.f / 448.f) ||
+              v_scale[n / D] != f32_to_f16_bits(64.f / 448.f)) {
+            std::fprintf(stderr, "FP8 independent KV maxima mismatch at %d\n", n);
+            std::exit(1);
+          }
+        }
+      }
+      dk.copy_from(k_all); dv.copy_from(v_all);
+      std::printf("  [PARITY] independent FP8 K/V maxima and encoded bytes exact PASS\n");
+    }
     CHECK_OK(kernels::qsa::qsa_kv_append(vk, vv, empty, cache, 0, cs));
 
     std::vector<int32_t> sel(512, -1);
