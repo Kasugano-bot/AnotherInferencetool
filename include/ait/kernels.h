@@ -8,6 +8,11 @@
 
 namespace ait::kernels {
 
+// For continuous batching, match_solo requests the same reduction order as
+// an independent one-token decode. The 3060 kernels support up to eight rows.
+// Prefill and speculative verification use their own dispatch thresholds.
+inline constexpr int kMaxSoloOrderRows = 8;
+
 // ===========================================================================
 // 1. Common Elementwise, Norm, RoPE, Quantized Dense & Sampling Ops
 //    Implemented in: src/kernels/ops_common.cu
@@ -116,7 +121,8 @@ Status hc_pre_mix_bf16(const TensorView& hc_stream_in,   // [T, 8192] BF16
                        float eps,
                        void* workspace,
                        size_t workspace_bytes,
-                       void* cuda_stream);
+                       void* cuda_stream,
+                       bool match_solo = false);
 
 // H_out[t, s, d] = H[t, s, d] + y[t, d] * inj[t, s]
 Status hc_post_inject_bf16(const TensorView& block_output_in,  // [T, 2048] BF16 (post-AllReduce)
@@ -210,6 +216,8 @@ Status qsa_split_q_gate_bf16(const TensorView& q_and_gate_interleaved,
 // topk_weights: fp32 [num_tokens, top_k]
 // Optional per-stream workspace for T * num_experts FP32 logits. The
 // model runner supplies its existing scratch buffer, including in CUDA graphs.
+// An optional shared expert weight view lets the single-token router prefetch
+// the independent gate/up matrix while it selects the routed experts.
 Status moe_router_topk_bf16(const TensorView& hidden,
                             const TensorView& router_weight,
                             TensorView& topk_ids,
@@ -218,7 +226,8 @@ Status moe_router_topk_bf16(const TensorView& hidden,
                             bool norm_topk_prob,
                             void* cuda_stream,
                             void* workspace = nullptr,
-                            size_t workspace_bytes = 0);
+                            size_t workspace_bytes = 0,
+                            const TensorView& shared_gate_up_qweight = {});
 
 // Quantized Dense Linear (Attention, Shared Expert, lm_head, MTP):
 // Dispatches automatically based on desc.scheme:
@@ -231,7 +240,22 @@ Status quant_linear_bf16(const TensorView& input,
                          bool use_fp16_acc,
                          void* workspace,
                          size_t workspace_bytes,
-                         void* cuda_stream);
+                         void* cuda_stream,
+                         bool match_solo = false);
+
+// Single-token input projections for the two TP shards of Qwen4-35B-A3B.
+// A successful return with launched=false leaves outputs untouched. The caller
+// then runs the individual projections for a different layout or quantization.
+Status try_deltanet_projections_m1(
+    const TensorView& x, const QuantLinearDesc& qkv, const QuantLinearDesc& z,
+    const QuantLinearDesc& a, const QuantLinearDesc& b, TensorView& out_qkv,
+    TensorView& out_z, TensorView& out_a, TensorView& out_b, bool& launched, void* stream);
+
+Status try_qsa_projections_m1(
+    const TensorView& x, const QuantLinearDesc& q_gate, const QuantLinearDesc& k,
+    const QuantLinearDesc& v, const QuantLinearDesc& index_qk, TensorView& out_q,
+    TensorView& out_gate, TensorView& out_k, TensorView& out_v,
+    TensorView& out_index_q, TensorView& out_index_k, bool& launched, void* stream);
 
 // On-the-fly FP8/FP4 conversion helpers for Engram, Indexer & KV Cache.
 Status dequant_fp8_e4m3_to_bf16(const TensorView& src_fp8,
@@ -319,6 +343,44 @@ Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             const int32_t* d_prior_drafts = nullptr,
                                             int32_t num_prior_drafts = 0);
 
+// Scatter active pre-mixer rows directly into the per-slot MTP state.
+// slot_ids is the device-side batch map, length rows.shape[0], with unique IDs.
+Status scatter_h39_bf16(const TensorView& rows, const int32_t* slot_ids,
+                         TensorView& pool, void* cuda_stream);
+
+// For unpenalized greedy decode the two vocab shards need only exchange
+// their maxima. Each CTA reports its score and a shard-relative id.
+struct GreedyShard {
+  static constexpr int kBlocks = 64;
+  float scores[kBlocks];
+  int32_t ids[kBlocks];
+};
+
+Status greedy_shard_bf16(const TensorView& local_logits, const TensorView& scratch,
+                         GreedyShard* pinned_result, void* cuda_stream);
+
+// Each rank writes one result per row to its own contiguous host range.
+inline int32_t merge_greedy_shards(const GreedyShard* shards, int32_t local_vocab,
+                                    int32_t rank_stride = 1) {
+  int32_t best = -1;
+  float score = 0;
+  for (int rank = 0; rank < 2; ++rank) {
+    const auto& shard = shards[rank * rank_stride];
+    for (int i = 0; i < GreedyShard::kBlocks; ++i) {
+      const int32_t id = shard.ids[i];
+      if (id < 0 || id >= local_vocab) continue;
+      const int32_t token = rank * local_vocab + id;
+      const float value = shard.scores[i];
+      // Mirror the CUDA comparator, including first-index wins for ties.
+      if (best < 0 || value > score || (value == score && token < best)) {
+        best = token;
+        score = value;
+      }
+    }
+  }
+  return best < 0 ? 0 : best;
+}
+
 // 28-SM 2-stage parallel Top-K / Top-P / Argmax sampling from BF16/FP16/FP32 logits [batch, vocab].
 Status sample_tokens(const TensorView& logits,
                      const SamplingParams& params,
@@ -388,7 +450,8 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,      // [M, hidden
                                TensorView& out_partial_bf16,       // [M, hidden_size]
                                void* workspace,
                                size_t workspace_bytes,
-                               void* cuda_stream);
+                               void* cuda_stream,
+                               bool match_solo = false);
 
 // Prefill Grouped MoE (M > 8):
 // Counting-sorts (token, slot) pairs belonging to local EP=2 experts into contiguous groups,
@@ -564,6 +627,9 @@ struct QsaLayerCacheView {
   const void* cold_k_scales_uva_ptr = nullptr;
   const void* cold_v_scales_uva_ptr = nullptr;
   int32_t cold_max_phys_blocks = 0;
+  // During long prefill these four pointers may instead point into a
+  // stream-ordered device copy of every currently cold block in this slot.
+  bool cold_prefetched = false;
 
   // Optional device-side dynamic position pointers for CUDA Graph capture (Decode/MTP M <= 8).
   // When nullptr, kernels fall back to host `start_pos` and `cache.seq_len` (100% backwards compatible).

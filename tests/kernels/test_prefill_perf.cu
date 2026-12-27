@@ -217,6 +217,72 @@ void assert_cos(const char* name, const std::vector<float>& got,
 }
 
 // 1. Prefill Tensor-Core Linear (W8A16-INT8 & MarlinW4, FP32-acc & FP16-acc)
+// Use the pre-existing large tiles or Marlin GEMM as an independent path.
+void test_short_linear(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  constexpr int K = 2048, padded = 257;
+  auto rows = rand_vec(size_t(padded) * K, 8347, 0.4f);
+  for (int i = 0; i < K; ++i) rows[3 * K + i] *= 100.f;
+  DevBuf<uint16_t> x(rows.size());
+  x.copy_from(to_bf16_vec(rows));
+  auto vx = TensorView::make_contiguous(x.ptr, {padded, K}, DType::BF16);
+  void* cs = strm.native_handle();
+  std::mt19937 rng(5532);
+  for (int n : {256, 512, 640, 2048, 4096}) {
+    DevBuf<uint16_t> y(padded * n), ref(padded * n);
+    auto vy = TensorView::make_contiguous(y.ptr, {padded, n}, DType::BF16);
+    auto vr = TensorView::make_contiguous(ref.ptr, {padded, n}, DType::BF16);
+    for (bool w4 : {false, true}) {
+      const int group = w4 ? 64 : 128;
+      DevBuf<uint32_t> data(size_t(n) * K / (w4 ? 8 : 4));
+      DevBuf<uint16_t> scales(size_t(n) * K / group);
+      std::vector<uint32_t> codes(data.count);
+      for (auto& v : codes) v = rng();
+      data.copy_from(codes);
+      std::vector<uint16_t> scale(scales.count);
+      for (auto& v : scale) v = f32_to_f16_bits((2 + rng() % 9) * (w4 ? 0.0008f : 0.00005f));
+      scales.copy_from(scale);
+      auto qw = w4 ? TensorView::make_contiguous(data.ptr, {K / 16, n * 2}, DType::UINT32)
+                   : TensorView::make_contiguous(data.ptr, {n, K}, DType::INT8);
+      auto qs = w4 ? TensorView::make_contiguous(scales.ptr, {K / group, n}, DType::FP16)
+                   : TensorView::make_contiguous(scales.ptr, {n, K / group}, DType::FP16);
+      QuantLinearDesc desc{w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128,
+                           K, n, group, qw, qs, {}, {}, {}};
+      DevBuf<float> scales32(scales.count);
+      // Storing exactly representable FP16 scales in FP32 forces the
+      // generic projection. Short W4 activations use the unscaled GEMM.
+      std::vector<float> fp(scale.size());
+      std::transform(scale.begin(), scale.end(), fp.begin(), f16_bits_to_f32);
+      scales32.copy_from(fp);
+      auto reference = desc;
+      reference.scales = w4 ? TensorView::make_contiguous(scales32.ptr, {K / group, n}, DType::FP32)
+                            : TensorView::make_contiguous(scales32.ptr, {n, K / group}, DType::FP32);
+      std::vector<uint16_t> expected;
+      for (int m : {17, 31, 32, 33, 37, 48, 49, 63, 64, 65, 96, 97, 128, 192, 193, 256, 257}) {
+        if (m == 17 || (w4 && m == 64)) {
+          if (w4 && m < 64) {
+            CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, desc, vr, true, ws.ptr, ws.count, cs));
+          } else {
+            CHECK_OK(kernels::ops::quant_linear_bf16(vx, reference, vr, true, ws.ptr, ws.count, cs));
+          }
+          CHECK_OK(strm.synchronize());
+          expected = ref.copy_to();
+        }
+        CHECK_CUDA(cudaMemset(y.ptr, 0xff, m * n * sizeof(uint16_t)));
+        auto out = vy.slice_dim0(0, m);
+        CHECK_OK(kernels::ops::quant_linear_bf16(vx.slice_dim0(0, m), desc, out, true,
+                                                 ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        const auto got = y.copy_to();
+        if (!std::equal(got.begin(), got.begin() + size_t(m) * n, expected.begin())) {
+          std::fprintf(stderr, "FAIL W%d short prefill at M=%d N=%d\n", w4 ? 4 : 8, m, n);
+          std::exit(1);
+        }
+      }
+    }
+  }
+  std::printf("  [PARITY] W4/W8 prefill across 170 shapes bit-exact PASS\n");
+}
+
 void test_prefill_tc_linear(DevBuf<uint8_t>& ws, CudaStream& strm) {
   std::printf("\n=== 1. Prefill Tensor-Core Linear (W8A16 & MarlinW4) ===\n");
   void* cs = strm.native_handle();
@@ -591,7 +657,6 @@ void test_short_hc(CudaStream& strm) {
   DevBuf<uint16_t> x(T * C), norm(C), inj_weight(4 * C), bias(R), out(T * H);
   DevBuf<float> inject(T * 4);
   DevBuf<int8_t> up(C * R);
-  DevBuf<uint16_t> up_scale(C * R / 128);
   x.copy_from(to_bf16_vec(rand_vec(T * C, 1801)));
   norm.copy_from(to_bf16_vec(rand_vec(C, 1802)));
   inj_weight.copy_from(to_bf16_vec(rand_vec(4 * C, 1803)));
@@ -600,22 +665,12 @@ void test_short_hc(CudaStream& strm) {
   std::vector<int8_t> bytes(C * R);
   for (auto& b : bytes) b = static_cast<int8_t>(rng());
   up.copy_from(bytes);
-  up_scale.copy_from(std::vector<uint16_t>(C * R / 128, f32_to_f16_bits(0.0008f)));
   HyperConnectionDesc hc;
   hc.hc_count = 4;
   hc.hidden_size = H;
   hc.hc_lowrank = R;
   hc.hc_norm = TensorView::make_contiguous(norm.ptr, {C}, DType::BF16);
   hc.block_inject_weight = TensorView::make_contiguous(inj_weight.ptr, {4, C}, DType::BF16);
-  hc.input_mix_up = QuantLinearDesc{QuantScheme::W8A16_G128,
-                                    R,
-                                    C,
-                                    128,
-                                    TensorView::make_contiguous(up.ptr, {C, R}, DType::INT8),
-                                    TensorView::make_contiguous(up_scale.ptr, {C, R / 128}, DType::FP16),
-                                    {},
-                                    {},
-                                    {}};
   for (bool w4 : {false, true}) {
     const int g = w4 ? 64 : 128;
     DevBuf<int8_t> q(C * R);
@@ -631,6 +686,13 @@ void test_short_hc(CudaStream& strm) {
     }
     scales.copy_from(sc);
     ref.copy_from(fp);
+    auto& u = hc.input_mix_up;
+    u.scheme = w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128;
+    u.in_features = R;
+    u.out_features = C;
+    u.group_size = g;
+    u.qweight = w4 ? TensorView::make_contiguous(up.ptr, {R / 16, C * 2}, DType::UINT32)
+                   : TensorView::make_contiguous(up.ptr, {C, R}, DType::INT8);
     auto& dn = hc.input_mix_down;
     dn = QuantLinearDesc{w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128,
                          C,
@@ -649,6 +711,8 @@ void test_short_hc(CudaStream& strm) {
       auto vi = TensorView::make_contiguous(inject.ptr, {n, 4}, DType::FP32);
       void* data = reference ? static_cast<void*>(ref.ptr) : static_cast<void*>(scales.ptr);
       DType type = reference ? DType::FP32 : DType::FP16;
+      u.scales = w4 ? TensorView::make_contiguous(data, {R / g, C}, type)
+                    : TensorView::make_contiguous(data, {C, R / g}, type);
       dn.scales = w4 ? TensorView::make_contiguous(data, {C / g, R}, type)
                      : TensorView::make_contiguous(data, {R, C / g}, type);
       CHECK_CUDA(cudaMemsetAsync(out.ptr, reference ? 0 : 0xff, n * H * 2,
@@ -661,13 +725,18 @@ void test_short_hc(CudaStream& strm) {
       return result;
     };
     auto expected = run(T, true);
-    for (int n : {17, 37, 96, 97, 193, 384, 385, 767, 768, 769}) {
+    for (int n : {17, 32, 33, 37, 48, 49, 64, 65, 96, 97, 128, 129, 193, 224, 225, 384, 385, 512, 513, 767, 768, 769}) {
       const auto actual = run(n, false);
       if (!std::equal(actual.begin(), actual.end(), expected.begin())) {
         std::fprintf(stderr, "[FAIL] HC W%d prefill T=%d differs from full-tile projection\n", w4 ? 4 : 8,
                      n);
         std::exit(1);
       }
+    }
+    dn.bias = {};
+    if (run(T, false) != run(T, true)) {
+      std::fprintf(stderr, "[FAIL] HC W%d grouped scale projection differs at T=%d\n", w4 ? 4 : 8, T);
+      std::exit(1);
     }
     std::printf("  [DET]    HC W%d prefill T=17..769 bit-exact PASS\n", w4 ? 4 : 8);
   }
@@ -909,6 +978,54 @@ void test_moe_prefill_bm64(DevBuf<uint8_t>& ws, CudaStream& strm) {
       std::printf("  [BENCH]  MoE Prefill Routed+SharedW8 (T=2048, E=128, fp16=%d): %.3f ms/layer (%.1f TFLOPS, x40 = %.1f ms/chunk)\n",
                   int(fp16), ms, tflops, ms * 40.0);
     }
+
+    // Expert 127 is unused. Dropping it in the reference forces the
+    // generic BM=64 implementation without changing the routed rows.
+    auto reference = mwb;
+    reference.num_local_experts = EB - 1;
+    reference.gate_up_qweight = mwb.gate_up_qweight.slice_dim0(0, EB - 1);
+    reference.gate_up_scales = mwb.gate_up_scales.slice_dim0(0, EB - 1);
+    reference.down_qweight = mwb.down_qweight.slice_dim0(0, EB - 1);
+    reference.down_scales = mwb.down_scales.slice_dim0(0, EB - 1);
+    constexpr int active = 8;
+    auto fill_tiles = [&](DevBuf<uint32_t>& q, DevBuf<uint16_t>& sc) {
+      std::vector<uint32_t> words(active * q.count / EB);
+      for (auto& v : words) v = rng();
+      std::vector<uint16_t> scales(active * sc.count / EB);
+      for (auto& v : scales) v = f32_to_f16_bits((2 + rng() % 9) * 0.0008f);
+      CHECK_CUDA(cudaMemcpy(q.ptr, words.data(), words.size() * sizeof(uint32_t), cudaMemcpyHostToDevice));
+      CHECK_CUDA(cudaMemcpy(sc.ptr, scales.data(), scales.size() * sizeof(uint16_t), cudaMemcpyHostToDevice));
+    };
+    fill_tiles(b_gu_q, b_gu_s);
+    fill_tiles(b_dn_q, b_dn_s);
+    bx.copy_from(to_bf16_vec(rand_vec(bx.count, 3512, 0.3f)));
+    // Uneven tiles, remote IDs and a hot expert with more than 64 hits.
+    for (int t = 0; t < TB; ++t) {
+      for (int k = 0; k < TK; ++k) {
+        bids[t * TK + k] = (k <= t % TK) ? k : (128 + k);
+      }
+    }
+    dbids.copy_from(bids);
+    for (int m : {17, 37, 512, 513, 2048}) {
+      auto out = vbout.slice_dim0(0, m);
+      auto run = [&](const MarlinMoeLayerWeights& weights) {
+        CHECK_OK(kernels::moe::marlin_moe_prefill_grouped(
+            vbx.slice_dim0(0, m), weights, vbids.slice_dim0(0, m), vbwts.slice_dim0(0, m),
+            out, true, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        auto data = bout.copy_to();
+        data.resize(size_t(m) * HB);
+        return data;
+      };
+      const auto expected = run(reference);
+      CHECK_CUDA(cudaMemset(bout.ptr, 0xff, out.nbytes()));
+      if (std::none_of(expected.begin(), expected.end(), [](uint16_t v) { return (v & 0x7fff) != 0; }) ||
+          expected != run(mwb)) {
+        std::fprintf(stderr, "FAIL MoE tile parity at M=%d\n", m);
+        std::exit(1);
+      }
+    }
+    std::printf("  [PARITY] MoE BM16/32 vs BM64 with skewed routing PASS\n");
   }
 }
 
@@ -1370,6 +1487,48 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       char label[64];
       std::snprintf(label, sizeof(label), "QSA Sparse MMA TC Prefill (%s, >2K)", kv_mode_name(mode));
       assert_cos(label, got_last, ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+      // Duplicate one sparse selection across queries. A single broadcast
+      // row takes the generic path, repeated rows use the CTA block plan.
+      if (mode == KvMode::Bf16Tiered) continue;
+      auto repeated = sel;
+      for (int j = 0; j < K_sel; ++j) {
+        repeated[j] = (j % 13 == 0) ? -1 : ((j * 43) % (S / blk_sz));
+      }
+      repeated[K_sel - 1] = -1;
+      for (int q = 1; q < chunk_len; ++q) {
+        std::copy_n(repeated.data(), K_sel, repeated.data() + q * K_sel);
+      }
+      dsel.copy_from(repeated);
+      auto broadcast = vsel.slice_dim0(0, 1);
+      CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk_c, vv_c, cache, broadcast, start_pos,
+                                               vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      auto reference = dout.copy_to();
+      CHECK_OK(kernels::qsa::qsa_prefill_attn(vq, vg, vk_c, vv_c, cache, vsel, start_pos,
+                                               vo, scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      if (dout.copy_to() != reference) {
+        std::fprintf(stderr, "FAIL QSA prefill block plan for %s\n", kv_mode_name(mode));
+        std::exit(1);
+      }
+      // Dropping a trailing invalid ID keeps 32 blocks per split and
+      // forces the generic split-KV implementation at K_sel=511.
+      auto generic = TensorView::make_contiguous(dsel.ptr, {1, K_sel - 1}, DType::INT32);
+      for (int m : {1, 5}) {
+        auto oq = vo.slice_dim0(0, m);
+        auto run = [&](const TensorView& ids) {
+          CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(
+              vq.slice_dim0(0, m), vg.slice_dim0(0, m), cache, ids, oq, scale, ws.ptr, ws.count, cs));
+          CHECK_OK(strm.synchronize());
+          auto data = dout.copy_to();
+          data.resize(size_t(m) * Hq * D);
+          return data;
+        };
+        if (run(generic) != run(broadcast)) {
+          std::fprintf(stderr, "FAIL QSA split-KV block plan at M=%d\n", m);
+          std::exit(1);
+        }
+      }
     }
   }
 
@@ -1459,9 +1618,16 @@ int main(int argc, char** argv) {
     test_router_prefill(strm);
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--tiles-only") == 0) {
+    DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+    test_short_linear(ws, strm);
+    test_qsa_prefill_tc(ws, strm);
+    return 0;
+  }
   if (argc != 1) return 2;
   DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
 
+  test_short_linear(ws, strm);
   test_prefill_tc_linear(ws, strm);
   test_hc4_prefill(ws, strm);
   test_short_hc(strm);

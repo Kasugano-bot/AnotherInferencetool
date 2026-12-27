@@ -1563,6 +1563,15 @@ void test_qsa_sparse_attn() {
     auto selected32 = dsel32.copy_to();
     for (int q = 0; q < 32; ++q) check_selection(selected32, q, (cache.seq_len - 31 + q) / 4);
 
+    // Uneven FP32 vector tails, including the transition to a second
+    // 32K mask tile and the final, partially populated 4-key load.
+    for (int n : {513, 32767, 32768, 32769, 32770, 32771, 65535}) {
+      cache.seq_len = n * 4;
+      CHECK_OK(kernels::qsa::qsa_indexer_topk(vq, cache, vsel, unused, unused, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      check_selection(dsel.copy_to(), 0, n);
+    }
+
     // Fused 64-key x 32-query scoring, including a nonaligned key suffix
     // and a trailing 129-query group that must use the original GEMM.
     // Test all-zero and all-negative rows, and rotate the only positive
@@ -3411,6 +3420,101 @@ static float host_splitmix64_u01(uint64_t seed) {
   return static_cast<float>(z >> 40) * (1.0f / 16777216.0f);
 }
 
+void test_greedy_shards() {
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream strm;
+  CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+  constexpr int V = 248320;
+  using kernels::ops::GreedyShard;
+  DevBuf<uint16_t> logits(V), temp(V);
+  DevBuf<int32_t> result(1);
+  GreedyShard* pinned = nullptr;
+  constexpr int B = 5;
+  CHECK_CUDA(cudaMallocHost(&pinned, 2 * B * sizeof(GreedyShard)));
+  const auto full = TensorView::make_contiguous(logits.ptr, {1, V}, DType::BF16);
+  const auto scratch = TensorView::make_contiguous(temp.ptr, {1, V}, DType::BF16);
+  auto output = TensorView::make_contiguous(result.ptr, {1}, DType::INT32);
+  const kernels::ops::SamplingParams greedy{0.0f, 1.0f, 0, 12345};
+  auto row = to_bf16_vec(rand_vec(V, 991));
+  auto check_row = [&](const char* label) {
+    logits.copy_from(row);
+    CHECK_OK(kernels::ops::sample_tokens(full, greedy, output, cs));
+    for (int rank = 0; rank < 2; ++rank) {
+      auto local = TensorView::make_contiguous(logits.ptr + rank * (V / 2), {1, V / 2}, DType::BF16);
+      CHECK_OK(kernels::ops::greedy_shard_bf16(local, scratch, pinned + rank, cs));
+    }
+    CHECK_OK(strm.synchronize());
+    const int expected = result.copy_to()[0];
+    const int actual = kernels::ops::merge_greedy_shards(pinned, V / 2);
+    if (actual != expected) {
+      std::fprintf(stderr, "FAIL greedy shards %s, got %d expected %d\n", label, actual, expected);
+      std::exit(1);
+    }
+  };
+  check_row("random");
+  std::fill(row.begin(), row.end(), 0xff80);
+  check_row("negative infinity");
+  row[0] = 0x7fc1;
+  row[V / 2] = 0x7f80;
+  check_row("NaN and infinity");
+  row[V / 2 - 1] = 0x7f80;
+  check_row("boundary tie");
+  std::fill(row.begin(), row.end(), 0);
+  check_row("all equal");
+  row[V - 1] = 0x0001;
+  check_row("subnormal");
+  row[V - 1] = f32_to_bf16_bits(1.0f);
+  check_row("last token");
+  row[513] = row[1500] = row[V - 1];
+  check_row("interleaved indices");
+
+  // Batched ranks write separate contiguous ranges, each with B rows.
+  DevBuf<uint16_t> batch(B * V / 2);
+  std::vector<uint16_t> rows(batch.count, f32_to_bf16_bits(-1.0f));
+  for (int rank = 0; rank < 2; ++rank) {
+    std::fill(rows.begin(), rows.end(), f32_to_bf16_bits(-1.0f));
+    for (int b = 0; b < B; ++b) {
+      rows[b * (V / 2) + 131 * b] = f32_to_bf16_bits(rank == (b % 2) ? 2.0f : 1.0f);
+    }
+    batch.copy_from(rows);
+    auto local = TensorView::make_contiguous(batch.ptr, {B, V / 2}, DType::BF16);
+    CHECK_OK(kernels::ops::greedy_shard_bf16(local, scratch, pinned + rank * B, cs));
+    CHECK_OK(strm.synchronize());
+  }
+  for (int b = 0; b < B; ++b) {
+    if (kernels::ops::merge_greedy_shards(pinned + b, V / 2, B) != (b % 2) * (V / 2) + b * 131) {
+      std::fprintf(stderr, "FAIL greedy batch rank or stride at row %d\n", b);
+      std::exit(1);
+    }
+  }
+  // A replay can both reorder and change the slots assigned to each row.
+  constexpr int H = 8192, slots = 16;
+  DevBuf<uint16_t> states(B * H), pool(slots * H);
+  DevBuf<int32_t> ids(B);
+  auto source = TensorView::make_contiguous(states.ptr, {B, H}, DType::BF16);
+  auto dest = TensorView::make_contiguous(pool.ptr, {slots, H}, DType::BF16);
+  std::vector<uint16_t> expected(slots * H, 0);
+  pool.copy_from_zero();
+  int seed = 181;
+  for (const auto& mapping : {std::vector<int32_t>{0, 4, 15, 8, 9}, {4, 10, 8, 9, 0}}) {
+    auto values = to_bf16_vec(rand_vec(B * H, seed++));
+    states.copy_from(values);
+    ids.copy_from(mapping);
+    CHECK_OK(kernels::ops::scatter_h39_bf16(source, ids.ptr, dest, cs));
+    CHECK_OK(strm.synchronize());
+    for (int b = 0; b < B; ++b) {
+      std::copy_n(values.data() + b * H, H, expected.data() + mapping[b] * H);
+    }
+    if (pool.copy_to() != expected) {
+      std::fprintf(stderr, "FAIL batched H_39 slot scatter\n");
+      std::exit(1);
+    }
+  }
+  CHECK_CUDA(cudaFreeHost(pinned));
+  std::printf("  [PARITY] Greedy sharded vs full-vocabulary sampling PASS\n");
+}
+
 void test_decode_turbo_kernels() {
   std::printf("\n=== TEST 9: Decode Turbo (28-SM Top-K, Leviathan Rejection, UVA, W8A16 M=1..16) ===\n");
   CHECK_CUDA(cudaSetDevice(0));
@@ -4082,18 +4186,17 @@ void test_decode_turbo_kernels() {
 // TEST 10: Track B — Fused AllReduce + HC-4 Inject + HC-PreMix (W8A16, W4A16, BF16)
 //          + Turbocharged M=6..16 W8A16 TC Decode Parity, Bit-Exactness & Perf!
 // ===========================================================================
-void test_single_row_projections() {
+void test_decode_row_projections() {
   constexpr int K = 2048;
   CudaStream stream;
   CHECK_OK(stream.create(0));
   DevBuf<uint8_t> ws(4ULL << 20);
-  DevBuf<uint16_t> a(2 * K);
-  auto row = to_bf16_vec(rand_vec(2 * K, 401));
-  std::copy_n(row.begin(), K, row.begin() + K);
-  a.copy_from(row);
+  constexpr int rows = kernels::kMaxSoloOrderRows;
+  DevBuf<uint16_t> a(rows * K);
+  a.copy_from(to_bf16_vec(rand_vec(rows * K, 401)));
   std::mt19937 rng(1785);
-  for (const int N : {256, 640, 2048, 4096}) {
-    DevBuf<uint16_t> result(N * 2), bias(N);
+  for (const int N : {256, 512, 640, 1024, 2048, 4096}) {
+    DevBuf<uint16_t> result(N * rows), bias(N);
     bias.copy_from(to_bf16_vec(rand_vec(N, 905, 0.2f)));
     for (bool w4 : {false, true}) {
       const int g = w4 ? 64 : 128;
@@ -4116,29 +4219,135 @@ void test_single_row_projections() {
                            {},
                            {},
                            {}};
-      auto run = [&](int m) {
+      // The same values stored in FP32 select the generic kernel.
+      // Compare different inputs per row and poison all unused output.
+      DevBuf<float> generic_scales(sc.count);
+      std::vector<float> fp(sc.count);
+      std::transform(scales.begin(), scales.end(), fp.begin(), f16_bits_to_f32);
+      generic_scales.copy_from(fp);
+      auto run = [&](int m, bool reference) {
         auto va = TensorView::make_contiguous(a.ptr, {m, K}, DType::BF16);
         auto vc = TensorView::make_contiguous(result.ptr, {m, N}, DType::BF16);
-        result.copy_from_zero();
-        CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count,
-                                                 stream.native_handle()));
+        auto weight = desc;
+        if (reference) {
+          weight.scales = w4 ? TensorView::make_contiguous(generic_scales.ptr, {K / g, N}, DType::FP32)
+                             : TensorView::make_contiguous(generic_scales.ptr, {N, K / g}, DType::FP32);
+        }
+        CHECK_CUDA(cudaMemsetAsync(result.ptr, reference ? 0 : 0xff, result.count * sizeof(uint16_t),
+                                   static_cast<cudaStream_t>(stream.native_handle())));
+        CHECK_OK(kernels::ops::quant_linear_bf16(va, weight, vc, false, ws.ptr, ws.count,
+                                                 stream.native_handle(), /*match_solo=*/true));
         CHECK_OK(stream.synchronize());
         return result.copy_to();
       };
       for (int pass = 0; pass < 2; ++pass) {
         if (pass) desc.bias = TensorView::make_contiguous(bias.ptr, {N}, DType::BF16);
-        const auto single = run(1), both = run(2);
-        for (int i = 0; i < N; ++i) {
-          if (single[i] != both[i] || single[i] != both[i + N]) {
-            std::fprintf(stderr, "W%d single-row projection mismatch N=%d bias=%d i=%d\n", w4 ? 4 : 8, N,
-                         pass, i);
-            std::exit(1);
+        const auto expected = run(rows, true);
+        for (int m = 1; m <= rows; ++m) {
+          const auto got = run(m, false);
+          for (int i = 0; i < rows * N; ++i) {
+            if (got[i] != (i < m * N ? expected[i] : 0xffff)) {
+              std::fprintf(stderr, "W%d projection mismatch M=%d N=%d bias=%d i=%d\n",
+                           w4 ? 4 : 8, m, N, pass, i);
+              std::exit(1);
+            }
           }
         }
       }
     }
   }
-  std::printf("  [PARITY] W8/W4 single-row projections match both batched rows exactly PASS\n");
+  std::printf("  [PARITY] W8/W4 decode projection rows 1..8 match generic kernels exactly PASS\n");
+}
+
+void test_grouped_decode_projections() {
+  CudaStream stream;
+  CHECK_OK(stream.create(0));
+  auto cs = stream.native_handle();
+  constexpr int K = 2048, rows = 4096 + 2048 + 256 + 256 + 640;
+  DevBuf<uint16_t> input(K), gates(32 * K), ref(6176), actual(6176);
+  DevBuf<uint8_t> workspace(1 << 20);
+  gates.copy_from(to_bf16_vec(rand_vec(gates.count, 444)));
+  auto x = TensorView::make_contiguous(input.ptr, {1, K}, DType::BF16);
+  QuantLinearDesc a, b;
+  a.in_features = b.in_features = K;
+  a.out_features = b.out_features = 16;
+  a.qweight = TensorView::make_contiguous(gates.ptr, {16, K}, DType::BF16);
+  b.qweight = TensorView::make_contiguous(gates.ptr + 16 * K, {16, K}, DType::BF16);
+  std::mt19937 rng(1708);
+  for (const bool w4 : {false, true}) {
+    const int g = w4 ? 64 : 128, words = K / (w4 ? 8 : 4);
+    DevBuf<uint32_t> weights(rows * words);
+    DevBuf<uint16_t> scales(rows * K / g);
+    std::vector<uint32_t> qw(weights.count);
+    for (auto& v : qw) v = rng();
+    weights.copy_from(qw);
+    std::vector<uint16_t> sf(scales.count);
+    for (auto& v : sf) v = f32_to_f16_bits((1 + rng() % 99) * (w4 ? 0.0008f : 0.00004f));
+    scales.copy_from(sf);
+    auto matrix = [&](int start, int n) {
+      QuantLinearDesc m;
+      m.in_features = K;
+      m.out_features = n;
+      m.scheme = w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128;
+      m.group_size = g;
+      auto* ptr = weights.ptr + start * words;
+      auto* sc = scales.ptr + start * K / g;
+      m.qweight = w4 ? TensorView::make_contiguous(ptr, {K / 16, n * 2}, DType::UINT32)
+                     : TensorView::make_contiguous(ptr, {n, K}, DType::INT8);
+      m.scales = w4 ? TensorView::make_contiguous(sc, {K / g, n}, DType::FP16)
+                    : TensorView::make_contiguous(sc, {n, K / g}, DType::FP16);
+      return m;
+    };
+    const auto q = matrix(0, 4096), z = matrix(4096, 2048);
+    const auto k = matrix(6144, 256), v = matrix(6400, 256), idx = matrix(6656, 640);
+    auto project = [&](const QuantLinearDesc& m, int offset) {
+      auto out = TensorView::make_contiguous(ref.ptr + offset, {1, m.out_features}, DType::BF16);
+      CHECK_OK(kernels::ops::quant_linear_bf16(x, m, out, false, workspace.ptr, workspace.count, cs));
+    };
+    auto dest = [&](int offset, int n) {
+      return TensorView::make_contiguous(actual.ptr + offset, {1, n}, DType::BF16);
+    };
+    for (int seed = 0; seed < 4; ++seed) {
+      input.copy_from(to_bf16_vec(rand_vec(K, 6442 + seed, 0.2f + seed)));
+      for (const bool qsa : {false, true}) {
+        ref.copy_from_zero();
+        actual.copy_from_zero();
+        project(q, 0);
+        bool launched = false;
+        if (qsa) {
+          project(k, 4096);
+          project(v, 4352);
+          project(idx, 4608);
+          auto oq = dest(0, 2048), og = dest(2048, 2048), ok = dest(4096, 256), ov = dest(4352, 256);
+          auto iq = dest(4608, 512), ik = dest(5120, 128);
+          CHECK_OK(kernels::ops::try_qsa_projections_m1(x, q, k, v, idx, oq, og, ok, ov, iq, ik, launched, cs));
+        } else {
+          project(z, 4096);
+          project(a, 6144);
+          project(b, 6160);
+          auto oq = dest(0, 4096), oz = dest(4096, 2048), oa = dest(6144, 16), ob = dest(6160, 16);
+          CHECK_OK(kernels::ops::try_deltanet_projections_m1(x, q, z, a, b, oq, oz, oa, ob, launched, cs));
+        }
+        CHECK_OK(stream.synchronize());
+        const auto reference = ref.copy_to(), result = actual.copy_to();
+        for (int i = 0; i < static_cast<int>(result.size()); ++i) {
+          const int j = (qsa && i < 4096) ? ((i % 2048) / 256 * 512 + i % 256 + (i / 2048) * 256) : i;
+          if (!launched || result[i] != reference[j]) {
+            std::fprintf(stderr, "W%d grouped %s mismatch at %d, seed %d (launched=%d)\n",
+                         w4 ? 4 : 8, qsa ? "QSA" : "DeltaNet", i, seed, int(launched));
+            std::exit(1);
+          }
+        }
+      }
+    }
+    auto irregular = q;
+    irregular.bias = dest(0, 4096);
+    bool launched = true;
+    auto oq = dest(0, 4096), oz = dest(4096, 2048), oa = dest(6144, 16), ob = dest(6160, 16);
+    CHECK_OK(kernels::ops::try_deltanet_projections_m1(x, irregular, z, a, b, oq, oz, oa, ob, launched, cs));
+    if (launched) std::exit(1);
+  }
+  std::printf("  [PARITY] grouped DeltaNet and QSA inputs match all separate W4/W8 projections PASS\n");
 }
 
 void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
@@ -4251,6 +4460,28 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
         double c = cosine_sim(got_sub, ref);
         if (c < 0.99995) {
           std::fprintf(stderr, "FATAL: W8A16 TC %s M=%d cos=%.6f < 0.99995\n", sh.name, M, c);
+          std::exit(1);
+        }
+      }
+
+      // TC verification and continuous batches have different reduction
+      // requirements. Compare the latter to independent one-row projections.
+      for (int m : {6, 7, 8}) {
+        DevBuf<uint16_t> x(size_t(m) * K), y(size_t(m) * N), ref(size_t(m) * N);
+        x.copy_from(to_bf16_vec(rand_vec(x.count, 1711 + m, 0.42f)));
+        auto vx = TensorView::make_contiguous(x.ptr, {m, K}, DType::BF16);
+        auto vy = TensorView::make_contiguous(y.ptr, {m, N}, DType::BF16);
+        auto vr = TensorView::make_contiguous(ref.ptr, {m, N}, DType::BF16);
+        CHECK_OK(kernels::ops::quant_linear_bf16(vx, desc, vy, false, ws.ptr, ws.count,
+                                                  cs, /*match_solo=*/true));
+        for (int r = 0; r < m; ++r) {
+          auto out = vr.slice_dim0(r, 1);
+          CHECK_OK(kernels::ops::quant_linear_bf16(vx.slice_dim0(r, 1), desc, out, false,
+                                                    ws.ptr, ws.count, cs));
+        }
+        CHECK_OK(strm.synchronize());
+        if (y.copy_to() != ref.copy_to()) {
+          std::fprintf(stderr, "FAIL W8 batched GEMV %s M=%d differs from solo\n", sh.name, m);
           std::exit(1);
         }
       }
@@ -4410,8 +4641,8 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
     auto fmx0 = (mode == 0) ? make_hc_w8(0, false) : make_hc_w4(0, false);
     auto fmx1 = (mode == 0) ? make_hc_w8(1, false) : make_hc_w4(1, false);
 
-    for (int32_t T : {1, 5, 8, 12, 16}) {
-      if (hc_only && T > 5) continue;
+    for (int32_t T : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
+      if (hc_only && T > kernels::kMaxSoloOrderRows) continue;
       auto p0_16 = to_bf16_vec(rand_vec(T * H, 12000 + mode * 100 + T, 0.3f));
       auto p1_16 = to_bf16_vec(rand_vec(T * H, 12100 + mode * 100 + T, 0.3f));
       auto hc_init = to_bf16_vec(rand_vec(T * HCD, 12200 + mode * 100 + T, 0.4f));
@@ -4483,22 +4714,28 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
       }
 
 
-      if (T == 1 && mode == 0) {
+      if (T == kernels::kMaxSoloOrderRows && mode == 0) {
         // Each epoch carries new data. Alternate the late device, interleave
         // ordinary mailbox traffic, then abort one unpaired call and reset.
+        // Each row advances independently. Cycle through every width
+        // and resume with all rows active immediately after the reset.
+        int rows = T;
         auto launch = [&](int rank) {
           CHECK_CUDA(cudaSetDevice(rank));
           if (rank == 0) {
             CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-                0, fp0.ptr, finj0.ptr, fhc0.ptr, hc0, eps, vfx0, vfinj0, 1,
-                ws0.ptr, ws0.count, s0.native_handle()));
+                0, fp0.ptr, finj0.ptr, fhc0.ptr, hc0, eps, vfx0.slice_dim0(0, rows),
+                vfinj0.slice_dim0(0, rows), rows,
+                ws0.ptr, ws0.count, s0.native_handle(), /*match_solo=*/true));
           } else {
             CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-                1, fp1.ptr, finj1.ptr, fhc1.ptr, hc1, eps, vfx1, vfinj1, 1,
-                ws1.ptr, ws1.count, s1.native_handle()));
+                1, fp1.ptr, finj1.ptr, fhc1.ptr, hc1, eps, vfx1.slice_dim0(0, rows),
+                vfinj1.slice_dim0(0, rows), rows,
+                ws1.ptr, ws1.count, s1.native_handle(), /*match_solo=*/true));
           }
         };
         for (int turn = 0; turn < 128; ++turn) {
+          rows = T - (turn * 5) % T;
           if (turn == 64) {
             comm.signal_abort();
             launch(0);
@@ -4511,14 +4748,14 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
             CHECK_OK(s0.synchronize());
             CHECK_OK(s1.synchronize());
           }
-          auto a = to_bf16_vec(rand_vec(H, 7800 + turn));
-          auto b = to_bf16_vec(rand_vec(H, 8100 + turn));
+          auto a = to_bf16_vec(rand_vec(T * H, 7800 + turn));
+          auto b = to_bf16_vec(rand_vec(T * H, 8100 + turn));
           fp0.copy_from(a);
           fp1.copy_from(b);
           fhc0.copy_from_zero();
           fhc1.copy_from_zero();
-          finj0.copy_from(std::vector<float>(HC, 1.0f));
-          finj1.copy_from(std::vector<float>(HC, 1.0f));
+          finj0.copy_from(std::vector<float>(T * HC, 1.0f));
+          finj1.copy_from(std::vector<float>(T * HC, 1.0f));
           launch(turn & 1);
           if (turn % 5 == 0) std::this_thread::sleep_for(std::chrono::microseconds(80));
           launch(1 - (turn & 1));
@@ -4529,10 +4766,10 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
             std::fprintf(stderr, "HC mailbox rank mismatch at turn %d\n", turn);
             std::exit(1);
           }
-          for (int i = 0; i < H; ++i) {
+          for (int i = 0; i < rows * H; ++i) {
             const float sum = bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]);
             for (int j = 0; j < HC; ++j) {
-              if (x[j * H + i] != f32_to_bf16_bits(sum)) {
+              if (x[(i / H * HC + j) * H + i % H] != f32_to_bf16_bits(sum)) {
                 std::fprintf(stderr, "Stale HC word at turn %d, index %d\n", turn, i);
                 std::exit(1);
               }
@@ -4541,53 +4778,52 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
         }
         fp0.copy_from(p0_16);
         fp1.copy_from(p1_16);
-        std::printf("  [PARITY] HC changing payloads, skew, abort and reset exact PASS\n");
+        std::printf("  [PARITY] HC changing widths, payloads, skew, abort and reset exact PASS\n");
       }
 
-      // Verify T=5 is 100% BIT-EXACT with 5x T=1 across wide-range multi-seed inputs + final_hc_mixer!
-      // Catches even a 1-ULP FP32 contraction/order drift (guarantees K=0 == K=4 greedy parity!).
-      if (T == 5) {
-        auto check_bitexact_5_vs_1 = [&](const char* sublbl,
+      // Every continuous batch shape must reproduce the one-row HC path.
+      if (T >= 2 && T <= kernels::kMaxSoloOrderRows) {
+        auto check_batch_vs_solo = [&](const char* sublbl,
                                          const HyperConnectionDesc& desc0,
                                          const HyperConnectionDesc& desc1,
                                          bool with_inj,
                                          uint32_t seed_base,
                                          float amp_scale) {
-          auto wp0 = rand_vec(5 * H, seed_base + 1, amp_scale);
-          auto wp1 = rand_vec(5 * H, seed_base + 2, amp_scale);
-          auto whc = rand_vec(5 * HCD, seed_base + 3, amp_scale * 1.5f);
-          auto winj = rand_vec(5 * HC, seed_base + 4, 1.5f);
+          auto wp0 = rand_vec(T * H, seed_base + 1, amp_scale);
+          auto wp1 = rand_vec(T * H, seed_base + 2, amp_scale);
+          auto whc = rand_vec(T * HCD, seed_base + 3, amp_scale * 1.5f);
+          auto winj = rand_vec(T * HC, seed_base + 4, 1.5f);
           // Inject realistic LLM channel outliers so BF16 rounding boundaries are heavily exercised
           for (size_t i = 0; i < wp0.size(); i += 97) { wp0[i] *= 8.0f; wp1[i] *= -7.0f; }
           for (size_t i = 0; i < whc.size(); i += 131) { whc[i] *= 9.0f; }
           auto wp0_16 = to_bf16_vec(wp0), wp1_16 = to_bf16_vec(wp1), whc_16 = to_bf16_vec(whc);
 
-          DevBuf<uint16_t> dp0(5 * H, 0), dp1(5 * H, 1);
+          DevBuf<uint16_t> dp0(T * H, 0), dp1(T * H, 1);
           dp0.copy_from(wp0_16); dp1.copy_from(wp1_16);
 
-          // Batched T=5 run
-          DevBuf<uint16_t> b5_hc0(5 * HCD, 0), b5_hc1(5 * HCD, 1), b5_x0(5 * H, 0), b5_x1(5 * H, 1);
-          DevBuf<float> b5_inj0(5 * HC, 0), b5_inj1(5 * HC, 1);
-          b5_hc0.copy_from(whc_16); b5_hc1.copy_from(whc_16);
-          b5_inj0.copy_from(winj);  b5_inj1.copy_from(winj);
-          auto vb5_x0 = TensorView::make_contiguous(b5_x0.ptr, {5, H}, DType::BF16, MemorySpace::Device, 0);
-          auto vb5_x1 = TensorView::make_contiguous(b5_x1.ptr, {5, H}, DType::BF16, MemorySpace::Device, 1);
-          auto vb5_i0 = with_inj ? TensorView::make_contiguous(b5_inj0.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
-          auto vb5_i1 = with_inj ? TensorView::make_contiguous(b5_inj1.ptr, {5, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
+          // Batched run
+          DevBuf<uint16_t> batch_hc0(T * HCD, 0), batch_hc1(T * HCD, 1), batch_x0(T * H, 0), batch_x1(T * H, 1);
+          DevBuf<float> batch_inj0(T * HC, 0), batch_inj1(T * HC, 1);
+          batch_hc0.copy_from(whc_16); batch_hc1.copy_from(whc_16);
+          batch_inj0.copy_from(winj);  batch_inj1.copy_from(winj);
+          auto vbatch_x0 = TensorView::make_contiguous(batch_x0.ptr, {T, H}, DType::BF16, MemorySpace::Device, 0);
+          auto vbatch_x1 = TensorView::make_contiguous(batch_x1.ptr, {T, H}, DType::BF16, MemorySpace::Device, 1);
+          auto vbatch_i0 = with_inj ? TensorView::make_contiguous(batch_inj0.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
+          auto vbatch_i1 = with_inj ? TensorView::make_contiguous(batch_inj1.ptr, {T, HC}, DType::FP32, MemorySpace::Device, 1) : TensorView{};
           CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-              0, dp0.ptr, b5_inj0.ptr, b5_hc0.ptr, desc0, eps, vb5_x0, vb5_i0, 5,
-              ws0.ptr, ws0.count, s0.native_handle()));
+              0, dp0.ptr, batch_inj0.ptr, batch_hc0.ptr, desc0, eps, vbatch_x0, vbatch_i0, T,
+              ws0.ptr, ws0.count, s0.native_handle(), /*match_solo=*/true));
           CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-              1, dp1.ptr, b5_inj1.ptr, b5_hc1.ptr, desc1, eps, vb5_x1, vb5_i1, 5,
-              ws1.ptr, ws1.count, s1.native_handle()));
+              1, dp1.ptr, batch_inj1.ptr, batch_hc1.ptr, desc1, eps, vbatch_x1, vbatch_i1, T,
+              ws1.ptr, ws1.count, s1.native_handle(), /*match_solo=*/true));
           CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
 
-          // 5x T=1 runs
-          DevBuf<uint16_t> s1_hc0(5 * HCD, 0), s1_hc1(5 * HCD, 1), s1_x0(5 * H, 0), s1_x1(5 * H, 1);
-          DevBuf<float> s1_inj0(5 * HC, 0), s1_inj1(5 * HC, 1);
+          // Independent one-row runs
+          DevBuf<uint16_t> s1_hc0(T * HCD, 0), s1_hc1(T * HCD, 1), s1_x0(T * H, 0), s1_x1(T * H, 1);
+          DevBuf<float> s1_inj0(T * HC, 0), s1_inj1(T * HC, 1);
           s1_hc0.copy_from(whc_16); s1_hc1.copy_from(whc_16);
           s1_inj0.copy_from(winj);  s1_inj1.copy_from(winj);
-          for (int32_t t = 0; t < 5; ++t) {
+          for (int32_t t = 0; t < T; ++t) {
             auto vx0 = TensorView::make_contiguous(s1_x0.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 0);
             auto vx1 = TensorView::make_contiguous(s1_x1.ptr + t * H, {1, H}, DType::BF16, MemorySpace::Device, 1);
             auto vi0 = with_inj ? TensorView::make_contiguous(s1_inj0.ptr + t * HC, {1, HC}, DType::FP32, MemorySpace::Device, 0) : TensorView{};
@@ -4601,26 +4837,26 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
           }
           CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
 
-          auto r5_hc = b5_hc0.copy_to(), r1_hc = s1_hc0.copy_to();
-          auto r5_x  = b5_x0.copy_to(),  r1_x  = s1_x0.copy_to();
-          auto r5_i  = b5_inj0.copy_to(), r1_i = s1_inj0.copy_to();
-          if (r5_hc != r1_hc || r5_x != r1_x || (with_inj && r5_i != r1_i)) {
+          auto batched_hc = batch_hc0.copy_to(), r1_hc = s1_hc0.copy_to();
+          auto batched_x  = batch_x0.copy_to(),  r1_x  = s1_x0.copy_to();
+          auto batched_i  = batch_inj0.copy_to(), r1_i = s1_inj0.copy_to();
+          if (batched_hc != r1_hc || batched_x != r1_x || (with_inj && batched_i != r1_i)) {
             std::fprintf(stderr,
-                         "FATAL: Fused AR+HC-PreMix (%s %s seed=%u) T=5 not BIT-EXACT with 5x(T=1)! "
+                         "FATAL: Fused AR+HC-PreMix (%s %s seed=%u) T=%d differs from independent rows "
                          "hc_eq=%d x_eq=%d inj_eq=%d\n",
-                         mname, sublbl, seed_base,
-                         int(r5_hc == r1_hc), int(r5_x == r1_x), int(!with_inj || r5_i == r1_i));
+                         mname, sublbl, seed_base, T,
+                         int(batched_hc == r1_hc), int(batched_x == r1_x), int(!with_inj || batched_i == r1_i));
             std::exit(1);
           }
         };
 
         // Original seed + 4 wide-range outlier seeds + final_hc_mixer (empty d_next_inj_out)
-        check_bitexact_5_vs_1("std-s0", hc0, hc1, true, 12000 + mode * 100 + 5, 0.4f);
-        check_bitexact_5_vs_1("wide-s1", hc0, hc1, true, 14100 + mode * 100, 1.5f);
-        check_bitexact_5_vs_1("wide-s2", hc0, hc1, true, 14200 + mode * 100, 3.0f);
-        check_bitexact_5_vs_1("wide-s3", hc0, hc1, true, 14300 + mode * 100, 0.85f);
-        check_bitexact_5_vs_1("final-mix", fmx0, fmx1, false, 14400 + mode * 100, 2.5f);
-        std::printf("  [PARITY] Fused AR+HC-PreMix %-18s T=5 == 5x(T=1) 5x-seed + final_mix BIT-EXACT PASS\n", mname);
+        check_batch_vs_solo("std-s0", hc0, hc1, true, 12000 + mode * 100 + 5, 0.4f);
+        check_batch_vs_solo("wide-s1", hc0, hc1, true, 14100 + mode * 100, 1.5f);
+        check_batch_vs_solo("wide-s2", hc0, hc1, true, 14200 + mode * 100, 3.0f);
+        check_batch_vs_solo("wide-s3", hc0, hc1, true, 14300 + mode * 100, 0.85f);
+        check_batch_vs_solo("final-mix", fmx0, fmx1, false, 14400 + mode * 100, 2.5f);
+        std::printf("  [PARITY] Fused AR+HC-PreMix %-18s T=%d vs solo + final_mix BIT-EXACT PASS\n", mname, T);
       }
 
       // Verify empty d_next_inj_out (final_hc_mixer) at T=1
@@ -4643,9 +4879,9 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
       }
     }
 
-    // CUDA Graph 80x Capture + Replay Benchmark: Fused vs Unfused across T = {1, 5, 8, 12, 16}!
-    for (int32_t T : {1, 5, 8, 12, 16}) {
-      if (hc_only && T != 1) continue;
+    // CUDA Graph 79 transitions per graph, including stable-order continuous batches.
+    for (int32_t T : {1, 2, 4, 5, 6, 7, 8, 12, 16}) {
+      if (hc_only && T > kernels::kMaxSoloOrderRows) continue;
       DevBuf<uint16_t> bp0(T * H, 0), bp1(T * H, 1), bhc0(T * HCD, 0), bhc1(T * HCD, 1);
       DevBuf<uint16_t> bx0(T * H, 0), bx1(T * H, 1);
       DevBuf<float> binj0(T * HC, 0), binj1(T * HC, 1);
@@ -4700,7 +4936,7 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
       CHECK_OK(fg0.begin_capture(s0));
       for (int i = 0; i < kOps; ++i) {
         CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-            0, bp0.ptr, binj0.ptr, bhc0.ptr, hc0, eps, vbx0, vbinj0, T, ws0.ptr, ws0.count, s0.native_handle()));
+            0, bp0.ptr, binj0.ptr, bhc0.ptr, hc0, eps, vbx0, vbinj0, T, ws0.ptr, ws0.count, s0.native_handle(), /*match_solo=*/true));
       }
       CHECK_OK(fg0.end_capture(s0));
 
@@ -4708,7 +4944,7 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
       CHECK_OK(fg1.begin_capture(s1));
       for (int i = 0; i < kOps; ++i) {
         CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
-            1, bp1.ptr, binj1.ptr, bhc1.ptr, hc1, eps, vbx1, vbinj1, T, ws1.ptr, ws1.count, s1.native_handle()));
+            1, bp1.ptr, binj1.ptr, bhc1.ptr, hc1, eps, vbx1, vbinj1, T, ws1.ptr, ws1.count, s1.native_handle(), /*match_solo=*/true));
       }
       CHECK_OK(fg1.end_capture(s1));
 
@@ -4803,7 +5039,7 @@ void benchmark_long_indexer() {
   auto q128 = vq.slice_dim0(0, compare_rows);
   auto fused = ids.slice_dim0(0, compare_rows);
   auto unfused = ids.slice_dim0(compare_rows, compare_rows);
-  for (int length : {32768, 32773, 32800, 33024, 40959, 131071, 261888, 262144}) {
+  for (int length : {32768, 32773, 32800, 33024, 33280, 33536, 40959, 131071, 261888, 262144}) {
     cache.seq_len = length;
     const size_t small_ws = size_t(length / 4) * 128 * sizeof(uint16_t) + (4ULL << 20);
     CHECK_OK(kernels::qsa::qsa_indexer_topk(
@@ -4818,18 +5054,27 @@ void benchmark_long_indexer() {
       std::exit(1);
     }
   }
-  std::printf("  [PARITY] QSA fused vs cuBLAS, eight boundary lengths exact PASS\n");
+  std::printf("  [PARITY] QSA fused vs cuBLAS, ten boundary lengths exact PASS\n");
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--greedy-only") == 0) {
+    test_greedy_shards();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--projections-only") == 0) {
+    test_decode_row_projections();
+    test_grouped_decode_projections();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--prefill-comm-only") == 0) {
     test_prefill_comm();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--hc-only") == 0) {
-    test_single_row_projections();
+    test_decode_row_projections();
     test_v2_comm_and_w8a16_tc(true);
     return 0;
   }
@@ -4855,7 +5100,8 @@ int main(int argc, char** argv) {
   test_dual_gpu_comm();
   test_prefill_comm();
   test_ops_common();
-  test_single_row_projections();
+  test_decode_row_projections();
+  test_grouped_decode_projections();
   test_marlin_and_moe();
   test_gated_deltanet();
   test_qsa_sparse_attn();
@@ -4864,6 +5110,7 @@ int main(int argc, char** argv) {
   test_hc4_expand();
   test_qsa_norm_mrope();
   test_continuous_batching_b1_b4();
+  test_greedy_shards();
   test_decode_turbo_kernels();
   test_v2_comm_and_w8a16_tc();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");

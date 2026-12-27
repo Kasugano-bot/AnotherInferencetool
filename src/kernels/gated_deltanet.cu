@@ -1517,7 +1517,7 @@ __global__ void deltanet_chunk_out_rmsnorm_gated_kernel(
 // ===========================================================================
 __device__ int32_t g_deltanet_qk_sync[4096];
 
-template <bool kWeightFp32>
+template <bool kWeightFp32, bool kFixed>
 __global__ void deltanet_decode_batched_fused_kernel(
     const __nv_bfloat16* __restrict__ qkv_proj,       // [B, conv_dim]
     const __nv_bfloat16* __restrict__ z_proj,         // [B, Hv * 128]
@@ -1539,6 +1539,11 @@ __global__ void deltanet_decode_batched_fused_kernel(
     int32_t num_v_heads,
     int32_t conv_kernel_size,
     float eps) {
+  if constexpr (kFixed) {
+    num_k_heads = 8;
+    num_v_heads = 16;
+    conv_kernel_size = 4;
+  }
   constexpr int32_t kDim = 128;
   const int32_t hv = blockIdx.x;
   const int32_t b = blockIdx.y;
@@ -1567,6 +1572,23 @@ __global__ void deltanet_decode_batched_fused_kernel(
   __shared__ float s_q_wsum[4];
   __shared__ float s_k_wsum[4];
   __shared__ int32_t s_is_last;
+
+  // These reads are independent of the convolution. Start fetching the
+  // FP32 state while the warps compute and synchronize the Q/K/V values.
+  const int64_t ab_off = static_cast<int64_t>(b) * num_v_heads + hv;
+  const float beta = sigmoid_f32(bf16_to_f32(b_proj[ab_off]));
+  const float a_val = bf16_to_f32(a_proj[ab_off]);
+  const float neg_exp_a = -expf(load_scale_f32(a_log, hv, a_log_dtype));
+  const float dt_bias_val = load_scale_f32(dt_bias, hv, dt_bias_dtype);
+  const float decay = expf(neg_exp_a * softplus_f32(a_val + dt_bias_val));
+
+  float* s_head =
+      ssm_states_pool + (static_cast<int64_t>(slot) * num_v_heads + hv) * (static_cast<int64_t>(kDim) * kDim);
+  const int32_t kd_base = grp * 32;
+
+  float state[32];
+  #pragma unroll
+  for (int r = 0; r < 32; ++r) state[r] = s_head[(kd_base + r) * kDim + d];
 
   // Step 1: Concurrent Causal Conv1D (k=4) + SiLU for Q (grp 0), K (grp 1), V (grp 2)
   __nv_bfloat16* qk_st_ptr = nullptr;
@@ -1646,22 +1668,11 @@ __global__ void deltanet_decode_batched_fused_kernel(
   }
 
   // Step 3: Decay + Delta Update on S[slot, hv, 128, 128] FP32 (512 threads = 4 groups x 128 coalesced cols)
-  const int64_t ab_off = static_cast<int64_t>(b) * num_v_heads + hv;
-  const float beta = sigmoid_f32(bf16_to_f32(b_proj[ab_off]));
-  const float a_val = bf16_to_f32(a_proj[ab_off]);
-  const float neg_exp_a = -expf(load_scale_f32(a_log, hv, a_log_dtype));
-  const float dt_bias_val = load_scale_f32(dt_bias, hv, dt_bias_dtype);
-  const float decay = expf(neg_exp_a * softplus_f32(a_val + dt_bias_val));
-
-  float* s_head =
-      ssm_states_pool + (static_cast<int64_t>(slot) * num_v_heads + hv) * (static_cast<int64_t>(kDim) * kDim);
-  const int32_t kd_base = grp * 32;
-
   float s_reg[32];
   float p_kv = 0.0f;
   #pragma unroll
   for (int r = 0; r < 32; ++r) {
-    float sv = s_head[(kd_base + r) * kDim + d] * decay;
+    float sv = state[r] * decay;
     s_reg[r] = sv;
     p_kv += sv * s_k[kd_base + r];
   }
@@ -2118,24 +2129,24 @@ Status deltanet_decode_batched(const TensorView& qkv_proj,
 
   dim3 grid(params.num_v_heads_local, batch_size);
   cudaStream_t stream = as_stream(cuda_stream);
+  const bool fixed = params.num_k_heads_local == 8 && params.num_v_heads_local == 16 &&
+                     params.conv_kernel_size == 4;
+  auto launch = [&]<bool kWeightFp32, bool kFixed>() {
+    deltanet_decode_batched_fused_kernel<kWeightFp32, kFixed><<<grid, 512, 0, stream>>>(
+        qkv_proj.as<__nv_bfloat16>(), z_proj.as<__nv_bfloat16>(),
+        conv_weight.as<__nv_bfloat16>(), a_proj.as<__nv_bfloat16>(), b_proj.as<__nv_bfloat16>(),
+        a_log.data, a_log.dtype, dt_bias.data, dt_bias.dtype, norm_weight.data,
+        ssm_states_pool.as<float>(), conv_states_pool.as<__nv_bfloat16>(),
+        d_slot_ids, out_bf16.as<__nv_bfloat16>(),
+        batch_size, max_slots, params.num_k_heads_local, params.num_v_heads_local,
+        params.conv_kernel_size, params.eps);
+  };
   if (norm_weight.dtype == DType::FP32) {
-    deltanet_decode_batched_fused_kernel<true><<<grid, 512, 0, stream>>>(
-        qkv_proj.as<__nv_bfloat16>(), z_proj.as<__nv_bfloat16>(),
-        conv_weight.as<__nv_bfloat16>(), a_proj.as<__nv_bfloat16>(), b_proj.as<__nv_bfloat16>(),
-        a_log.data, a_log.dtype, dt_bias.data, dt_bias.dtype, norm_weight.data,
-        ssm_states_pool.as<float>(), conv_states_pool.as<__nv_bfloat16>(),
-        d_slot_ids, out_bf16.as<__nv_bfloat16>(),
-        batch_size, max_slots, params.num_k_heads_local, params.num_v_heads_local,
-        params.conv_kernel_size, params.eps);
+    if (fixed) launch.template operator()<true, true>();
+    else launch.template operator()<true, false>();
   } else {
-    deltanet_decode_batched_fused_kernel<false><<<grid, 512, 0, stream>>>(
-        qkv_proj.as<__nv_bfloat16>(), z_proj.as<__nv_bfloat16>(),
-        conv_weight.as<__nv_bfloat16>(), a_proj.as<__nv_bfloat16>(), b_proj.as<__nv_bfloat16>(),
-        a_log.data, a_log.dtype, dt_bias.data, dt_bias.dtype, norm_weight.data,
-        ssm_states_pool.as<float>(), conv_states_pool.as<__nv_bfloat16>(),
-        d_slot_ids, out_bf16.as<__nv_bfloat16>(),
-        batch_size, max_slots, params.num_k_heads_local, params.num_v_heads_local,
-        params.conv_kernel_size, params.eps);
+    if (fixed) launch.template operator()<false, true>();
+    else launch.template operator()<false, false>();
   }
   return cuda_status(cudaGetLastError(), "deltanet_decode_batched_fused_kernel");
 }

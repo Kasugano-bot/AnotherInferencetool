@@ -1,4 +1,5 @@
 #include "ait/comm.h"
+#include "ait/kernels.h"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -16,20 +17,13 @@
 #include <string>
 
 namespace ait::kernels::ops {
-Status hc_pre_mix_bf16(const TensorView& hc_stream_in,
-                       const HyperConnectionDesc& hc,
-                       TensorView& block_input_out,
-                       TensorView& inj_weights_out,
-                       float eps,
-                       void* workspace,
-                       size_t workspace_bytes,
-                       void* cuda_stream);
 Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
                                   const HyperConnectionDesc& hc,
                                   TensorView& block_input_out,
                                   void* workspace,
                                   size_t workspace_bytes,
-                                  void* cuda_stream);
+                                  void* cuda_stream,
+                                  bool match_solo);
 }  // namespace ait::kernels::ops
 
 namespace ait::comm {
@@ -37,9 +31,13 @@ namespace ait::comm {
 namespace {
 
 constexpr size_t kSmallMaxBytes = 65536;  // 64 KiB fast single-barrier path (covers Decode T=1..16 & Batched MTP!)
-// The single-token HC path posts 1024 self-contained epoch/payload pairs
-// in a disjoint, naturally aligned part of each pinned mailbox.
-constexpr size_t kTaggedBytes = 1024 * sizeof(uint64_t);
+// Each tagged HC row owns its own ping-pong payload and epoch. Row zero
+// can therefore alternate between solo and batched calls without letting
+// a larger batch consume a stale word from a previous round.
+constexpr int kTaggedRows = kernels::kMaxSoloOrderRows;
+constexpr size_t kTaggedRowBytes = 1024 * sizeof(uint64_t);
+constexpr size_t kTaggedBytes = kTaggedRows * kTaggedRowBytes;
+constexpr size_t kSmallEpochBytes = (1 + kTaggedRows) * sizeof(uint32_t);
 constexpr int kLargeBlocks = 28;          // Matches RTX 3060 28 SMs for multi-MB Prefill AllReduce
 constexpr int kPrefillWindow = 4;          // 4 KiB of FP8 payload per tile, per CTA
 constexpr int kFlagStrideU32 = 32;        // 128 bytes per flag -> zero false sharing on PCIe cache lines
@@ -860,6 +858,7 @@ __device__ __forceinline__ float max16_bf16_u4(uint4 v0, uint4 v1) {
   return m;
 }
 
+template <bool kQwen>
 __global__ void allreduce_hc_inject_large_fp8_kernel(
     const __nv_bfloat16* __restrict__ d_partial_in,
     const float* __restrict__ d_inj_weights,
@@ -878,7 +877,11 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
     uint32_t* __restrict__ d_block_epochs,
     const uint32_t* __restrict__ d_abort_flag,
     uint32_t* __restrict__ d_timed_out,
-    uint64_t max_spin_cycles) {
+    uint64_t max_spin_cycles, bool skip_fence) {
+  if constexpr (kQwen) {
+    hidden_size = 2048;
+    hc_count = 4;
+  }
   const int bid = blockIdx.x;
   __shared__ uint32_t s_epoch;
   __shared__ int s_aborted;
@@ -971,8 +974,9 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-      __threadfence_system();
-      st_release_sys_u32(my_flag + window, epoch);
+      // The CTA barrier orders the payload and scales before the
+      // system release. Retain the explicit fence for forced-fence runs.
+      publish_epoch_sys(my_flag + window, epoch, skip_fence);
       if (!spin_wait_epoch(peer_flag + window, epoch, d_abort_flag, d_timed_out, max_spin_cycles)) {
         s_aborted = 1;
       }
@@ -1250,7 +1254,7 @@ __device__ __forceinline__ uint32_t add_hc_pair(uint32_t a, uint64_t b) {
   return *reinterpret_cast<const uint32_t*>(&sum);
 }
 
-template <bool kSingle>
+template <bool kTagged, bool kMulti = false>
 __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_kernel(
     const __nv_bfloat16* __restrict__ d_partial_in,
     const float* d_prev_inj_weights,
@@ -1276,7 +1280,26 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     uint32_t* __restrict__ d_timed_out,
     uint64_t max_spin_cycles,
     uint32_t spin_backoff_ns,
-    bool skip_fence) {
+    bool skip_fence,
+    const uint8_t* down_weight, const uint8_t* up_weight, int weight_bytes) {
+  if constexpr (kTagged) {
+    // Let the PCIe stores from the leading row CTAs leave before fetching
+    // packed HC weights into L2 on idle SMs. The next GEMV is independent
+    // of cache residency. Keep more of L2 free for multi-row W8 inputs.
+    const int rows = kMulti ? num_tokens : 1;
+    if (blockIdx.x >= rows) {
+      const bool w4 = weight_bytes == (1 << 20);
+      const int budget = kMulti && !w4 ? (512 << 10) : (2 << 20);
+      __nanosleep(kMulti ? (w4 ? 4000 : 2500) : 1200);
+      constexpr int line = kMulti ? 128 : 64;
+      const int first = ((blockIdx.x - rows) * blockDim.x + threadIdx.x) * line;
+      const int stride = (gridDim.x - rows) * blockDim.x * line;
+      for (int i = first; i < budget; i += stride) {
+        prefetch_l2_line(i < weight_bytes ? down_weight + i : up_weight + (i - weight_bytes));
+      }
+      return;
+    }
+  }
   constexpr int32_t H = 2048;
   constexpr int32_t HC = 4;
   constexpr int kThreads = 512;
@@ -1285,6 +1308,18 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
   constexpr int kVectors = 256 / kStreamThreads;
   constexpr int32_t VEC_H = 256;
 
+  static_assert(!kMulti || kTagged);
+  const int row = kMulti ? blockIdx.x : 0;
+  if constexpr (kMulti) {
+    d_partial_in += row * H;
+    d_prev_inj_weights += row * HC;
+    d_hc_stream_inout += row * HC * H;
+    d_hnorm_out += row * HC * H;
+    if (d_next_inj_out) {
+      d_next_inj_out = static_cast<uint8_t*>(d_next_inj_out) +
+                       row * HC * (next_inj_fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
+    }
+  }
   __shared__ uint32_t s_epoch;
   __shared__ int s_aborted;
   __shared__ float s_prev_inj[16][4];
@@ -1297,10 +1332,16 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
   const int32_t stid = tid % kStreamThreads;
   const int32_t sw = stid >> 5;
   const bool inject = d_next_inj_w != nullptr && d_next_inj_out != nullptr;
-  const int tokens = kSingle ? 1 : num_tokens;
+  const int tokens = kTagged ? 1 : num_tokens;
+  // Read the local pair in parallel with the epoch and injection weights.
+  uint32_t lv0 = 0, lv1 = 0;
+  if constexpr (kTagged) {
+    lv0 = reinterpret_cast<const uint32_t*>(d_partial_in)[tid];
+    lv1 = reinterpret_cast<const uint32_t*>(d_partial_in)[tid + kThreads];
+  }
   if (tid == 0) {
-    uint32_t ep = d_epoch[kSingle ? 1 : 0] + 1u;
-    d_epoch[kSingle ? 1 : 0] = ep;
+    uint32_t ep = d_epoch[kTagged ? 1 + row : 0] + 1u;
+    d_epoch[kTagged ? 1 + row : 0] = ep;
     s_epoch = ep;
     s_aborted = 0;
   }
@@ -1321,17 +1362,23 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
   uint4* my_vec = reinterpret_cast<uint4*>(my_mb);
   const uint4* peer_vec = reinterpret_cast<const uint4*>(peer_mb);
 
-  uint32_t lv0 = 0, lv1 = 0;
-  if constexpr (kSingle) {
-    auto* dst = reinterpret_cast<uint64_t*>(my_mb + kSmallMaxBytes);
-    lv0 = reinterpret_cast<const uint32_t*>(d_partial_in)[tid];
-    lv1 = reinterpret_cast<const uint32_t*>(d_partial_in)[tid + kThreads];
+  if constexpr (kTagged) {
+    auto* dst = reinterpret_cast<uint64_t*>(my_mb + kSmallMaxBytes + row * kTaggedRowBytes);
     send_hc_word(dst + tid, lv0, epoch);
     send_hc_word(dst + tid + kThreads, lv1, epoch);
   } else {
     for (size_t i = tid; i < total_vec; i += kThreads) my_vec[i] = in_vec[i];
   }
   __syncthreads();
+
+  // All lanes have published both halves. Start the first PCIe read
+  // before the independent weight loads, then retry only stale epochs.
+  const auto* src = reinterpret_cast<const uint64_t*>(peer_mb + kSmallMaxBytes + row * kTaggedRowBytes);
+  uint64_t v0 = 0, v1 = 0;
+  if constexpr (kTagged) {
+    v0 = read_hc_word(src + tid);
+    v1 = read_hc_word(src + tid + kThreads);
+  }
 
   // Each warp owns a fixed part of one HC stream, for both normalization
   // and all four next-injection dots. Issue its independent weight reads
@@ -1340,7 +1387,7 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
   #pragma unroll
   for (int it = 0; it < kVectors; ++it) {
     const int vi = s * VEC_H + stid + it * kStreamThreads;
-    if constexpr (kSingle) {
+    if constexpr (kTagged) {
       current[it] = reinterpret_cast<const uint4*>(d_hc_stream_inout)[vi];
     }
     if (!norm_w_fp32) scale[it] = __ldg(reinterpret_cast<const uint4*>(d_hc_norm_w) + vi);
@@ -1352,16 +1399,9 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     }
   }
 
-  if constexpr (kSingle) {
-    // Each side must consume this epoch before it can post the next one.
-    // Send both halves for every lane before polling to guarantee
-    // progress even when the two GPUs arrive at different times.
-    const auto* src = reinterpret_cast<const uint64_t*>(peer_mb + kSmallMaxBytes);
+  if constexpr (kTagged) {
     uint64_t t0 = 0;
-    uint64_t v0, v1;
     for (unsigned iter = 1;; ++iter) {
-      v0 = read_hc_word(src + tid);
-      v1 = read_hc_word(src + tid + kThreads);
       if (uint32_t(v0 >> 32) == epoch && uint32_t(v1 >> 32) == epoch) break;
       if (spin_backoff_ns) __nanosleep(spin_backoff_ns);
       if ((iter & 255u) == 0) {
@@ -1376,6 +1416,8 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
           break;
         }
       }
+      v0 = read_hc_word(src + tid);
+      v1 = read_hc_word(src + tid + kThreads);
     }
     reinterpret_cast<uint32_t*>(s_y)[tid] = add_hc_pair(lv0, v0);
     reinterpret_cast<uint32_t*>(s_y)[tid + kThreads] = add_hc_pair(lv1, v1);
@@ -1389,7 +1431,7 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
   if (s_aborted) return;
 
   for (int32_t t = 0; t < tokens; ++t) {
-    if constexpr (!kSingle) {
+    if constexpr (!kTagged) {
       if (tid < VEC_H) {
         const size_t idx = static_cast<size_t>(t) * VEC_H + tid;
         reinterpret_cast<uint4*>(s_y)[tid] = add_bf16x8_u4(in_vec[idx], ld_cv_u4(&peer_vec[idx]));
@@ -1406,7 +1448,7 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     #pragma unroll
     for (int it = 0; it < kVectors; ++it) {
       const int32_t vi = stid + it * kStreamThreads;
-      uint4 cur = kSingle ? current[it] : hc_sv[vi];
+      uint4 cur = kTagged ? current[it] : hc_sv[vi];
       uint4 yv = y_sv[vi];
       __nv_bfloat162* c2 = reinterpret_cast<__nv_bfloat162*>(&cur);
       const __nv_bfloat162* y2 = reinterpret_cast<const __nv_bfloat162*>(&yv);
@@ -2878,7 +2920,7 @@ struct DualGpuComm::Impl {
   uint64_t max_spin_cycles[2] = {18000000000ULL, 18000000000ULL};
 
   // Device-resident monotonic epoch counters (enables 100% CUDA Graph capture!)
-  uint32_t* d_epoch_small[2] = {};  // per rank [ordinary, tagged single-token HC]
+  uint32_t* d_epoch_small[2] = {};  // per rank [ordinary, tagged row 0, ..., tagged row 7]
   uint32_t* d_epoch_large[2] = {};
 
   // Scratch device buffer per GPU for large all_reduce_rmsnorm_bf16
@@ -2894,6 +2936,7 @@ struct DualGpuComm::Impl {
   bool skip_sys_fence = true;        // PTX 7.0+ st.release.sys.global.u32 is a full system release
   bool enable_coop_hc_ar = true;
   bool enable_tagged_hc = true;
+  bool prefetch_hc = true;
   bool enable_l2_prefetch = false;   // Proven faster without speculative L2 prefetch across T=1..16
   int coop_grid_override = 0;        // Optional diagnostic override via AIT_COOP_GRID_OVERRIDE
   int coop_blocks_w8_m1[2][2] = {};  // [rank][is_fp8]
@@ -2991,6 +3034,9 @@ Status DualGpuComm::init(int gpu0, int gpu1, CommTransport requested, size_t max
   if (const char* env = std::getenv("AIT_DISABLE_TAGGED_HC");
       env && env[0] == '1') {
     impl_->enable_tagged_hc = false;
+  }
+  if (const char* env = std::getenv("AIT_DISABLE_HC_PREFETCH"); env && env[0] == '1') {
+    impl_->prefetch_hc = false;
   }
   if (const char* env_nc = std::getenv("AIT_DISABLE_COOP_HC_AR");
       env_nc != nullptr && env_nc[0] == '1') {
@@ -3109,9 +3155,9 @@ Status DualGpuComm::init(int gpu0, int gpu1, CommTransport requested, size_t max
                   "cudaHostGetDevicePointer(ctrl_flags)");
     if (!st) { shutdown(); return st; }
 
-    st = cuda_err(cudaMalloc(&impl_->d_epoch_small[r], 2 * sizeof(uint32_t)), "cudaMalloc(epoch_small)");
+    st = cuda_err(cudaMalloc(&impl_->d_epoch_small[r], kSmallEpochBytes), "cudaMalloc(epoch_small)");
     if (!st) { shutdown(); return st; }
-    st = cuda_err(cudaMemset(impl_->d_epoch_small[r], 0, 2 * sizeof(uint32_t)), "cudaMemset(epoch_small)");
+    st = cuda_err(cudaMemset(impl_->d_epoch_small[r], 0, kSmallEpochBytes), "cudaMemset(epoch_small)");
     if (!st) { shutdown(); return st; }
 
     st = cuda_err(cudaMalloc(&impl_->d_epoch_large[r], kLargeBlocks * sizeof(uint32_t)),
@@ -3476,27 +3522,31 @@ Status DualGpuComm::all_reduce_hc_inject_bf16(int gpu_id,
     int32_t t_off = 0;
     while (t_off < num_tokens) {
       int32_t t_chunk = (num_tokens - t_off > max_toks) ? max_toks : (num_tokens - t_off);
-      allreduce_hc_inject_large_fp8_kernel<<<kLargeBlocks, 256, 0, stream>>>(
-          reinterpret_cast<const __nv_bfloat16*>(d_partial_in) +
-              static_cast<size_t>(t_off) * hidden_size,
-          reinterpret_cast<const float*>(d_inj_weights) + static_cast<size_t>(t_off) * hc_count,
-          reinterpret_cast<__nv_bfloat16*>(d_hc_stream_inout) +
-              static_cast<size_t>(t_off) * hc_count * hidden_size,
-          t_chunk,
-          hidden_size,
-          hc_count,
-          impl_->large_mb_dev[r][r][0],
-          impl_->large_mb_dev[r][r][1],
-          impl_->large_mb_dev[r][p][0],
-          impl_->large_mb_dev[r][p][1],
-          impl_->large_flag_ptr(r, r, 0),
-          impl_->large_flag_ptr(r, r, 1),
-          impl_->large_flag_ptr(r, p, 0),
-          impl_->large_flag_ptr(r, p, 1),
-          impl_->d_epoch_large[r],
-          impl_->abort_flag_ptr(r),
-          impl_->timed_out_ptr(r),
-          impl_->max_spin_cycles[r]);
+      auto launch = [&]<bool kQwen>() {
+        allreduce_hc_inject_large_fp8_kernel<kQwen><<<kLargeBlocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(d_partial_in) +
+                static_cast<size_t>(t_off) * hidden_size,
+            reinterpret_cast<const float*>(d_inj_weights) + static_cast<size_t>(t_off) * hc_count,
+            reinterpret_cast<__nv_bfloat16*>(d_hc_stream_inout) +
+                static_cast<size_t>(t_off) * hc_count * hidden_size,
+            t_chunk,
+            hidden_size,
+            hc_count,
+            impl_->large_mb_dev[r][r][0],
+            impl_->large_mb_dev[r][r][1],
+            impl_->large_mb_dev[r][p][0],
+            impl_->large_mb_dev[r][p][1],
+            impl_->large_flag_ptr(r, r, 0),
+            impl_->large_flag_ptr(r, r, 1),
+            impl_->large_flag_ptr(r, p, 0),
+            impl_->large_flag_ptr(r, p, 1),
+            impl_->d_epoch_large[r],
+            impl_->abort_flag_ptr(r),
+            impl_->timed_out_ptr(r),
+            impl_->max_spin_cycles[r], impl_->skip_sys_fence);
+      };
+      if (hidden_size == 2048 && hc_count == 4) launch.template operator()<true>();
+      else launch.template operator()<false>();
       st = cuda_err(cudaGetLastError(), "allreduce_hc_inject_large_fp8_kernel");
       if (!st) return st;
       t_off += t_chunk;
@@ -3551,7 +3601,8 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
                                                       int32_t num_tokens,
                                                       void* workspace,
                                                       size_t workspace_bytes,
-                                                      void* cuda_stream) {
+                                                      void* cuda_stream,
+                                                      bool match_solo) {
   if (!initialized_ || !impl_) return Status::error("DualGpuComm not initialized");
   if (num_tokens <= 0) return Status::ok();
   const int32_t H = next_hc.hidden_size;
@@ -3573,11 +3624,20 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
                         ((reinterpret_cast<uintptr_t>(d_hc_stream_inout) & 15u) == 0) &&
                         ((reinterpret_cast<uintptr_t>(workspace) & 15u) == 0);
 
-  // Fast Path 1: 1-Kernel High-Occupancy Cooperative Fused AllReduce + HC-Inject + RMSNorm
-  //              + Next-Inject + W_down+SiLU + W_up+Sigmoid*H_norm+Mean (T = 2..16, W8A16 or W4A16!)
-  //              (For T == 1, Fast Path 2 below eliminates grid.sync() overhead and wins by ~0.3 ms/step
-  //               while preserving 100% bit-exact T=1 == T=2..5 reduction order!)
-  if (impl_->enable_coop_hc_ar && ptr16_ok &&
+  // For 2..5 rows on the dedicated pair, the tagged exchange with
+  // separate projections is faster than stopping the grid at each phase.
+  // Continuous batches of 6..8 rows also need solo-order GEMV. Preserve
+  // the existing cooperative tensor-core path for other large batches.
+  const bool tagged = impl_->enable_tagged_hc && impl_->use_small_mb_wb && impl_->skip_sys_fence;
+  const auto scheme = next_hc.input_mix_down.scheme;
+  const bool packed = scheme == next_hc.input_mix_up.scheme &&
+                      (scheme == QuantScheme::MarlinW4A16_G64 ||
+                       (scheme == QuantScheme::W8A16_G128 &&
+                        next_hc.input_mix_down.qweight.dtype == DType::INT8 &&
+                        next_hc.input_mix_up.qweight.dtype == DType::INT8));
+  const bool solo_gemv = (match_solo && num_tokens > 5 && num_tokens <= kernels::kMaxSoloOrderRows) ||
+                         (tagged && packed && num_tokens <= 5);
+  if (!solo_gemv && impl_->enable_coop_hc_ar && ptr16_ok &&
       num_tokens >= 2 && num_tokens <= 16 && HC == 4 && H == 2048 && lowrank == 256 &&
       workspace != nullptr && workspace_bytes >= kCoopMinWsBytes &&
       next_hc.input_mix_down.bias.empty() && next_hc.input_mix_up.bias.empty()) {
@@ -3725,7 +3785,7 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
   }
 
   // Fast Path 2 (Design A / BF16 / non-cooperative fallback for T <= 16, HC=4, H=2048):
-  // Single-block fused AllReduce + HC-Inject + GroupedRMSNorm_1p + Next-Inject -> hc_pre_mix_from_hnorm_bf16
+  // One CTA per tagged row, or a single CTA for the ordinary mailbox.
   if (ptr16_ok && num_tokens >= 1 && num_tokens <= 16 && HC == 4 && H == 2048 && lowrank <= 512 &&
       workspace != nullptr) {
     const size_t hn_bytes = (static_cast<size_t>(num_tokens) * 8192 * 2 + 255ULL) & ~255ULL;
@@ -3734,8 +3794,17 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
       uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
       TensorView h_norm = TensorView::make_contiguous(
           ws, {num_tokens, 8192}, DType::BF16, MemorySpace::Device, static_cast<int8_t>(gpu_id));
-      auto launch = [&]<bool kSingle>() {
-        allreduce_hc_inject_norm_inject_small_kernel<kSingle><<<1, 512, 0, stream>>>(
+      const auto& down = next_hc.input_mix_down.qweight;
+      const auto& up = next_hc.input_mix_up.qweight;
+      const size_t bytes = down.nbytes();
+      const bool prefetch = num_tokens <= (bytes == (1U << 20) ? 6 : 4) &&
+                            impl_->prefetch_hc && packed && lowrank == 256 &&
+                            down.data && up.data && up.nbytes() == bytes &&
+                            (bytes == (1U << 20) || bytes == (2U << 20));
+      auto launch = [&]<bool kTagged, bool kMulti = false>() {
+        // Split the launch between PCIe rows and speculative reads.
+        const int rows = (kMulti ? num_tokens : 1) + (kTagged && prefetch ? (kMulti ? 17 : 41) : 0);
+        allreduce_hc_inject_norm_inject_small_kernel<kTagged, kMulti><<<rows, 512, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(d_partial_in),
             reinterpret_cast<const float*>(d_prev_inj_weights),
             reinterpret_cast<__nv_bfloat16*>(d_hc_stream_inout),
@@ -3760,10 +3829,16 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
             impl_->timed_out_ptr(r),
             impl_->max_spin_cycles[r],
             impl_->spin_backoff_ns,
-            impl_->skip_sys_fence);
+            impl_->skip_sys_fence, down.as<uint8_t>(), up.as<uint8_t>(), static_cast<int>(bytes));
       };
-      if (num_tokens == 1 && impl_->enable_tagged_hc && impl_->use_small_mb_wb && impl_->skip_sys_fence) {
+      // In-place FP32 injection is row-local. A packed BF16 result could
+      // overwrite another CTA's FP32 input, so retain the serial fallback.
+      const bool row_local = d_next_inj_out.empty() || d_next_inj_out.dtype == DType::FP32 ||
+                             d_next_inj_out.data != d_prev_inj_weights;
+      if (tagged && num_tokens == 1) {
         launch.template operator()<true>();
+      } else if (tagged && row_local && num_tokens <= kTaggedRows) {
+        launch.template operator()<true, true>();
       } else {
         launch.template operator()<false>();
       }
@@ -3774,7 +3849,7 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
         impl_->ar_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
       }
       return ait::kernels::ops::hc_pre_mix_from_hnorm_bf16(
-          h_norm, next_hc, d_next_x_out, ws + hn_bytes, workspace_bytes - hn_bytes, cuda_stream);
+          h_norm, next_hc, d_next_x_out, ws + hn_bytes, workspace_bytes - hn_bytes, cuda_stream, match_solo);
     }
   }
 
@@ -3787,7 +3862,8 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
       d_hc_stream_inout, {num_tokens, HC * H}, DType::BF16,
       MemorySpace::Device, static_cast<int8_t>(gpu_id));
   return ait::kernels::ops::hc_pre_mix_bf16(
-      hc_view, next_hc, d_next_x_out, d_next_inj_out, rms_eps, workspace, workspace_bytes, cuda_stream);
+      hc_view, next_hc, d_next_x_out, d_next_inj_out, rms_eps, workspace, workspace_bytes,
+      cuda_stream, match_solo);
 }
 
 Status DualGpuComm::all_gather_bf16(int gpu_id,
@@ -3942,7 +4018,7 @@ Status DualGpuComm::reset_state() {
   for (int r = 0; r < 2; ++r) {
     auto st = cuda_err(cudaSetDevice(impl_->gpus[r]), "cudaSetDevice(reset_state)");
     if (!st) return st;
-    st = cuda_err(cudaMemset(impl_->d_epoch_small[r], 0, 2 * sizeof(uint32_t)),
+    st = cuda_err(cudaMemset(impl_->d_epoch_small[r], 0, kSmallEpochBytes),
                   "cudaMemset(reset_epoch_small)");
     if (!st) return st;
     st = cuda_err(cudaMemset(impl_->d_epoch_large[r], 0, kLargeBlocks * sizeof(uint32_t)),

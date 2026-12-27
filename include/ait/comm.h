@@ -107,7 +107,8 @@ class DualGpuComm {
                                            int32_t num_tokens,
                                            void* workspace,
                                            size_t workspace_bytes,
-                                           void* cuda_stream);
+                                           void* cuda_stream,
+                                           bool match_solo = false);
 
   // AllGather along dim-1 (used for TP=2 lm_head logits or TP=2 ViT patches).
   Status all_gather_bf16(int gpu_id,

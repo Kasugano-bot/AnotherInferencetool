@@ -1,6 +1,7 @@
 #include "ait/kernels.h"
 #include "ait/pack_format.h"
 #include "cuda_helpers.cuh"
+#include "decode_projections.cuh"
 #include "prefill_tc_gemm.cuh"
 
 #include <cuda_bf16.h>
@@ -12,6 +13,7 @@
 #include <cmath>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 
 namespace ait::kernels::moe {
 
@@ -224,64 +226,95 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
 
 // Each lane dequantizes four weights for each of eight output columns.
 // Use the same FP16 product and FP32 accumulation for dense and MoE paths.
-__device__ __forceinline__ void marlin_accumulate_m1(const __nv_bfloat16* a, uint4 data, uint4 factors,
-                                                     float (&sums)[8]) {
+template <int kM = 1, int kStride = 0>
+__device__ __forceinline__ void marlin_accumulate(const __nv_bfloat16* a, uint4 data, uint4 factors,
+                                                   float (&sums)[kM * 8]) {
+  static_assert(kM == 1 || kStride > 0);
   const int t = threadIdx.x & 3;
   const uint32_t words[4] = {data.x, data.y, data.z, data.w};
   const __half* sc = reinterpret_cast<const __half*>(&factors);
-  const auto* v = reinterpret_cast<const __nv_bfloat162*>(a);
-  const __half2 a0 = __float22half2_rn(__bfloat1622float2(v[t]));
-  const __half2 a1 = __float22half2_rn(__bfloat1622float2(v[t + 4]));
+  __half2 a0[kM], a1[kM];
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+    const auto* v = reinterpret_cast<const __nv_bfloat162*>(a + m * kStride);
+    a0[m] = __float22half2_rn(__bfloat1622float2(v[t]));
+    a1[m] = __float22half2_rn(__bfloat1622float2(v[t + 4]));
+  }
 #pragma unroll
   for (int j = 0; j < 8; ++j) {
     const __half2 scale = __half2half2(sc[j]);
     const uint32_t word = words[j / 2] >> ((j & 1) * 8);
     const __half2 w0 = dequant_u4x2_to_f16x2(word, scale);
     const __half2 w1 = dequant_u4x2_to_f16x2(word >> 4, scale);
-    const float2 z = __half22float2(__hfma2(a0, w0, __hmul2(a1, w1)));
-    sums[j] += z.x + z.y;
+#pragma unroll
+    for (int m = 0; m < kM; ++m) {
+      const float2 z = __half22float2(__hfma2(a0[m], w0, __hmul2(a1[m], w1)));
+      sums[m * 8 + j] += z.x + z.y;
+    }
+  }
+}
+
+// Four lanes contribute to each column. The two padding words keep
+// simultaneous partial stores from aliasing the same shared-memory bank
+// when the number of active rows is a multiple of four.
+template <int kM, int kCols, int kSplit>
+__device__ __forceinline__ void store_marlin_partials(
+    const float (&sums)[kM * 8], int split, int w, int col,
+    float (&partial)[kSplit][8][kM * kCols * 8 + 2]) {
+#pragma unroll
+  for (int m = 0; m < kM; ++m) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      float v = sums[m * 8 + j];
+      v += __shfl_xor_sync(0xffffffffu, v, 1);
+      v += __shfl_xor_sync(0xffffffffu, v, 2);
+      if ((threadIdx.x & 3) == 0 && split < kSplit) {
+        partial[split][w][(m * 8 + j) * kCols + col] = v;
+      }
+    }
   }
 }
 
 // Retain the two-level split-K order while gathering all partials
 // inside the same CTA. Four lanes still own each Marlin K16 slice.
-template <int K, int kSplit, int kCols, bool kScaleSilu = false>
-__global__ void marlin_dense_g64_m1_kernel(const __nv_bfloat16* __restrict__ a,
+template <int K, int kSplit, int kCols, bool kScaleSilu = false,
+          DecodeLayout Layout = DecodeLayout::Linear, int kM = 1>
+__device__ __forceinline__ void marlin_dense_g64_tile(const __nv_bfloat16* __restrict__ a,
                                            const uint4* __restrict__ q, const uint4* __restrict__ scales,
                                            const __nv_bfloat16* __restrict__ bias,
-                                           __nv_bfloat16* __restrict__ out, int N, float factor) {
+                                           __nv_bfloat16* __restrict__ out, int N, float factor,
+                                           int block, __nv_bfloat16* other = nullptr) {
   static_assert(8 % kCols == 0 && 32 * kCols * kSplit <= 1024);
-  constexpr int kSize = kCols * 8;
+  static_assert(kM == 1 || Layout == DecodeLayout::Linear);
+  constexpr int kSize = kCols * 8, kRow = kM * kSize;
+  constexpr int kThreads = 32 * kCols * kSplit;
   constexpr int kTiles = (K / 16 + kSplit - 1) / kSplit;
   const int tid = threadIdx.x;
   const int t = tid & 3, col = (tid / 4) % kCols;
   const int w = (tid / (4 * kCols)) % 8, s = tid / (32 * kCols);
-  const int p = (blockIdx.x % (8 / kCols)) * kCols;
-  const int n0 = (blockIdx.x / (8 / kCols)) * 64;
+  const int p = (block % (8 / kCols)) * kCols;
+  const int n0 = (block / (8 / kCols)) * 64;
   const int pos = p + col;
-  float sums[8] = {};
+  float sums[kM * 8] = {};
 #pragma unroll 2
   for (int tk = w; tk < kTiles; tk += 8) {
     const int k = s * kTiles + tk;
     if (k >= K / 16) break;
     const uint4 data = __ldg(q + k * (N / 2) + n0 / 2 + pos * 4 + t);
     const uint4 factors = __ldg(scales + (k / 4) * (N / 8) + n0 / 8 + pos);
-    marlin_accumulate_m1(a + k * 16, data, factors, sums);
+    marlin_accumulate<kM, K>(a + k * 16, data, factors, sums);
   }
-  __shared__ float partial[kSplit][8][kSize];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    float v = sums[j];
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    if (t == 0) partial[s][w][col + j * kCols] = v;
-  }
+  // A grouped CTA may also have two extra warps for the six-way
+  // indexer. They produce no partials and still join both barriers.
+  __shared__ float partial[kSplit][8][kRow + 2];
+  store_marlin_partials<kM, kCols>(sums, s, w, col, partial);
   __syncthreads();
   // Reduce larger split counts in parallel. Read up to two slices
   // directly for the common projections, saving the second barrier.
   if constexpr (kSplit > 2) {
-    if (tid < kSize * kSplit) {
-      const int z = tid / kSize, id = tid % kSize;
+#pragma unroll
+    for (int j = tid; j < kRow * kSplit; j += kThreads) {
+      const int z = j / kRow, id = j % kRow;
       float sum = 0.0f;
 #pragma unroll
       for (int i = 0; i < 8; i++) sum += partial[z][i][id];
@@ -289,33 +322,68 @@ __global__ void marlin_dense_g64_m1_kernel(const __nv_bfloat16* __restrict__ a,
     }
     __syncthreads();
   }
-  if (tid < kSize) {
-    const int n = n0 + p + tid % kCols + (tid / kCols) * 8;
+#pragma unroll
+  for (int j = tid; j < kRow; j += kThreads) {
+    const int m = j / kSize, idx = j % kSize;
+    const int n = n0 + p + idx % kCols + (idx / kCols) * 8;
     float sum = 0.0f;
 #pragma unroll
     for (int z = 0; z < kSplit; z++) {
-      float val = partial[z][0][tid];
+      float val = partial[z][0][j];
       if constexpr (kSplit <= 2) {
 #pragma unroll
-        for (int i = 1; i < 8; ++i) val += partial[z][i][tid];
+        for (int i = 1; i < 8; ++i) val += partial[z][i][j];
       }
       sum += val;
     }
     if (bias) sum += bf16_to_f32(bias[n]);
     if constexpr (kScaleSilu) sum = silu_f32(bf16_to_f32(f32_to_bf16(sum)) * factor);
-    out[n] = f32_to_bf16(sum);
+    store_decode_element<Layout>(out + m * N, other, n, f32_to_bf16(sum));
   }
 }
 
-template <int K, int kSplit, int kCols, bool kScaleSilu = false>
-Status launch_marlin_m1(const __nv_bfloat16* a, const uint32_t* weights, const void* scales,
-                        const __nv_bfloat16* bias, __nv_bfloat16* out, int n, cudaStream_t stream,
-                        float factor = 1.0f) {
-  marlin_dense_g64_m1_kernel<K, kSplit, kCols, kScaleSilu>
-      <<<n / (8 * kCols), 32 * kSplit * kCols, 0, stream>>>(a, reinterpret_cast<const uint4*>(weights),
-                                                            static_cast<const uint4*>(scales), bias, out,
-                                                            n, factor);
-  return cuda_status(cudaGetLastError(), "marlin_dense_g64_m1_kernel");
+template <int K, int kSplit, int kCols, bool kScaleSilu = false, int kM = 1>
+__global__ void marlin_dense_g64_kernel(const __nv_bfloat16* __restrict__ a,
+                                           const uint4* __restrict__ q, const uint4* __restrict__ scales,
+                                           const __nv_bfloat16* __restrict__ bias,
+                                           __nv_bfloat16* __restrict__ out, int N, float factor) {
+  marlin_dense_g64_tile<K, kSplit, kCols, kScaleSilu, DecodeLayout::Linear, kM>(
+      a, q, scales, bias, out, N, factor, blockIdx.x);
+}
+
+template <bool Qsa>
+__global__ void marlin_inputs_m1_kernel(DecodeInputs p) {
+  const auto* x = reinterpret_cast<const __nv_bfloat16*>(p.x);
+  const int b = blockIdx.x;
+  if (b < 64) {
+    constexpr auto layout = Qsa ? DecodeLayout::QueryGate : DecodeLayout::Linear;
+    marlin_dense_g64_tile<2048, 1, 8, false, layout>(
+        x, p.first.w, p.first.scale, nullptr, p.first.out, 4096, 1.f, b, p.gate);
+  } else if constexpr (Qsa) {
+    if (b < 128) {
+      const DecodeMatrix m = b < 96 ? p.second : p.third;
+      marlin_dense_g64_tile<2048, 8, 1>(x, m.w, m.scale, nullptr, m.out, 256, 1.f, b % 32);
+    } else {
+      marlin_dense_g64_tile<2048, 6, 1, false, DecodeLayout::IndexQK>(
+          x, p.fourth.w, p.fourth.scale, nullptr, p.fourth.out, 640, 1.f, b - 128, p.index_k);
+    }
+  } else if (b < 128) {
+    marlin_dense_g64_tile<2048, 2, 4>(
+        x, p.second.w, p.second.scale, nullptr, p.second.out, 2048, 1.f, b - 64);
+  } else {
+    project_delta_gate<256>(p.x, b < 144 ? p.third : p.fourth, b % 16);
+  }
+}
+
+template <int K, int kSplit, int kCols, bool kScaleSilu = false, int kM = 1>
+Status launch_marlin_g64(const __nv_bfloat16* a, const uint32_t* weights, const void* scales,
+                         const __nv_bfloat16* bias, __nv_bfloat16* out, int n,
+                         cudaStream_t stream, float factor = 1.0f) {
+  marlin_dense_g64_kernel<K, kSplit, kCols, kScaleSilu, kM>
+      <<<n / (8 * kCols), 32 * kSplit * kCols, 0, stream>>>(
+          a, reinterpret_cast<const uint4*>(weights), static_cast<const uint4*>(scales),
+          bias, out, n, factor);
+  return cuda_status(cudaGetLastError(), "marlin_dense_g64_kernel");
 }
 
 // ===========================================================================
@@ -473,37 +541,33 @@ __global__ void finalize_splitk_deterministic_kernel(
   dst_bf16[idx] = f32_to_bf16(v);
 }
 
-// Compute all four HC streams concurrently. One CTA produces sixteen
-// output values with one barrier between projection and mixing.
-__global__ void hc_up_g64_m1_kernel(const __nv_bfloat16* __restrict__ a, const uint4* __restrict__ q,
+// Compute all four HC streams concurrently. Each CTA covers eight
+// channels per request, with one barrier between projection and mixing.
+template <int kM>
+__global__ void hc_up_g64_kernel(const __nv_bfloat16* __restrict__ a, const uint4* __restrict__ q,
                                     const uint4* __restrict__ scales,
                                     const __nv_bfloat16* __restrict__ norm,
                                     __nv_bfloat16* __restrict__ out) {
-  constexpr int kCols = 2, kSize = kCols * 8, N = 8192, H = 2048;
+  constexpr int kCols = 1, kSize = kCols * 8, N = 8192, H = 2048;
   const int tid = threadIdx.x, t = tid & 3;
   const int col = (tid / 4) % kCols;
   const int w = (tid / (4 * kCols)) % 8, stream = tid / (32 * kCols);
   const int p = (blockIdx.x % (8 / kCols)) * kCols;
   const int n0 = (blockIdx.x / (8 / kCols)) * 64;
   const int pos = p + col;
-  float sums[8] = {};
+  float sums[kM * 8] = {};
 #pragma unroll
   for (int k = w; k < 16; k += 8) {
     const uint4 data = __ldg(q + k * (N / 2) + (n0 + stream * H) / 2 + pos * 4 + t);
     const uint4 factors = __ldg(scales + (k / 4) * (N / 8) + (n0 + stream * H) / 8 + pos);
-    marlin_accumulate_m1(a + k * 16, data, factors, sums);
+    marlin_accumulate<kM, 256>(a + k * 16, data, factors, sums);
   }
-  __shared__ float partial[4][8][kSize];
-#pragma unroll
-  for (int j = 0; j < 8; ++j) {
-    float v = sums[j];
-    v += __shfl_xor_sync(0xffffffffu, v, 1);
-    v += __shfl_xor_sync(0xffffffffu, v, 2);
-    if (t == 0) partial[stream][w][col + j * kCols] = v;
-  }
+  __shared__ float partial[4][8][kM * kSize + 2];
+  store_marlin_partials<kM, kCols>(sums, stream, w, col, partial);
   __syncthreads();
-  if (tid < kSize) {
-    const int n = n0 + p + tid % kCols + (tid / kCols) * 8;
+  if (tid < kM * kSize) {
+    const int m = tid / kSize, idx = tid % kSize;
+    const int n = n0 + p + idx % kCols + (idx / kCols) * 8;
     float sum = 0.0f;
 #pragma unroll
     for (int z = 0; z < 4; z++) {
@@ -511,9 +575,9 @@ __global__ void hc_up_g64_m1_kernel(const __nv_bfloat16* __restrict__ a, const u
 #pragma unroll
       for (int i = 1; i < 8; ++i) gate += partial[z][i][tid];
       gate = sigmoid_f32(bf16_to_f32(f32_to_bf16(gate)));
-      sum += gate * bf16_to_f32(norm[z * H + n]);
+      sum += gate * bf16_to_f32(norm[m * N + z * H + n]);
     }
-    out[n] = f32_to_bf16(sum * 0.25f);
+    out[m * H + n] = f32_to_bf16(sum * 0.25f);
   }
 }
 
@@ -981,7 +1045,7 @@ __device__ __forceinline__ void shared_w4_gu_m1(const __nv_bfloat16* x, const ui
       const int k = sk * 32 + w + j * 8;
       const uint4 v = __ldg(q + (k * 8 + n) * 32 + col * 4 + (threadIdx.x & 3));
       const uint4 f = __ldg(s + ((k >> 2) * 8 + n) * 8 + col);
-      marlin_accumulate_m1(x + k * 16, v, f, sums);
+      marlin_accumulate(x + k * 16, v, f, sums);
     }
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -1088,7 +1152,7 @@ __global__ void marlin_moe_gate_up_small_kernel(const __nv_bfloat16* __restrict_
   for (int g = 0; g < 16; ++g) {
     const uint4 data = __ldg(q + g * 4096);
     const uint4 factors = __ldg(s + g * 128);
-    marlin_accumulate_m1(hidden + g * 128 + warp * 16, data, factors, sums);
+    marlin_accumulate(hidden + g * 128 + warp * 16, data, factors, sums);
   }
   __shared__ float partial[2][8][kCols * 8];
 #pragma unroll
@@ -1751,7 +1815,7 @@ __global__ void marlin_moe_down_small_kernel(
       const uint4 v = __ldg(q + (e * 32 + k) * (H / 2) + n0 / 2 + pos * 4 + t);
       const uint4 scales = __ldg(sc + (e * 4 + k / 8) * (H / 8) + n0 / 8 + pos);
       float dot[8] = {};
-      marlin_accumulate_m1(inter + index * I + k * 16, v, scales, dot);
+      marlin_accumulate(inter + index * I + k * 16, v, scales, dot);
 #pragma unroll
       for (int j = 0; j < 8; ++j) sums[j] = fmaf(weight, dot[j], sums[j]);
     }
@@ -1763,7 +1827,7 @@ __global__ void marlin_moe_down_small_kernel(
     const uint4 scales =
         __ldg(reinterpret_cast<const uint4*>(shared_sc) + (k / 4) * (H / 8) + n0 / 8 + pos);
     float dot[8] = {};
-    marlin_accumulate_m1(act + k * 16, v, scales, dot);
+    marlin_accumulate(act + k * 16, v, scales, dot);
 #pragma unroll
     for (int j = 0; j < 8; ++j) sums[j] = fmaf(*gate, dot[j], sums[j]);
   }
@@ -3067,8 +3131,8 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
     int32_t group_size) {
   constexpr int kBK = 32;
   constexpr int kStages = 3;
-  constexpr int kMTiles = kBM / 16;  // 4 for BM=64, 8 for BM=128
-  constexpr int kAIters = kBM / 32;  // 2 for BM=64, 4 for BM=128
+  constexpr int kMTiles = kBM / 16;
+  constexpr int kAIters = (kBM + 31) / 32;
 
   const int32_t tid_tile = blockIdx.y;
   if (tid_tile >= *num_tiles_ptr) return;
@@ -3078,7 +3142,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t local_e = tile_expert[tid_tile];
   const int32_t row_start = tile_row_start[tid_tile];
   const int32_t row_count = tile_row_count[tid_tile];  // 1..kBM
-  const int32_t active_mr = (row_count + 15) >> 4;     // 1..kMTiles (warp-uniform!)
+  const int32_t active_mr = kBM == 16 ? 1 : (row_count + 15) >> 4;     // 1..kMTiles (warp-uniform!)
 
   const int32_t wn = threadIdx.x >> 5;  // 0..3 -> 1x4 warp layout (each warp owns kBM x 16 = 1 Marlin word!)
   const int32_t lane = threadIdx.x & 31;
@@ -3101,7 +3165,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   __shared__ __align__(16) uint32_t sBg[kStages][2][128];
   __shared__ __align__(16) uint32_t sBu[kStages][2][128];
 
-  // Each lane fetches the same two routed rows for all 64 stages (H=2048).
+  // Each lane fetches the same routed rows for all 64 stages (H=2048).
   // Resolve them once. A partial tile must never read beyond sorted_tok_id.
   const uint16_t* hidden_rows[kAIters];
   int32_t src_bytes[kAIters];
@@ -3121,7 +3185,9 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
       const int32_t r = idx >> 2;
       const int32_t c8 = idx & 3;
       const int32_t sc8 = moe_swz_c8_bk32(r, c8);
-      cp_async_cg_16(&sA[buf][r][sc8 << 3], hidden_rows[iter] + k0, src_bytes[iter]);
+      if (kBM >= 32 || r < kBM) {
+        cp_async_cg_16(&sA[buf][r][sc8 << 3], hidden_rows[iter] + k0, src_bytes[iter]);
+      }
     }
     const int32_t is_up = threadIdx.x >> 6;
     const int32_t sub = threadIdx.x & 63;
@@ -3198,7 +3264,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
           if (mh >= active_mr) break;
           uint32_t fa[4][4];
           #pragma unroll
-          for (int m = 0; m < 4; ++m) {
+          for (int m = 0; m < (kMTiles < 4 ? kMTiles : 4); ++m) {
             if (mh + m < active_mr) {
               const int32_t r_ld = (mh + m) * 16 + (lane & 15);
               const int32_t sc8_ld = moe_swz_c8_bk32(r_ld, kt * 2 + (lane >> 4));
@@ -3206,7 +3272,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
             }
           }
           #pragma unroll
-          for (int m = 0; m < 4; ++m) {
+          for (int m = 0; m < (kMTiles < 4 ? kMTiles : 4); ++m) {
             if (mh + m < active_mr) {
               mma_m16n8k16_f16_f16(acc_g[mh + m][0], fa[m], fbg0);
               mma_m16n8k16_f16_f16(acc_g[mh + m][1], fa[m], fbg1);
@@ -3359,7 +3425,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   constexpr int kBK = 32;
   constexpr int kStages = 3;
   constexpr int kMTiles = kBM / 16;
-  constexpr int kAIters = kBM / 32;
+  constexpr int kAIters = (kBM + 31) / 32;
   constexpr int kNTiles = kBN / 64;
   constexpr int kWordsPerWarp = kBN / 64;
   constexpr int kNBlks = kWordsPerWarp * 2;
@@ -3373,7 +3439,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t local_e = tile_expert[tid_tile];
   const int32_t row_start = tile_row_start[tid_tile];
   const int32_t row_count = tile_row_count[tid_tile];  // 1..kBM
-  const int32_t active_mr = (row_count + 15) >> 4;     // 1..kMTiles
+  const int32_t active_mr = kBM == 16 ? 1 : (row_count + 15) >> 4;     // 1..kMTiles
 
   const int32_t wn = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
@@ -3409,7 +3475,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
       const bool valid = (r < row_count);
       const void* gptr = valid ? static_cast<const void*>(act_sorted + static_cast<int64_t>(row_start + r) * I + k0 + (c8 << 3))
                                : static_cast<const void*>(act_sorted);
-      cp_async_cg_16(&sA[buf][r][sc8 << 3], gptr, valid ? 16 : 0);
+      if (kBM >= 32 || r < kBM) cp_async_cg_16(&sA[buf][r][sc8 << 3], gptr, valid ? 16 : 0);
     }
     constexpr int32_t kBChunks = kNTiles * 64;
     if (threadIdx.x < kBChunks) {
@@ -3488,7 +3554,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
           if (mh >= active_mr) break;
           uint32_t fa[4][4];
           #pragma unroll
-          for (int m = 0; m < 4; ++m) {
+          for (int m = 0; m < (kMTiles < 4 ? kMTiles : 4); ++m) {
             if (mh + m < active_mr) {
               const int32_t r_ld = (mh + m) * 16 + (lane & 15);
               const int32_t sc8_ld = moe_swz_c8_bk32(r_ld, kt * 2 + (lane >> 4));
@@ -3498,7 +3564,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
           #pragma unroll
           for (int nb = 0; nb < kNBlks; ++nb) {
             #pragma unroll
-            for (int m = 0; m < 4; ++m) {
+            for (int m = 0; m < (kMTiles < 4 ? kMTiles : 4); ++m) {
               if (mh + m < active_mr) mma_m16n8k16_f16_f16(acc_f16[mh + m][nb], fa[m], fb[nb]);
             }
           }
@@ -4074,6 +4140,12 @@ Status run_shared_expert_add(const TensorView& hidden_bf16,
 // Public API Implementations (namespace ait::kernels::moe)
 // ===========================================================================
 
+Status project_marlin_m1(const DecodeInputs& inputs, bool qsa, cudaStream_t stream) {
+  if (qsa) marlin_inputs_m1_kernel<true><<<64 + 32 + 32 + 80, 256, 0, stream>>>(inputs);
+  else marlin_inputs_m1_kernel<false><<<64 + 64 + 16 + 16, 256, 0, stream>>>(inputs);
+  return cuda_status(cudaGetLastError(), "marlin_inputs_m1_kernel");
+}
+
 Status marlin_gemm_w4a16(const TensorView& a_bf16,
                          const QuantLinearDesc& b_marlin,
                          TensorView& c_bf16,
@@ -4116,17 +4188,20 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
 
     float* sk_buf = (split_k > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
 
-    if (M == 1 && K == 2048 && group_size == 64 && b_marlin.scales.dtype == DType::FP16 &&
-        ((reinterpret_cast<uintptr_t>(Bq) | reinterpret_cast<uintptr_t>(b_marlin.scales.data)) & 15u) == 0) {
+    if (M <= kMaxSoloOrderRows && K == 2048 && group_size == 64 && b_marlin.scales.dtype == DType::FP16 &&
+        ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(Bq) |
+          reinterpret_cast<uintptr_t>(b_marlin.scales.data)) & 15u) == 0) {
       const void* scales = b_marlin.scales.data;
-      if (N == 2048 && split_k == 2)
-        return launch_marlin_m1<2048, 2, 2>(A, Bq, scales, bias, C, N, stream);
-      if (N == 4096 && split_k == 1)
-        return launch_marlin_m1<2048, 1, 4>(A, Bq, scales, bias, C, N, stream);
-      if (N == 256 && split_k == 8)
-        return launch_marlin_m1<2048, 8, 1>(A, Bq, scales, bias, C, N, stream);
-      if (N == 640 && split_k == 6)
-        return launch_marlin_m1<2048, 6, 1>(A, Bq, scales, bias, C, N, stream);
+      if ((N == 2048 && split_k == 2) || (N == 4096 && split_k == 1) ||
+          (N == 256 && split_k == 8) || (N == 640 && split_k == 6) ||
+          (N == 124160 && split_k == 1 && M > 1)) {
+        return dispatch_decode_rows(M, [&]<int kM>() {
+          if (N == 2048) return launch_marlin_g64<2048, 2, 2, false, kM>(A, Bq, scales, bias, C, N, stream);
+          if (N == 256) return launch_marlin_g64<2048, 8, 1, false, kM>(A, Bq, scales, bias, C, N, stream);
+          if (N == 640) return launch_marlin_g64<2048, 6, 1, false, kM>(A, Bq, scales, bias, C, N, stream);
+          return launch_marlin_g64<2048, 1, 4, false, kM>(A, Bq, scales, bias, C, N, stream);
+        });
+      }
     }
     dim3 grid(num_n_tiles, split_k);
     if (M == 1) {
@@ -4200,7 +4275,8 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
                                TensorView& out_partial_bf16,
                                void* workspace,
                                size_t workspace_bytes,
-                               void* cuda_stream) {
+                               void* cuda_stream,
+                               bool match_solo) {
   if (hidden_bf16.empty() || weights.gate_up_qweight.empty() || weights.down_qweight.empty() ||
       topk_ids.empty() || topk_weights.empty() || out_partial_bf16.empty()) {
     return Status::error("moe::marlin_moe_decode_fused: empty tensor");
@@ -4271,7 +4347,8 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
     const bool w4 = sh_is_w4 && gu.group_size == 64 && dn.group_size == 64;
     const bool w8 = sh_is_w8 && gu.scheme == QuantScheme::W8A16_G128 &&
                     dn.scheme == QuantScheme::W8A16_G128 && gu.group_size == 128 && dn.group_size == 128;
-    if (M <= 5 && top_k == 8 && H == 2048 && I == 512 && I_sh == 256 &&
+    if ((M <= 5 || (match_solo && M <= kMaxSoloOrderRows)) && top_k == 8 &&
+        H == 2048 && I == 512 && I_sh == 256 &&
         gu_gsize == 128 && down_gsize == 128 && (w4 || w8) && topk_weights.dtype == DType::FP32 &&
         extra_ws_bytes >= 2ULL * M * H * sizeof(float) &&
         weights.gate_up_scales.dtype == DType::FP16 && weights.down_scales.dtype == DType::FP16 &&
@@ -4592,15 +4669,21 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
         static std::mutex s_moe_mu;
         std::lock_guard<std::mutex> lk(s_moe_mu);
         if (bit == 0u || (s_moe_carveout_mask.load(std::memory_order_relaxed) & bit) == 0u) {
-          cudaFuncSetAttribute(marlin_moe_grouped_gate_up_silu_bm64_kernel<true, 64>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+          auto tune_fp16 = [](auto rows) {
+            constexpr int BM = decltype(rows)::value;
+            cudaFuncSetAttribute(marlin_moe_grouped_gate_up_silu_bm64_kernel<true, BM>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<true, 128, BM>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<true, 64, BM>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+          };
+          tune_fp16(std::integral_constant<int, 16>{});
+          tune_fp16(std::integral_constant<int, 32>{});
+          tune_fp16(std::integral_constant<int, 64>{});
           cudaFuncSetAttribute(marlin_moe_grouped_gate_up_silu_bm64_kernel<false, 64>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-          cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<true, 128, 64>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
           cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<false, 128, 64>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout, 100);
-          cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<true, 64, 64>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
           cudaFuncSetAttribute(marlin_moe_grouped_down_bm64_kernel<false, 64, 64>,
                                cudaFuncAttributePreferredSharedMemoryCarveout, 100);
@@ -4609,7 +4692,6 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
       }
     }
 
-    constexpr int32_t kBmTile = 64;
     const size_t fixed_meta =
         align256(static_cast<size_t>(E_local + 1) * sizeof(int32_t) * 6ULL + 8192ULL);
     const size_t per_tok_min =
@@ -4636,6 +4718,12 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
     for (int32_t m0 = 0; m0 < total_M; m0 += max_chunk_M) {
       const int32_t M = std::min(max_chunk_M, total_M - m0);
       const int32_t max_pairs = M * top_k;
+      // Eight routes across 256 experts. Limiting the live accumulator rows and
+      // shared-memory footprint gives the SMs more warps even for sparse tiles.
+      // The scheduler still splits a hot expert over as many tiles as needed.
+      const int32_t kBmTile = use_fp16_acc && H == 2048 && I == 512 && E_local == 128 && top_k == 8
+                                  ? (M <= 512 ? 16 : 32)
+                                  : 64;
       const int32_t max_tiles = std::min(max_pairs, (max_pairs + kBmTile - 1) / kBmTile + E_local);
 
       uint8_t* ptr = reinterpret_cast<uint8_t*>(workspace);
@@ -4666,6 +4754,9 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
 
       const size_t used_bytes = static_cast<size_t>(ptr - reinterpret_cast<uint8_t*>(workspace));
       const size_t rem_bytes = (eff_ws_bytes > used_bytes) ? (eff_ws_bytes - used_bytes) : 0ULL;
+      if (rem_bytes < static_cast<size_t>(max_pairs) * 64ULL * sizeof(__nv_bfloat16)) {
+        return Status::error("moe::marlin_moe_prefill_grouped: no room for a down strip");
+      }
       const size_t h_f16_bytes = align256(static_cast<size_t>(M) * H * sizeof(__half));
       const size_t row_bytes_64 = static_cast<size_t>(max_pairs) * 64ULL * sizeof(__nv_bfloat16);
       int32_t max_h_strip = static_cast<int32_t>((rem_bytes / row_bytes_64) * 64ULL);
@@ -4707,60 +4798,36 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,
             h_slice, sgw, run_fp16_fast ? hidden_f16 : nullptr, sh_gate_buf, M, H);
       }
 
-      // 2. Fused BM=64 1x4-warp 3-stage Gate+Up+SiLU*Mul (SINGLE PASS for both FP16-acc & FP32-acc!)
-      {
-        dim3 grid(I / 64, max_tiles);
-        if (run_fp16_fast) {
-          marlin_moe_grouped_gate_up_silu_bm64_kernel<true, 64><<<grid, 128, 0, stream>>>(
-              hidden_f16, sorted_tok_id,
-              weights.gate_up_qweight.as<uint32_t>(),
-              weights.gate_up_scales.data, weights.gate_up_scales.dtype,
-              tile_exp, tile_rstart, tile_rcnt, num_tiles,
-              act_out, H, I, gu_gsize);
-        } else {
-          marlin_moe_grouped_gate_up_silu_bm64_kernel<false, 64><<<grid, 128, 0, stream>>>(
-              h_slice, sorted_tok_id,
-              weights.gate_up_qweight.as<uint32_t>(),
-              weights.gate_up_scales.data, weights.gate_up_scales.dtype,
-              tile_exp, tile_rstart, tile_rcnt, num_tiles,
-              act_out, H, I, gu_gsize);
-        }
-      }
+      // Within each tile, preserve the original order of K and the final
+      // deterministic gather. The FP32 path accepts any tile size up to 64.
+      auto dispatch = [&](auto fn) {
+        if (!run_fp16_fast) fn.template operator()<false, 64>();
+        else if (kBmTile == 16) fn.template operator()<true, 16>();
+        else if (kBmTile == 32) fn.template operator()<true, 32>();
+        else fn.template operator()<true, 64>();
+      };
+      dispatch([&]<bool fp16, int BM>() {
+        const void* h = fp16 ? static_cast<const void*>(hidden_f16) : static_cast<const void*>(h_slice);
+        marlin_moe_grouped_gate_up_silu_bm64_kernel<fp16, BM><<<dim3(I / 64, max_tiles), 128, 0, stream>>>(
+            h, sorted_tok_id, weights.gate_up_qweight.as<uint32_t>(),
+            weights.gate_up_scales.data, weights.gate_up_scales.dtype,
+            tile_exp, tile_rstart, tile_rcnt, num_tiles, act_out, H, I, gu_gsize);
+      });
 
-      // 3. Strip-Tiled BM=64 BN=128 Grouped Down GEMM + Vectorized Deterministic Gather-Reduce!
       for (int32_t h_start = 0; h_start < H; h_start += h_strip_cap) {
         const int32_t cur_strip = std::min(h_strip_cap, H - h_start);
-        if ((cur_strip % 128) == 0) {
-          dim3 grid(cur_strip / 128, max_tiles);
-          if (run_fp16_fast) {
-            marlin_moe_grouped_down_bm64_kernel<true, 128, 64><<<grid, 128, 0, stream>>>(
-                act_out, weights.down_qweight.as<uint32_t>(),
-                weights.down_scales.data, weights.down_scales.dtype,
-                tile_exp, tile_rstart, tile_rcnt, num_tiles,
-                down_strip, H, I, down_gsize, h_start, cur_strip);
-          } else {
-            marlin_moe_grouped_down_bm64_kernel<false, 128, 64><<<grid, 128, 0, stream>>>(
-                act_out, weights.down_qweight.as<uint32_t>(),
-                weights.down_scales.data, weights.down_scales.dtype,
-                tile_exp, tile_rstart, tile_rcnt, num_tiles,
-                down_strip, H, I, down_gsize, h_start, cur_strip);
-          }
-        } else {
-          dim3 grid(cur_strip / 64, max_tiles);
-          if (run_fp16_fast) {
-            marlin_moe_grouped_down_bm64_kernel<true, 64, 64><<<grid, 128, 0, stream>>>(
-                act_out, weights.down_qweight.as<uint32_t>(),
-                weights.down_scales.data, weights.down_scales.dtype,
-                tile_exp, tile_rstart, tile_rcnt, num_tiles,
-                down_strip, H, I, down_gsize, h_start, cur_strip);
-          } else {
-            marlin_moe_grouped_down_bm64_kernel<false, 64, 64><<<grid, 128, 0, stream>>>(
-                act_out, weights.down_qweight.as<uint32_t>(),
-                weights.down_scales.data, weights.down_scales.dtype,
-                tile_exp, tile_rstart, tile_rcnt, num_tiles,
-                down_strip, H, I, down_gsize, h_start, cur_strip);
-          }
-        }
+        auto down = [&]<int BN>() {
+          dispatch([&]<bool fp16, int BM>() {
+            marlin_moe_grouped_down_bm64_kernel<fp16, BN, BM>
+                <<<dim3(cur_strip / BN, max_tiles), 128, 0, stream>>>(
+                    act_out, weights.down_qweight.as<uint32_t>(),
+                    weights.down_scales.data, weights.down_scales.dtype,
+                    tile_exp, tile_rstart, tile_rcnt, num_tiles,
+                    down_strip, H, I, down_gsize, h_start, cur_strip);
+          });
+        };
+        if (cur_strip % 128 == 0) down.template operator()<128>();
+        else down.template operator()<64>();
         {
           const int64_t total_vec = static_cast<int64_t>(M) * (cur_strip >> 3);
           moe_deterministic_gather_reduce_strip_kernel<<<static_cast<int>((total_vec + 255) / 256), 256, 0, stream>>>(
@@ -4958,7 +5025,7 @@ Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
   if (M == 1 && K == 8192 && N == 256 && group_size == 64 && split_k == 14 &&
       w_down.scales.dtype == DType::FP16 &&
       ((reinterpret_cast<uintptr_t>(Bq) | reinterpret_cast<uintptr_t>(w_down.scales.data)) & 15u) == 0) {
-    return moe::launch_marlin_m1<8192, 14, 1, true>(
+    return moe::launch_marlin_g64<8192, 14, 1, true>(
         A, Bq, w_down.scales.data, bias, C, N, stream, inv_hc_count);
   }
   dim3 grid(num_n_tiles, split_k);
@@ -5022,12 +5089,15 @@ Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
   const __nv_bfloat16* hn_ptr = h_norm_bf16.as<__nv_bfloat16>();
   __nv_bfloat16* out_ptr = block_input_out.as<__nv_bfloat16>();
 
-  if (M == 1 && K == 256 && hc_count == 4 && hidden_size == 2048 && group_size == 64 &&
+  if (K == 256 && hc_count == 4 && hidden_size == 2048 && group_size == 64 &&
       w_up.scales.dtype == DType::FP16 &&
-      ((reinterpret_cast<uintptr_t>(Bq) | reinterpret_cast<uintptr_t>(w_up.scales.data)) & 15u) == 0) {
-    moe::hc_up_g64_m1_kernel<<<128, 256, 0, stream>>>(
-        down_ptr, reinterpret_cast<const uint4*>(Bq), w_up.scales.as<uint4>(), hn_ptr, out_ptr);
-    return detail::cuda_status(cudaGetLastError(), "hc_up_g64_m1_kernel");
+      ((reinterpret_cast<uintptr_t>(down_ptr) | reinterpret_cast<uintptr_t>(Bq) |
+        reinterpret_cast<uintptr_t>(w_up.scales.data)) & 15u) == 0) {
+    return detail::dispatch_decode_rows(M, [&]<int kM>() {
+      moe::hc_up_g64_kernel<kM><<<256, 128, 0, stream>>>(
+          down_ptr, reinterpret_cast<const uint4*>(Bq), w_up.scales.as<uint4>(), hn_ptr, out_ptr);
+      return detail::cuda_status(cudaGetLastError(), "hc_up_g64_kernel");
+    });
   }
   if (M == 1) {
     moe::hc_w4a16_up_mix_reduce_kernel<1, 8><<<h_tiles, 256, 0, stream>>>(

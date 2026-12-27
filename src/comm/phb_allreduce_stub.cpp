@@ -39,7 +39,7 @@ Status DualGpuComm::all_reduce_hc_inject_bf16(int, const void*, const void*, voi
 Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int, const void*, const void*, void*,
                                                       const HyperConnectionDesc&, float,
                                                       TensorView, TensorView, int32_t,
-                                                      void*, size_t, void*) {
+                                                      void*, size_t, void*, bool) {
   return Status::error("Host stub: CUDA disabled");
 }
 

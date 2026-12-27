@@ -34,7 +34,7 @@ Status expand_hc4_embeddings_bf16(const void*, void*, int32_t, void*) {
   return Status::error("CUDA disabled");
 }
 Status hc_pre_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorView&, TensorView&,
-                       float, void*, size_t, void*) {
+                       float, void*, size_t, void*, bool) {
   return Status::error("CUDA disabled");
 }
 Status hc_post_inject_bf16(const TensorView&, const TensorView&, TensorView&, void*) {
@@ -66,12 +66,25 @@ Status qsa_split_q_gate_bf16(const TensorView&, TensorView&, TensorView&, void*)
   return Status::error("CUDA disabled");
 }
 Status moe_router_topk_bf16(const TensorView&, const TensorView&, TensorView&, TensorView&,
-                            int32_t, bool, void*, void*, size_t) {
+                            int32_t, bool, void*, void*, size_t, const TensorView&) {
   return Status::error("CUDA disabled");
 }
 Status quant_linear_bf16(const TensorView&, const QuantLinearDesc&, TensorView&, bool,
-                         void*, size_t, void*) {
+                         void*, size_t, void*, bool) {
   return Status::error("CUDA disabled");
+}
+Status try_deltanet_projections_m1(
+    const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&, const QuantLinearDesc&,
+    const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, bool& launched, void*) {
+  launched = false;
+  return Status::ok();
+}
+Status try_qsa_projections_m1(
+    const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&, const QuantLinearDesc&,
+    const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, TensorView&,
+    TensorView&, bool& launched, void*) {
+  launched = false;
+  return Status::ok();
 }
 Status dequant_fp8_e4m3_to_bf16(const TensorView&, const TensorView&, TensorView&, int32_t, void*) {
   return Status::error("CUDA disabled");
@@ -99,6 +112,12 @@ Status apply_sampling_penalties_device_ctrl(TensorView&, const int32_t*, const i
                                             const int32_t*, int32_t) {
   return Status::error("CUDA disabled");
 }
+Status scatter_h39_bf16(const TensorView&, const int32_t*, TensorView&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status greedy_shard_bf16(const TensorView&, const TensorView&, GreedyShard*, void*) {
+  return Status::error("CUDA disabled");
+}
 Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
@@ -123,7 +142,7 @@ Status marlin_gemm_w4a16(const TensorView&, const QuantLinearDesc&, TensorView&,
   return Status::error("CUDA disabled");
 }
 Status marlin_moe_decode_fused(const TensorView&, const MarlinMoeLayerWeights&, const TensorView&,
-                               const TensorView&, TensorView&, void*, size_t, void*) {
+                               const TensorView&, TensorView&, void*, size_t, void*, bool) {
   return Status::error("CUDA disabled");
 }
 Status marlin_moe_prefill_grouped(const TensorView&, const MarlinMoeLayerWeights&, const TensorView&,
