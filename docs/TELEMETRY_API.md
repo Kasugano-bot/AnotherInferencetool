@@ -345,6 +345,21 @@ Supports standard OpenAI multimodal content blocks plus native video frames, rea
 }
 ```
 
+#### Reusing a chat connection
+
+For successive HTTP/1.1 requests, send `Connection: keep-alive` and a single
+decimal `Content-Length` with each POST. Use one request at a time per socket.
+The server can reuse the connection after a successful JSON or SSE response.
+JSON uses `Content-Length`. A reusable SSE response uses
+`Transfer-Encoding: chunked`, including any keepalive comments. Drain the
+response through the final zero-length HTTP chunk after `data: [DONE]`
+before sending the next request. Standard HTTP clients handle chunk framing.
+
+The idle pool holds up to 128 connections for about 15 seconds each. Clients
+should honor `Connection: close` and tolerate eviction. Requests without an
+explicit opt-in, chunked request bodies and errors still close the socket.
+Other endpoints keep their existing one-request connection lifetime.
+
 #### Streaming SSE Chunks (`stream: true`)
 
 - Reasoning tokens inside `<think>...</think>` are separated into `delta.reasoning_content`.

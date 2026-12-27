@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ait/json.h"
+#include "idle_connections.h"
 #include "tokenizer.h"
 #include "web_search.h"
 
@@ -373,9 +374,52 @@ void test_forced_tool_prefill_stream_parser() {
   std::cout << "[PASS] Forced tool_choice prefill Qwen4StreamParser (required/specific/zero-arg)\n";
 }
 
+void test_chat_idle_connections() {
+  int a[2], b[2], listener[2];
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, a) == 0);
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, b) == 0);
+  CHECK(::socketpair(AF_UNIX, SOCK_STREAM, 0, listener) == 0);
+  std::vector<int> ready;
+  char byte;
+  {
+    ait::server::IdleConnections idle;
+    CHECK(idle.enabled());
+    idle.park(a[0]);
+    idle.park(b[0]);
+    CHECK(!idle.wait(listener[0], ready, 0));
+    CHECK(ready.empty());
+    CHECK(::send(b[1], "B", 1, 0) == 1);
+    CHECK(::send(listener[1], "L", 1, 0) == 1);
+    CHECK(idle.wait(listener[0], ready, 1000));
+    CHECK(ready.size() == 1 && ready[0] == b[0]);
+    CHECK(::recv(b[0], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'B');
+    CHECK(::recv(listener[0], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'L');
+    idle.park(b[0]);
+    ready.clear();
+    ::close(a[1]);
+    CHECK(::send(b[1], "C", 1, 0) == 1);
+    CHECK(!idle.wait(listener[0], ready, 1000));
+    CHECK(ready.size() == 1 && ready[0] == b[0]);
+    CHECK(::recv(b[0], &byte, 1, MSG_DONTWAIT) == 1 && byte == 'C');
+  }
+  {
+    ait::server::IdleConnections expired(std::chrono::seconds(0));
+    expired.park(b[0]);
+    ready.clear();
+    CHECK(!expired.wait(listener[0], ready, 0));
+    CHECK(ready.empty());
+    CHECK(::recv(b[1], &byte, 1, MSG_DONTWAIT) == 0);
+  }
+  ::close(b[1]);
+  ::close(listener[0]);
+  ::close(listener[1]);
+  std::cout << "[PASS] chat socket reuse, listener fairness, disconnect and idle expiry\n";
+}
+
 }  // namespace
 
 int main() {
+  test_chat_idle_connections();
   test_utf8_truncate_safe();
   test_content_type_and_ssrf_edge_cases();
   test_bpe_non_quadratic_and_tool_reorder_and_stream_utf8();

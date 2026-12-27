@@ -5,6 +5,7 @@
 #include "../host/mrope_utils.h"
 #include "../host/telemetry_ext.h"
 #include "../host/tokenizer.h"
+#include "idle_connections.h"
 #include "web_search.h"
 
 #if defined(AIT_ENABLE_ZLIB) && AIT_ENABLE_ZLIB
@@ -31,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -75,6 +77,7 @@ struct HttpRequest {
   std::string query;
   std::unordered_map<std::string, std::string> headers;
   std::string body;
+  bool keep_alive = false;
 };
 
 bool send_all(int fd, const char* data, size_t len) {
@@ -131,19 +134,20 @@ static constexpr const char* kDefaultCorsHeaders =
     "X-Stainless-OS, X-Stainless-Arch, X-Stainless-Runtime, X-Stainless-Runtime-Version, "
     "X-Stainless-Timeout, X-Stainless-Retry-Count";
 
-void send_http_response(int fd,
+bool send_http_response(int fd,
                         int code,
                         const std::string& content_type,
                         const std::string& body,
                         const std::string& extra_allow_headers = "",
-                        const std::string& extra_headers = "") {
+                        const std::string& extra_headers = "",
+                        bool keep_alive = false) {
   std::ostringstream oss;
   oss << "HTTP/1.1 " << code << " " << status_text(code) << "\r\n"
       << "Access-Control-Allow-Origin: *\r\n"
       << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
       << "Access-Control-Allow-Headers: "
       << (extra_allow_headers.empty() ? kDefaultCorsHeaders : extra_allow_headers) << "\r\n"
-      << "Connection: close\r\n";
+      << (keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
   if (!extra_headers.empty()) {
     oss << extra_headers;
   }
@@ -152,8 +156,7 @@ void send_http_response(int fd,
   }
   oss << "Content-Length: " << body.size() << "\r\n\r\n";
   const std::string hdr = oss.str();
-  send_str(fd, hdr);
-  if (!body.empty()) send_str(fd, body);
+  return send_str(fd, hdr) && (body.empty() || send_str(fd, body));
 }
 
 void send_json(int fd, int code, const JsonValue& v, const std::string& extra_headers = "") {
@@ -184,17 +187,31 @@ void send_anthropic_error_json(int fd, int code, const std::string& err_type, co
   send_json(fd, code, err);
 }
 
-bool send_sse_headers(int fd) {
+bool send_sse_headers(int fd, bool chunked = false) {
   std::ostringstream oss;
   oss << "HTTP/1.1 200 OK\r\n"
       << "Content-Type: text/event-stream; charset=utf-8\r\n"
       << "Cache-Control: no-cache\r\n"
-      << "Connection: keep-alive\r\n"
+      << (chunked ? "Connection: keep-alive\r\nTransfer-Encoding: chunked\r\n"
+                  : "Connection: close\r\n")
       << "X-Accel-Buffering: no\r\n"
       << "Access-Control-Allow-Origin: *\r\n"
       << "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
       << "Access-Control-Allow-Headers: " << kDefaultCorsHeaders << "\r\n\r\n";
   return send_str(fd, oss.str());
+}
+
+// Frame each event separately so clients see content immediately, even during
+// a long prefill with only keepalive comments. A zero chunk ends this response.
+bool send_event(int fd, const std::string& event, bool chunked, bool last = false) {
+  if (!chunked) return send_str(fd, event);
+  char hex[2 * sizeof(size_t)];
+  const auto end = std::to_chars(hex, hex + sizeof(hex), event.size(), 16).ptr;
+  std::string frame;
+  frame.reserve(event.size() + sizeof(hex) + 9);
+  frame.append(hex, end).append("\r\n").append(event).append("\r\n");
+  if (last) frame.append("0\r\n\r\n");
+  return send_str(fd, frame);
 }
 
 std::string lower_ascii(std::string s) {
@@ -325,10 +342,12 @@ bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
   std::string req_line;
   if (!std::getline(hss, req_line)) return false;
   if (!req_line.empty() && req_line.back() == '\r') req_line.pop_back();
+  bool reusable = false;
   {
     std::istringstream rl(req_line);
     std::string http_ver;
     if (!(rl >> req.method >> req.raw_target >> http_ver)) return false;
+    reusable = http_ver == "HTTP/1.1" && req.method == "POST" && (rl >> std::ws).eof();
   }
 
   const size_t qpos = req.raw_target.find('?');
@@ -343,8 +362,14 @@ bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
   while (std::getline(hss, line)) {
     if (!line.empty() && line.back() == '\r') line.pop_back();
     const size_t colon = line.find(':');
-    if (colon == std::string::npos) continue;
+    if (colon == std::string::npos) {
+      reusable = false;
+      continue;
+    }
     std::string k = lower_ascii(line.substr(0, colon));
+    if (k.empty() || k.find_first_of(" \t\r\n") != std::string::npos || req.headers.count(k)) {
+      reusable = false;
+    }
     std::string v = line.substr(colon + 1);
     size_t b = 0;
     while (b < v.size() && (v[b] == ' ' || v[b] == '\t')) ++b;
@@ -467,8 +492,17 @@ bool read_http_request(int fd, HttpRequest& req, int& out_error_code) {
       req.body.append(buf, static_cast<size_t>(n));
     }
   } else if (content_len < req.body.size()) {
+    reusable = false;  // The client has pipelined data. Close after this reply.
     req.body.resize(content_len);
   }
+  // Opt in only for explicit keep-alive with a single, exact decimal length.
+  // Requests with transfer coding continue to use one connection per response.
+  const auto connection = req.headers.find("connection");
+  const auto length = req.headers.find("content-length");
+  req.keep_alive = reusable && req.path == "/v1/chat/completions" && content_len > 0 &&
+                   !req.headers.count("transfer-encoding") && connection != req.headers.end() &&
+                   lower_ascii(connection->second) == "keep-alive" && length != req.headers.end() &&
+                   length->second.find_first_not_of("0123456789") == std::string::npos;
   if (auto it = req.headers.find("content-encoding"); it != req.headers.end()) {
     if (!decompress_http_body(it->second, req.body, kMaxBodyBytes, out_error_code)) {
       return false;
@@ -1635,11 +1669,12 @@ struct ServerContext {
       bool stream,
       runtime::GenerationRequest& greq,
       std::shared_ptr<std::atomic<bool>>& client_ok_ptr,
-      std::shared_ptr<std::chrono::steady_clock::time_point>& last_write_ptr) {
+      std::shared_ptr<std::chrono::steady_clock::time_point>& last_write_ptr,
+      bool chunked = false) {
     greq.cancel_flag = std::make_shared<std::atomic<bool>>(false);
     greq.cancel_check = [this, cfd, stream, req_id = greq.request_id,
                          cancel_flag = greq.cancel_flag, client_ok_ptr,
-                         last_write_ptr]() -> bool {
+                         last_write_ptr, chunked]() -> bool {
       if (g_shutdown_requested.load() || cancel_flag->load(std::memory_order_relaxed)) return true;
       if (client_ok_ptr && !client_ok_ptr->load(std::memory_order_relaxed)) return true;
       if (is_client_socket_disconnected(cfd)) {
@@ -1654,7 +1689,7 @@ struct ServerContext {
           client_ok_ptr->load(std::memory_order_relaxed)) {
         const auto now = std::chrono::steady_clock::now();
         if (now - *last_write_ptr >= std::chrono::milliseconds(2500)) {
-          if (!send_str(cfd, ": keepalive\n\n")) {
+          if (!send_event(cfd, ": keepalive\n\n", chunked)) {
             client_ok_ptr->store(false, std::memory_order_relaxed);
             cancel_flag->store(true, std::memory_order_relaxed);
             log_diag("ait-cancel", "id=" + req_id + " SSE keepalive write failed", true);
@@ -1731,9 +1766,10 @@ struct ServerContext {
     return "";
   }
 
-  void handle_inference_request(int cfd, const HttpRequest& req) {
+  bool handle_inference_request(int cfd, const HttpRequest& req) {
+    bool complete = false;
     if (req.path == "/v1/chat/completions") {
-      handle_chat_completions(cfd, req);
+      handle_chat_completions(cfd, req, complete);
     } else if (req.path == "/v1/responses") {
       handle_responses_api(cfd, req);
     } else if (req.path == "/v1/messages") {
@@ -1741,7 +1777,7 @@ struct ServerContext {
     } else {
       send_error_json(cfd, 404, "Endpoint not found: " + req.path);
     }
-    ::close(cfd);
+    return complete && req.keep_alive;
   }
 
   void handle_client(int cfd, const std::function<void(int, HttpRequest&&)>& enqueue_inference) {
@@ -2071,7 +2107,9 @@ struct ServerContext {
       if (enqueue_inference) {
         enqueue_inference(cfd, std::move(req));
       } else {
+        req.keep_alive = false;
         handle_inference_request(cfd, req);
+        ::close(cfd);
       }
       return;
     }
@@ -2102,7 +2140,7 @@ struct ServerContext {
   // =========================================================================
   // POST /v1/chat/completions
   // =========================================================================
-  void handle_chat_completions(int cfd, const HttpRequest& req) {
+  void handle_chat_completions(int cfd, const HttpRequest& req, bool& complete) {
     JsonValue body;
     std::string perr;
     if (!parse_json(req.body, body, perr) || !body.is_object()) {
@@ -2398,7 +2436,7 @@ struct ServerContext {
     auto client_ok_ptr = std::make_shared<std::atomic<bool>>(true);
     auto last_write_ptr =
         std::make_shared<std::chrono::steady_clock::time_point>(std::chrono::steady_clock::now());
-    wire_client_cancel_and_keepalive(cfd, stream, greq, client_ok_ptr, last_write_ptr);
+    wire_client_cancel_and_keepalive(cfd, stream, greq, client_ok_ptr, last_write_ptr, req.keep_alive);
 
     auto log_req_summary = [&](int http_code, const std::string& err_msg) {
       const bool cancelled = (greq.cancel_flag && greq.cancel_flag->load()) ||
@@ -2479,7 +2517,7 @@ struct ServerContext {
     };
 
     if (stream) {
-      if (!send_sse_headers(cfd)) return;
+      if (!send_sse_headers(cfd, req.keep_alive)) return;
       *last_write_ptr = std::chrono::steady_clock::now();
 
       auto emit_chunk = [&](const JsonValue& delta_obj, const JsonValue& finish_reason,
@@ -2531,7 +2569,7 @@ struct ServerContext {
           chunk["ait_metrics"] = metrics;
           chunk["timings"] = std::move(metrics);
         }
-        const bool ok = send_str(cfd, "data: " + chunk.dump() + "\n\n");
+        const bool ok = send_event(cfd, "data: " + chunk.dump() + "\n\n", req.keep_alive);
         if (ok) {
           *last_write_ptr = std::chrono::steady_clock::now();
         } else {
@@ -2557,8 +2595,8 @@ struct ServerContext {
             inner["message"] = rst.message;
             inner["type"] = "server_error";
             err_ev["error"] = std::move(inner);
-            send_str(cfd, "data: " + err_ev.dump() + "\n\n");
-            send_str(cfd, "data: [DONE]\n\n");
+            send_event(cfd, "data: " + err_ev.dump() + "\n\n", req.keep_alive);
+            send_event(cfd, "data: [DONE]\n\n", req.keep_alive, true);
             log_req_summary(500, rst.message);
             return;
           }
@@ -2699,8 +2737,8 @@ struct ServerContext {
           inner["message"] = gst.message;
           inner["type"] = "server_error";
           err_ev["error"] = std::move(inner);
-          send_str(cfd, "data: " + err_ev.dump() + "\n\n");
-          send_str(cfd, "data: [DONE]\n\n");
+          send_event(cfd, "data: " + err_ev.dump() + "\n\n", req.keep_alive);
+          send_event(cfd, "data: [DONE]\n\n", req.keep_alive, true);
           log_req_summary(500, gst.message);
           return;
         }
@@ -2840,8 +2878,8 @@ struct ServerContext {
           }
         }
         if (!user_calls.empty() && final_reason == "stop") final_reason = "tool_calls";
-        emit_chunk(JsonValue::object(), JsonValue(final_reason), true);
-        send_str(cfd, "data: [DONE]\n\n");
+        complete = emit_chunk(JsonValue::object(), JsonValue(final_reason), true) &&
+                   send_event(cfd, "data: [DONE]\n\n", req.keep_alive, true);
         log_req_summary(200, "");
         return;
       }
@@ -3057,7 +3095,8 @@ struct ServerContext {
         resp["ait_metrics"] = metrics;
         resp["timings"] = std::move(metrics);
 
-        send_json(cfd, 200, resp);
+        complete = send_http_response(cfd, 200, "application/json; charset=utf-8",
+                                      resp.dump(), "", "", req.keep_alive);
         log_req_summary(200, "");
         return;
       }
@@ -5512,6 +5551,7 @@ int run_http_server(const RuntimeConfig& cfg,
     ait::log_diag_line("ait-server", oss.str());
   }
 
+  IdleConnections idle;
   struct PendingInference {
     int cfd = -1;
     HttpRequest req;
@@ -5534,7 +5574,12 @@ int run_http_server(const RuntimeConfig& cfg,
           item = std::move(infer_queue.front());
           infer_queue.pop_front();
         }
-        ctx.handle_inference_request(item.cfd, item.req);
+        if (!idle.enabled()) item.req.keep_alive = false;
+        if (ctx.handle_inference_request(item.cfd, item.req) && !g_shutdown_requested.load()) {
+          idle.park(item.cfd);
+        } else {
+          ::close(item.cfd);
+        }
       }
     });
   }
@@ -5573,7 +5618,20 @@ int run_http_server(const RuntimeConfig& cfg,
     });
   }
 
+  std::vector<int> ready;
+  ready.reserve(IdleConnections::kCapacity);
   while (!g_shutdown_requested.load()) {
+    ready.clear();
+    const bool can_accept = idle.wait(lfd, ready);
+    if (!ready.empty()) {
+      {
+        std::lock_guard<std::mutex> lock(pool_mu);
+        conn_queue.insert(conn_queue.end(), ready.begin(), ready.end());
+      }
+      if (ready.size() == 1) pool_cv.notify_one();
+      else pool_cv.notify_all();
+    }
+    if (!can_accept || g_shutdown_requested.load()) continue;
     sockaddr_in caddr{};
     socklen_t clen = sizeof(caddr);
     int cfd = ::accept(lfd, reinterpret_cast<sockaddr*>(&caddr), &clen);
