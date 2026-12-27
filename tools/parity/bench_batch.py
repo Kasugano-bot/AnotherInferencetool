@@ -19,7 +19,7 @@ PROMPTS = [
 ]
 
 
-def engine_info(port):
+def engine_info(port, *, min_steps=4, min_batch=4):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
     try:
         conn.request("GET", "/api/telemetry")
@@ -31,8 +31,9 @@ def engine_info(port):
         conn.close()
     if not engine["ready"] or engine["active_requests"] or engine["queued_requests"]:
         raise RuntimeError("benchmark requires an idle, ready instance")
-    if engine["mtp_steps"] < 4 or engine["max_batch_size"] < 4:
-        raise RuntimeError("start the benchmark instance with --mtp-steps 4 --max-batch-size 4")
+    if engine["mtp_steps"] < min_steps or engine["max_batch_size"] < min_batch:
+        raise RuntimeError(f"benchmark requires at least --mtp-steps {min_steps} "
+                           f"and --max-batch-size {min_batch}")
     return engine
 
 

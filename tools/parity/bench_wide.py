@@ -30,7 +30,7 @@ def main():
     parser.add_argument("--mixed-sampling", action="store_true",
                         help="mix greedy, top-1, penalties and seeded stochastic requests")
     args = parser.parse_args()
-    engine = engine_info(args.port)
+    engine = engine_info(args.port, min_steps=max(args.steps), min_batch=max(args.sizes))
     if min(args.sizes) < 2 or max(args.sizes) > engine["max_batch_size"] or args.tokens < 2:
         parser.error("use valid batch sizes and at least two tokens")
     print(json.dumps(dict(engine=engine, **vars(args))), flush=True)
