@@ -16,9 +16,13 @@ def main():
                         help="approximate filler lengths, actual counts come from the server")
     parser.add_argument("--tag", default="Cache check")
     parser.add_argument("--require-full-hits", action="store_true")
+    parser.add_argument("--cold-only", action="store_true",
+                        help="collect greedy, seeded and draft references on a cache-disabled server")
     args = parser.parse_args()
     if args.tokens < 2 or min(args.lengths) < 0:
         parser.error("use non-negative lengths and at least two output tokens")
+    if args.cold_only and args.require_full_hits:
+        parser.error("--cold-only requires a cache-disabled server")
     engine = engine_info(args.port)
     print(json.dumps(dict(engine=engine, **vars(args))), flush=True)
     for trial, length in enumerate(args.lengths):
@@ -30,7 +34,7 @@ def main():
             _, _, row, _ = chat(args.port, engine["model_id"], args.tokens,
                                 barrier or threading.Barrier(1), job, k,
                                 temperature=0.7 if seed is not None else 0,
-                                seed=seed if seed is not None else 12345)
+                                seed=seed if seed is not None else 12345, timeout=180)
             print(json.dumps(dict(trial=trial, steps=k, seed=seed, **row)), flush=True)
             if row["generated"] != args.tokens or row["second_content_ms"] is None:
                 raise ValueError(f"incomplete generation for {case}")
@@ -45,6 +49,13 @@ def main():
         cold = measure("cold")
         if cold["cached"]:
             raise ValueError("use a fresh cache or change --tag")
+        if args.cold_only:
+            sampled = measure("resample", seed=8765)
+            draft = measure("enable_draft", 4)
+            if sampled["cached"] or draft["cached"]:
+                raise ValueError("use --no-radix-cache for cold references")
+            same(cold, draft, full=False)
+            continue
         same(cold, measure("repeat"))
         # A different seed must be applied to raw logits. Check both against
         # a separately restored request after an intervening prompt.
