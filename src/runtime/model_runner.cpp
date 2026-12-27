@@ -2011,15 +2011,19 @@ struct ModelRunner::Impl {
     }
   }
 
-  // Gather BF16 token embeddings from Tier-1 Pinned RAM, splicing Vision embeddings at
-  // <|image_pad|> / <|video_pad|> positions before repeating 4x into HC-4 stream [T, 8192]!
+  bool compact_embeddings(bool prefill, int32_t tokens) const {
+    return prefill && tokens >= 16 && model_cfg.hc_count == 4 && model_cfg.hidden_size == 2048;
+  }
+
+  // Splice vision rows before expanding the embeddings on either CPU or GPU.
   void gather_hc4_embeddings(const int32_t* token_ids,
                              int32_t num_tokens,
                              uint16_t* dst_hc4_bf16,
                              const std::vector<uint16_t>* vis_embeds_bf16 = nullptr,
-                             size_t* vis_cursor = nullptr) const {
+                             size_t* vis_cursor = nullptr,
+                             bool compact = false) const {
     const int32_t H = model_cfg.hidden_size;  // 2048
-    const int32_t C = model_cfg.hc_count;     // 4
+    const int32_t C = compact ? 1 : model_cfg.hc_count;
     const size_t row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
     const size_t num_vis =
         vis_embeds_bf16 ? (vis_embeds_bf16->size() / static_cast<size_t>(H)) : 0;
@@ -2626,8 +2630,17 @@ struct ModelRunner::Impl {
       if (!st) return st;
     }
 
-    st = cuda_memcpy_async(d_hc.data, h_hc_stage.host_ptr, d_hc.nbytes(),
-                           MemorySpace::Device, MemorySpace::PinnedHost, cs);
+    if (compact_embeddings(is_prefill, num_tokens)) {
+      // PLE writes its output after layer 0. Reuse that storage as scratch
+      // until the expansion finishes, in order on the same compute stream.
+      st = cuda_memcpy_async(d_hc_ple.data, h_hc_stage.host_ptr, d_hc.nbytes() / 4,
+                             MemorySpace::Device, MemorySpace::PinnedHost, cs);
+      if (!st) return st;
+      st = kernels::ops::expand_hc4_embeddings_bf16(d_hc_ple.data, d_hc.data, num_tokens, cs);
+    } else {
+      st = cuda_memcpy_async(d_hc.data, h_hc_stage.host_ptr, d_hc.nbytes(),
+                             MemorySpace::Device, MemorySpace::PinnedHost, cs);
+    }
     if (!st) return st;
     st = cuda_memcpy_async(d_pos.data, h_pos_stage.host_ptr, d_pos.nbytes(),
                            MemorySpace::Device, MemorySpace::PinnedHost, cs);
@@ -2908,10 +2921,33 @@ struct ModelRunner::Impl {
     const auto fwd_wall_t0 = std::chrono::steady_clock::now();
     const bool do_time = profile_timing;
 
+    uint64_t engram_ticket = 0;
+    if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
+        !gpus[0].ple.key_proj.qweight.empty()) {
+      if (!is_prefill && rt_cfg.engram_mode == EngramMode::RamFp8 &&
+          num_tokens <= kMaxMtpVerifyM) {
+        // Captured decode needs the values before graph launch. Avoid a
+        // round trip to the worker queue for one token or a small draft.
+        host::EngramBatchedTokenWindow windows[kMaxMtpVerifyM];
+        auto token = [&](int32_t p) {
+          return p >= 0 && p < total_context_len ? full_context_tokens[p] : model_cfg.eos_token_id;
+        };
+        for (int i = 0; i < num_tokens; ++i) {
+          const int32_t p = start_pos + i;
+          windows[i] = {token(p - 2), token(p - 1), token(p)};
+        }
+        auto st = host::engram_lookup_batched_sync(engram, windows, num_tokens, h_engram_stage.host_ptr);
+        if (!st) return st;
+      } else {
+        // Let CPU workers fetch the independent Engram rows while the
+        // scheduler gathers text or vision embeddings and GPUs run layer 0.
+        engram_ticket = engram.prefetch_async(
+            full_context_tokens, total_context_len, start_pos, num_tokens, h_engram_stage.host_ptr);
+      }
+    }
     gather_hc4_embeddings(full_context_tokens + start_pos, num_tokens,
-                          static_cast<uint16_t*>(h_hc_stage.host_ptr), vis_embeds_bf16, vis_cursor);
-    uint64_t engram_ticket = engram.prefetch_async(
-        full_context_tokens, total_context_len, start_pos, num_tokens, h_engram_stage.host_ptr);
+                          static_cast<uint16_t*>(h_hc_stage.host_ptr), vis_embeds_bf16, vis_cursor,
+                          compact_embeddings(is_prefill, num_tokens));
 
     std::memcpy(h_pos_stage.host_ptr, pos_ids_3xT,
                 static_cast<size_t>(num_tokens) * 3ULL * sizeof(int32_t));

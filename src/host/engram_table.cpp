@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <list>
@@ -16,6 +17,11 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define AIT_ENGRAM_AVX2 1
+#endif
 
 #if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
@@ -93,6 +99,38 @@ std::array<float, 256> make_fp8_e4m3_lut() {
   }
   return lut;
 }
+
+#if defined(AIT_ENGRAM_AVX2)
+// E4M3FN has exponent bias 7. Placing its magnitude in half bits 7..13
+// gives bias 15, so multiply by 2^8 to recover the exact value, including
+// subnormals. Clamp 0x7f to zero before restoring the sign, as in the LUT.
+// Match the scalar ties-to-even rounding when packing BF16 lanes.
+// Leave non-finite scales or products that could overflow to float_to_bf16.
+__attribute__((target("avx2,f16c")))
+void unpack_fp8_head(const uint8_t* src, float scale, uint16_t* dst) {
+  const auto mul = _mm256_set1_ps(scale);
+  const auto bias = _mm256_set1_epi32(0x7fff);
+  const auto one = _mm256_set1_epi32(1);
+  for (int d = 0; d < 128; d += 16) {
+    __m256i rounded[2];
+    for (int h = 0; h < 2; ++h) {
+      const auto bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(src + d + 8 * h));
+      const auto b = _mm_cvtepu8_epi16(bytes);
+      const auto sign = _mm_slli_epi16(_mm_and_si128(b, _mm_set1_epi16(128)), 8);
+      const auto mag = _mm_and_si128(b, _mm_set1_epi16(127));
+      const auto clipped = _mm_andnot_si128(_mm_cmpeq_epi16(mag, _mm_set1_epi16(127)), mag);
+      const auto bits16 = _mm_or_si128(sign, _mm_slli_epi16(clipped, 7));
+      const auto values = _mm256_mul_ps(_mm256_cvtph_ps(bits16), _mm256_set1_ps(256.f));
+      const auto bits = _mm256_castps_si256(_mm256_mul_ps(values, mul));
+      const auto lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), one);
+      rounded[h] = _mm256_srli_epi32(_mm256_add_epi32(bits, _mm256_add_epi32(bias, lsb)), 16);
+    }
+    const auto words = _mm256_packus_epi32(rounded[0], rounded[1]);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + d),
+                        _mm256_permute4x64_epi64(words, _MM_SHUFFLE(3, 1, 2, 0)));
+  }
+}
+#endif
 
 std::string join_path(const std::string& dir, const std::string& file) {
   if (dir.empty()) return file;
@@ -242,6 +280,9 @@ struct EngramTableState {
   RuntimeConfig rt_cfg;
   EngramMode mode = EngramMode::Disabled;
   std::array<float, 256> fp8_lut = make_fp8_e4m3_lut();
+#if defined(AIT_ENGRAM_AVX2)
+  const bool vector_fp8 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+#endif
 
   // Tier-1 RAM FP8 storage
   MmapShard fp8_shard;
@@ -261,15 +302,20 @@ struct EngramTableState {
   uint8_t* io_scratch = nullptr;
   size_t io_scratch_pages = 0;
 
-  // Background prefetch worker thread
+  // A ticket covers every row of one caller's staging buffer. RAM lookups
+  // can be split between workers, but the NVMe LRU and ring have one owner.
+  struct Completion {
+    int pending = 0;
+    Status status = Status::ok();
+  };
   std::mutex queue_mu;
   std::condition_variable queue_cv;
   std::condition_variable done_cv;
   std::deque<Job> jobs;
-  std::unordered_map<uint64_t, Status> completed;
+  std::unordered_map<uint64_t, Completion> tickets;
   uint64_t next_ticket = 1;
   bool stop_worker = false;
-  std::thread worker;
+  std::vector<std::thread> workers;
 
   // Telemetry stats
   mutable std::mutex stats_mu;
@@ -282,7 +328,46 @@ struct EngramTableState {
 
   void start_worker() {
     stop_worker = false;
-    worker = std::thread([this]() { worker_loop(); });
+    unsigned count = 1;
+    if (mode == EngramMode::RamFp8) {
+      count = std::clamp(std::thread::hardware_concurrency() / 4U, 1U, 4U);
+      if (const char* s = std::getenv("AIT_ENGRAM_THREADS");
+          s && s[0] >= '1' && s[0] <= '4' && !s[1]) count = s[0] - '0';
+    }
+    for (unsigned i = 0; i < count; ++i) workers.emplace_back([this]() { worker_loop(); });
+  }
+
+  uint64_t submit(Job job) {
+    // Small decode batches stay intact. For prefill each slice owns a
+    // disjoint output range and carries the two tokens before its first row.
+    const int32_t n = job.num_query_tokens;
+    const int parts = job.batched_windows.empty()
+                          ? std::clamp(n / 128, 1, static_cast<int>(workers.size())) : 1;
+    uint64_t ticket;
+    {
+      std::lock_guard<std::mutex> lock(queue_mu);
+      ticket = next_ticket++;
+      tickets[ticket].pending = parts;
+      if (parts == 1) {
+        job.ticket = ticket;
+        jobs.push_back(std::move(job));
+      } else {
+        for (int i = 0; i < parts; ++i) {
+          const int begin = static_cast<int>(int64_t(n) * i / parts);
+          const int end = static_cast<int>(int64_t(n) * (i + 1) / parts);
+          auto& slice = jobs.emplace_back();
+          slice.ticket = ticket;
+          slice.num_query_tokens = end - begin;
+          slice.window_tokens.assign(job.window_tokens.begin() + begin,
+                                     job.window_tokens.begin() + end + 2);
+          slice.pinned_out_bf16 = static_cast<uint16_t*>(job.pinned_out_bf16) +
+                                  static_cast<size_t>(begin) * model_cfg.engram_embed_dim;
+        }
+      }
+    }
+    if (parts == 1) queue_cv.notify_one();
+    else queue_cv.notify_all();
+    return ticket;
   }
 
   void stop() {
@@ -291,7 +376,8 @@ struct EngramTableState {
       stop_worker = true;
     }
     queue_cv.notify_all();
-    if (worker.joinable()) worker.join();
+    for (auto& worker : workers) if (worker.joinable()) worker.join();
+    workers.clear();
     if (io_scratch) {
       IoUringReader::free_aligned(io_scratch);
       io_scratch = nullptr;
@@ -339,7 +425,7 @@ struct EngramTableState {
     return 1.0f;
   }
 
-  Status execute_job(const Job& job) {
+  Status execute_job(const Job& job, const EngramBatchedTokenWindow* borrowed = nullptr) {
     const auto t0 = std::chrono::steady_clock::now();
     auto* out = static_cast<uint16_t*>(job.pinned_out_bf16);
     const int32_t n_toks = job.num_query_tokens;
@@ -357,11 +443,12 @@ struct EngramTableState {
 
     uint64_t job_hits = 0;
     uint64_t job_nvme_reads = 0;
-    const bool is_batched = !job.batched_windows.empty();
+    const auto* windows = borrowed ? borrowed :
+        (job.batched_windows.empty() ? nullptr : job.batched_windows.data());
 
     auto get_triplet = [&](int32_t q, int32_t& prev2, int32_t& prev1, int32_t& cur) {
-      if (is_batched) {
-        const auto& w = job.batched_windows[static_cast<size_t>(q)];
+      if (windows) {
+        const auto& w = windows[q];
         prev2 = w.prev2;
         prev1 = w.prev1;
         cur = w.cur;
@@ -380,14 +467,35 @@ struct EngramTableState {
         compute_qwen4_engram_rows(model_cfg, cur, prev1, prev2, rows);
 
         uint16_t* tok_dst = out + static_cast<size_t>(q) * static_cast<size_t>(embed_dim);
+        // Fetch the independent heads before decoding any one of them. The
+        // table and per-row scales live in different, widely scattered pages.
         for (int h = 0; h < num_heads; ++h) {
-          uint64_t row = rows[h];
+          auto& row = rows[h];
           if (table_num_rows > 0 && row >= table_num_rows) row %= table_num_rows;
+#if defined(__GNUC__) || defined(__clang__)
+          const auto* src = fp8_table_ptr + row * static_cast<uint64_t>(head_dim);
+          __builtin_prefetch(src, 0, 1);
+          if (head_dim > 64) __builtin_prefetch(src + 64, 0, 1);
+          if (fp8_scales_ptr) {
+            const size_t stride = (fp8_scales_dtype == DType::FP32) ? 4 : 2;
+            __builtin_prefetch(fp8_scales_ptr + row * stride, 0, 1);
+          }
+#endif
+        }
+        for (int h = 0; h < num_heads; ++h) {
+          const uint64_t row = rows[h];
           const uint8_t* src_row = fp8_table_ptr + row * static_cast<uint64_t>(head_dim);
           const float scale = read_scale(row);
           uint16_t* dst_head = tok_dst + static_cast<size_t>(h) * static_cast<size_t>(head_dim);
-          for (int d = 0; d < head_dim; ++d) {
-            dst_head[d] = float_to_bf16(fp8_lut[src_row[d]] * scale);
+#if defined(AIT_ENGRAM_AVX2)
+          if (vector_fp8 && head_dim == 128 && std::fabs(scale) <= 0x1p110f) {
+            unpack_fp8_head(src_row, scale, dst_head);
+          } else
+#endif
+          {
+            for (int d = 0; d < head_dim; ++d) {
+              dst_head[d] = float_to_bf16(fp8_lut[src_row[d]] * scale);
+            }
           }
           ++job_hits;
         }
@@ -496,11 +604,14 @@ struct EngramTableState {
         jobs.pop_front();
       }
       Status st = execute_job(job);
+      bool ready;
       {
         std::lock_guard<std::mutex> lock(queue_mu);
-        completed[job.ticket] = std::move(st);
+        auto& result = tickets.at(job.ticket);
+        if (!st && result.status) result.status = std::move(st);
+        ready = --result.pending == 0;
       }
-      done_cv.notify_all();
+      if (ready) done_cv.notify_all();
     }
   }
 };
@@ -657,26 +768,19 @@ uint64_t EngramTable::prefetch_async(const int32_t* context_tokens,
     }
   }
 
-  uint64_t ticket = 0;
-  {
-    std::lock_guard<std::mutex> lock(impl_->queue_mu);
-    ticket = impl_->next_ticket++;
-    job.ticket = ticket;
-    impl_->jobs.push_back(std::move(job));
-  }
-  impl_->queue_cv.notify_one();
-  return ticket;
+  return impl_->submit(std::move(job));
 }
 
 Status EngramTable::wait_ready(uint64_t ticket) {
   if (!impl_ || ticket == 0) return Status::ok();
   std::unique_lock<std::mutex> lock(impl_->queue_mu);
   impl_->done_cv.wait(lock, [this, ticket]() {
-    return impl_->completed.find(ticket) != impl_->completed.end();
+    auto it = impl_->tickets.find(ticket);
+    return it != impl_->tickets.end() && it->second.pending == 0;
   });
-  auto it = impl_->completed.find(ticket);
-  Status st = std::move(it->second);
-  impl_->completed.erase(it);
+  auto it = impl_->tickets.find(ticket);
+  Status st = std::move(it->second.status);
+  impl_->tickets.erase(it);
   return st;
 }
 
@@ -723,15 +827,7 @@ uint64_t engram_prefetch_batched_async(EngramTable& table,
   job.pinned_out_bf16 = pinned_out_bf16;
   job.batched_windows.assign(windows, windows + batch_size);
 
-  uint64_t ticket = 0;
-  {
-    std::lock_guard<std::mutex> lock(impl->queue_mu);
-    ticket = impl->next_ticket++;
-    job.ticket = ticket;
-    impl->jobs.push_back(std::move(job));
-  }
-  impl->queue_cv.notify_one();
-  return ticket;
+  return impl->submit(std::move(job));
 }
 
 Status engram_lookup_batched_sync(EngramTable& table,
@@ -752,8 +848,7 @@ Status engram_lookup_batched_sync(EngramTable& table,
     EngramTableState::Job job;
     job.num_query_tokens = batch_size;
     job.pinned_out_bf16 = pinned_out_bf16;
-    job.batched_windows.assign(windows, windows + batch_size);
-    return impl->execute_job(job);
+    return impl->execute_job(job, windows);
   }
   // For NVMe-BF16 (stateful page_cache & io_uring owned by worker thread), dispatch through worker!
   uint64_t ticket = engram_prefetch_batched_async(table, windows, batch_size, pinned_out_bf16);

@@ -2060,6 +2060,29 @@ void test_perf_and_graph_regressions() {
   }
 }
 
+void test_hc4_expand() {
+  CudaStream stream;
+  CHECK_OK(stream.create(0));
+  for (int n : {1, 16, 37, 2048}) {
+    std::vector<uint16_t> values(n * 2048);
+    for (size_t i = 0; i < values.size(); ++i)
+      values[i] = static_cast<uint16_t>(i * 101 + i / 2048);
+    DevBuf<uint16_t> in(values.size()), out(values.size() * 4);
+    in.copy_from(values);
+    CHECK_OK(kernels::ops::expand_hc4_embeddings_bf16(in.ptr, out.ptr, n, stream.native_handle()));
+    CHECK_OK(stream.synchronize());
+    auto actual = out.copy_to();
+    for (int i = 0; i < n * 4; ++i) {
+      const auto first = values.begin() + (i / 4) * 2048;
+      if (!std::equal(first, first + 2048, actual.begin() + i * 2048)) {
+        std::fprintf(stderr, "FAIL: HC4 expansion for %d tokens at stream row %d\n", n, i);
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("  [PARITY] HC4 device expansion bit-exact PASS\n");
+}
+
 void test_qsa_norm_mrope() {
   CudaStream stream;
   CHECK_OK(stream.create(0));
@@ -4811,6 +4834,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--batch-only") == 0) {
+    test_hc4_expand();
     test_qsa_norm_mrope();
     test_continuous_batching_b1_b4();
     return 0;
@@ -4837,6 +4861,7 @@ int main(int argc, char** argv) {
   test_qsa_sparse_attn();
   test_vit_kernels();
   test_perf_and_graph_regressions();
+  test_hc4_expand();
   test_qsa_norm_mrope();
   test_continuous_batching_b1_b4();
   test_decode_turbo_kernels();

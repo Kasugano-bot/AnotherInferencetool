@@ -100,6 +100,10 @@ Status apply_mrope_batched_bf16(TensorView& q_inout,
                                 const std::array<int32_t, 3>& mrope_section,
                                 void* cuda_stream);
 
+// Broadcast one BF16 embedding per token [T, 2048] to [T, 4, 2048] on device.
+Status expand_hc4_embeddings_bf16(const void* embeddings, void* streams, int32_t rows,
+                                  void* cuda_stream);
+
 // 4-stream Hyper-Connection (HC-4, stream width 4 x 2048 = 8192) GatedResidual equations:
 //   H_n = GroupedRMSNorm_1p(H, group=2048)
 //   M   = sigmoid(W_up(silu(W_down(H_n) / 4.0)))             -> [T, 4, 2048]

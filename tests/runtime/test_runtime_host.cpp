@@ -115,8 +115,11 @@ void test_engram_ram_fp8_and_nvme_bf16() {
     off += small_vocabs[h];
   }
 
-  // Build synthetic engram_fp8.bin: each row r filled with FP8_E4M3 0x38 (1.0) or 0x40 (2.0)
-  // and per-row FP16 scale = 1.0 (even rows) or 2.0 (odd rows)
+  // The last 16 unused rows exercise every E4M3FN encoding at eight
+  // half-precision scales, including subnormal and negative values.
+  constexpr uint16_t scale_bits[] = {0x3c01, 0x3803, 0xbc01, 0x7bff, 0x0001, 0x0000, 0x3555, 0x4240};
+  constexpr float scales[] = {1025.f/1024, 1027.f/2048, -1025.f/1024, 65504.f,
+                              0x1p-24f, 0.f, 1365.f/4096, 3.125f};
   {
     const size_t tbl_bytes = num_rows * 128;
     const size_t scl_bytes = num_rows * 2;
@@ -129,6 +132,11 @@ void test_engram_ram_fp8_and_nvme_bf16() {
       scl[r] = f32_to_fp16_simple((r & 1) ? 2.0f : 1.0f);
     }
 
+    for (int h = 0; h < 16; ++h) {
+      const size_t row = num_rows - 16 + h;
+      scl[row] = scale_bits[h / 2];
+      for (int i = 0; i < 128; ++i) tbl[row * 128 + i] = static_cast<uint8_t>(h * 128 + i);
+    }
     ait::PackShardHeader hdr{};
     hdr.shard_kind = static_cast<uint32_t>(ait::ShardKind::EngramFp8);
     hdr.gpu_id = -1;
@@ -254,6 +262,50 @@ void test_engram_ram_fp8_and_nvme_bf16() {
     for (size_t d = 0; d < 2048; ++d) {
       CHECK(b_sync[2 * 2048 + d] == out[d]);
       CHECK(b_sync[3 * 2048 + d] == out[2048 + d]);
+    }
+
+    // Compare uneven parallel partitions with an unsplit batch of exact
+    // history windows. Include EOS on a boundary, a nonzero offset, tail
+    // padding, and two independent tickets consumed in reverse order.
+    constexpr int count = 1031;
+    std::vector<int32_t> tokens(count);
+    for (int i = 0; i < count; ++i) tokens[i] = i % 257 == 0 ? mc.eos_token_id : i * 197 % 238017;
+    auto reference = [&](int start, int length) {
+      auto token = [&](int i) { return i >= 0 && i < count ? tokens[i] : mc.eos_token_id; };
+      std::vector<ait::host::EngramBatchedTokenWindow> windows(length);
+      for (int i = 0; i < length; ++i) {
+        const int pos = start + i;
+        windows[i] = {token(pos - 2), token(pos - 1), token(pos)};
+      }
+      std::vector<uint16_t> result(length * 2048);
+      CHECK(ait::host::engram_lookup_batched_sync(table, windows.data(), length, result.data()).is_ok());
+      return result;
+    };
+    auto a = reference(0, count), b = reference(517, 517);
+    std::vector<uint16_t> rows_a(a.size()), rows_b(b.size());
+    const auto lookups = table.stats().total_lookups;
+    const auto ta = table.prefetch_async(tokens.data(), count, 0, count, rows_a.data());
+    const auto tb = table.prefetch_async(tokens.data(), count, 517, 517, rows_b.data());
+    CHECK(ta != 0 && tb != 0 && ta != tb);
+    CHECK(table.wait_ready(tb).is_ok() && table.wait_ready(ta).is_ok());
+    CHECK(rows_a == a && rows_b == b);
+    CHECK(table.stats().total_lookups == lookups + (count + 517) * 16);
+    table.shutdown();
+
+    auto fixed = mc;
+    for (int h = 0; h < 16; ++h) {
+      fixed.engram_heads_vocab_sizes[h] = 1;
+      fixed.engram_heads_offsets[h] = num_rows - 16 + h;
+    }
+    CHECK(table.init(fixed, rt, pack, pool).is_ok());
+    auto all_codes = table.prefetch_async(ctx.data(), ctx.size(), 0, 1, out.data());
+    CHECK(all_codes && table.wait_ready(all_codes).is_ok());
+    for (int i = 0; i < 2048; ++i) {
+      const int m = i & 7, e = (i >> 3) & 15;
+      float f = e == 0 ? std::ldexp(float(m), -9) : std::ldexp(float(8 + m), e - 10);
+      if (e == 15 && m == 7) f = 0.f;
+      if (i & 128) f = -f;
+      CHECK(out[i] == f32_to_bf16(f * scales[i / 256]));
     }
     table.shutdown();
   }

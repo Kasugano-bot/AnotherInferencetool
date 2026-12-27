@@ -4345,6 +4345,14 @@ __global__ void mtp_leviathan_reject_kernel(
   }
 }
 
+__global__ void expand_hc4_embeddings_kernel(const uint4* __restrict__ src,
+                                             uint4* __restrict__ dst) {
+  const size_t row = blockIdx.x;
+  const uint4 value = src[row * 256 + threadIdx.x];
+#pragma unroll
+  for (int s = 0; s < 4; ++s) dst[(row * 4 + s) * 256 + threadIdx.x] = value;
+}
+
 // Coalesced 128-bit UVA Embedding Gather (1 CTA of 256 threads = 256 uint4 = 4096 B for H=2048!)
 __global__ void gather_embed_from_uva_bf16_kernel(
     const int32_t* __restrict__ d_token_id,
@@ -5536,6 +5544,16 @@ bool resolve_uva_device_ptr(int device_id, const void* host_ptr, const void** ou
   }
   cudaSetDevice(prev_dev);
   return ok;
+}
+
+Status expand_hc4_embeddings_bf16(const void* embeddings, void* streams, int32_t rows,
+                                  void* cuda_stream) {
+  if (!embeddings || !streams || rows <= 0 || embeddings == streams ||
+      ((reinterpret_cast<uintptr_t>(embeddings) | reinterpret_cast<uintptr_t>(streams)) & 15U))
+    return Status::error("ops::expand_hc4_embeddings_bf16: invalid buffer or shape");
+  expand_hc4_embeddings_kernel<<<rows, 256, 0, as_stream(cuda_stream)>>>(
+      static_cast<const uint4*>(embeddings), static_cast<uint4*>(streams));
+  return cuda_status(cudaGetLastError(), "expand_hc4_embeddings_kernel");
 }
 
 Status gather_embed_from_uva_bf16(const int32_t* d_token_id,

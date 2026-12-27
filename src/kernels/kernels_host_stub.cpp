@@ -30,6 +30,9 @@ Status apply_mrope_batched_bf16(TensorView&, TensorView&, const int32_t*, const 
                                 const std::array<int32_t, 3>&, void*) {
   return Status::error("CUDA disabled");
 }
+Status expand_hc4_embeddings_bf16(const void*, void*, int32_t, void*) {
+  return Status::error("CUDA disabled");
+}
 Status hc_pre_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorView&, TensorView&,
                        float, void*, size_t, void*) {
   return Status::error("CUDA disabled");
