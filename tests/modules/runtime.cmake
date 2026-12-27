@@ -14,5 +14,8 @@ add_test(NAME test_runtime_host COMMAND test_runtime_host)
 add_executable(ait_chat_tokens ait_chat_tokens.cpp)
 target_link_libraries(ait_chat_tokens PRIVATE ait_host)
 
+add_executable(bench_tokenizer bench_tokenizer.cpp)
+target_link_libraries(bench_tokenizer PRIVATE ait_host)
+
 add_executable(bench_engram bench_engram.cpp)
 target_link_libraries(bench_engram PRIVATE ait_host)
