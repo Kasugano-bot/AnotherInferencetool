@@ -8,6 +8,16 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 ## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
+The [long-context follow-up](docs/benchmarks/dual-3060/round4-reuse/README.md)
+measures the first visible text in a three-turn Fidelity chat. With MTP off,
+the second request reused 131,072 of 131,179 input tokens. Its first text
+arrived in 59.94 ms, compared with 27.24 s on a cache-disabled server.
+The three complete replies took 28.73 s in total, including the initial
+prefill, versus 83.01 s with caching disabled. These measurements use a
+synthetic retrieval task and 64 generated tokens per turn. The report also
+covers changes to the last question, intervening requests, eviction,
+uncached throughput and [offline verification](docs/benchmarks/dual-3060/round4-reuse/verify.py).
+
 The [fourth-round report](docs/benchmarks/dual-3060/round4/README.md)
 compares single-stream decode with both MTP and prompt caching disabled,
 time to first visible content, 2–16 simultaneous requests and full-model
