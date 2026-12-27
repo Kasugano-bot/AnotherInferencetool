@@ -519,6 +519,7 @@ struct SlotState {
   int32_t restored_argmax = -1;
   PromptPrefix prompt_prefix;
   host::IdlePrompt idle_prompt;
+  host::IdlePrompt parked_prompt;
   bool reuse_prefix_blocks = false;
   int32_t prompt_len = 0;
   int32_t prefill_pos = 0;
@@ -579,6 +580,7 @@ struct SlotState {
     restored_argmax = -1;
     prompt_prefix = {};
     idle_prompt = {};
+    parked_prompt = {};
     reuse_prefix_blocks = false;
     prompt_len = 0;
     prefill_pos = 0;
@@ -698,7 +700,7 @@ struct ModelRunner::Impl {
   };
   std::array<HotPrompt, kMaxPromptImages> hot_prompts{};
   // Never promote these entries into the LRU. Their immutable blocks are
-  // borrowed from the idle allocator and cannot survive another admission.
+  // borrowed from the idle allocator. Every overwrite must be accounted for.
   host::IdlePrompt last_idle_prompt;
   // Slot zero alone may retain tier mappings while the allocator is idle.
   // No physical IDs are reserved. A miss must drop them before any writes.
@@ -1939,6 +1941,14 @@ struct ModelRunner::Impl {
     if (new_cnt <= 0) return true;
 
     const int32_t* src_tbl = block_allocator.slot_table_data(slot_id);
+    // The indexer and cold KV are addressed by physical ID. Track every
+    // allocation, including draft lookahead and partial restore attempts.
+    auto& parked = slots[static_cast<size_t>(slot_id)].parked_prompt;
+    if (parked.logits) {
+      const int32_t end = *std::max_element(src_tbl + first_new, src_tbl + first_new + new_cnt) + 1;
+      parked.overwritten = std::max(parked.overwritten, end);
+      if (!parked.can_repair(end, blk_sz)) parked = {};
+    }
     const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot + first_new;
     auto* shadow = static_cast<int32_t*>(h_bt_shadow.host_ptr);
     std::memcpy(shadow + row_off, src_tbl + first_new, static_cast<size_t>(new_cnt) * sizeof(int32_t));
@@ -5154,7 +5164,9 @@ struct ModelRunner::Impl {
       SnapshotCopies<MemorySpace::Host> copies(dev.compute_stream);
       uint8_t* dn_dst = out_dn_ple.data() + static_cast<size_t>(g) * (dn_b + ple_b + h39_b);
       const size_t dn_bytes = dn_b + ple_b + h39_b;
-      dev.prefix_valid = dev.prefix_image ? kPrefixBytes : 0;
+      // The full snapshot always goes to host memory. While a long prompt
+      // occupies the optional mirror, a shorter one uses its usual LRU image.
+      dev.prefix_valid = dev.prefix_image && !slots[slot_id].parked_prompt.logits ? kPrefixBytes : 0;
       copies.mirror(dn_dst, dev.prefix_image, 0, dev.prefix_valid);
       uint8_t* dn_cur = dn_dst;
       for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
@@ -5709,6 +5721,24 @@ struct ModelRunner::Impl {
                            final ? PromptImage::IdleFinal : PromptImage::IdleTile);
   }
 
+  bool repair_idle_prefix(const SlotState& sl, const host::IdlePrompt& previous, int32_t skip) {
+    if (!previous.overwritten) return true;
+    if (previous.overwritten > skip || !previous.can_repair(0, model_cfg.qsa_block_size) ||
+        previous.snapshot_length >= sl.prompt_len) return false;
+    // Reacquire by both key and ID. Eviction, replacement or NVMe demotion
+    // must leave this candidate unused. The normal radix path can still run.
+    const int32_t n = previous.snapshot_length;
+    const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), n + 1);
+    host::RadixSnapshot snapshot;
+    if (match.snapshot_id != previous.snapshot_id || match.matched_tokens != n + 1 ||
+        match.from_nvme || !acquire_prompt_snapshot(previous.snapshot_id, n, snapshot) ||
+        !snapshot.deltanet || !snapshot.qsa_kv) return false;
+    int32_t qsa_len = 0, mtp_len = 0;
+    TensorView unused[2]{};
+    return unpack_radix_snapshot(sl.slot_id, n, previous.snapshot_id, *snapshot.deltanet,
+                                 *snapshot.qsa_kv, unused, qsa_len, mtp_len, previous.overwritten);
+  }
+
   Status restore_prompt(const SlotState& sl, const host::RadixSnapshot& snapshot) {
     const auto& prefix = hot_prompts[0].prefix;
     if (!ensure_and_sync_slot_blocks(sl.slot_id, sl.prompt_len))
@@ -6150,6 +6180,9 @@ struct ModelRunner::Impl {
     if (drained && keep_idle) {
       last_idle_prompt = std::move(sl.idle_prompt);
       last_idle_prompt.key = std::move(sl.radix_key_tokens);
+    } else if (drained && success && sl.initialized && sl.generated_count && sl.peak_batch_size == 1 &&
+               sl.parked_prompt.logits && block_allocator.allocated_total() == 0) {
+      last_idle_prompt = std::move(sl.parked_prompt);
     }
     sl.clear_for_free();
     update_slot_snapshot(sl);
@@ -6447,8 +6480,11 @@ struct ModelRunner::Impl {
         if (!reset) return reset;
         const bool acquired = ensure_and_sync_slot_blocks(sid, length) && owns_idle_prefix(sid, length);
         consume_idle_mappings(acquired ? keep : 0);
-        if (acquired && transfer_idle_prompt(sl, length, true)) {
+        if (acquired && repair_idle_prefix(sl, previous_idle, skip) &&
+            transfer_idle_prompt(sl, length, true)) {
           sl.idle_prompt.tile_end = previous_idle.tile_end;
+          sl.idle_prompt.snapshot_id = previous_idle.snapshot_id;
+          sl.idle_prompt.snapshot_length = previous_idle.snapshot_length;
           if (exact) {
             sl.idle_prompt.logits = std::move(previous_idle.logits);
             sl.idle_prompt.argmax = previous_idle.argmax;
@@ -6464,12 +6500,19 @@ struct ModelRunner::Impl {
           sl.initialized = true;
           log_diag("ait-radix", "idle tiered hit id=" + greq.request_id +
                                     " matched=" + std::to_string(length) + "/" +
-                                    std::to_string(sl.prompt_len));
+                                    std::to_string(sl.prompt_len) +
+                                    " repaired_blocks=" + std::to_string(previous_idle.overwritten));
           return Status::ok();
         }
         if (!release_slot_resources(sid))
           return Status::error("Failed to drain partial tiered restore");
       }
+    } else if (previous_idle.logits && current_active_count == 1 && sl.peak_batch_size == 1 &&
+               block_allocator.allocated_total() == 0 && prompt_cache_enabled(sl) &&
+               sl.prompt_len < previous_idle.snapshot_length) {
+      const int32_t bs = model_cfg.qsa_block_size;
+      if (previous_idle.can_repair((sl.prompt_len + bs - 1) / bs, bs))
+        sl.parked_prompt = std::move(previous_idle);
     }
     consume_idle_mappings();
 
@@ -7140,6 +7183,10 @@ struct ModelRunner::Impl {
       if (transfer_idle_prompt(sl, sl.prompt_len, false)) {
         sl.idle_prompt.logits = std::move(raw_logits);
         sl.idle_prompt.argmax = raw_argmax;
+        if (sl.prompt_prefix.id) {
+          sl.idle_prompt.snapshot_id = sl.prompt_prefix.id;
+          sl.idle_prompt.snapshot_length = sl.prompt_prefix.length;
+        }
       }
     } else if (raw_logits && !sl.req->is_cancelled()) {
       reserve_prompt(sl.radix_key_tokens);

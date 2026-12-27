@@ -1051,6 +1051,14 @@ void test_idle_prompt() {
   CHECK(IdlePrompt::immutable_blocks(260096, 260096, 4) == 65023);
   CHECK(IdlePrompt::immutable_blocks(262080, 262079, 4) == 65519);
   CHECK(IdlePrompt::immutable_blocks(0, 0, 4) == 0);
+  CHECK(!entry.can_repair(1, 4));
+  entry.snapshot_id = 17;
+  entry.snapshot_length = 94208;
+  CHECK(entry.can_repair(23551, 4));
+  CHECK(!entry.can_repair(23552, 4));
+  CHECK(!entry.can_repair(1, 0));
+  entry.overwritten = 23552;
+  CHECK(!entry.can_repair(1, 4));
 }
 
 void test_radix_prefix_cache() {

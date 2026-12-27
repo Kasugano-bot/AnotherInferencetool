@@ -10,13 +10,16 @@
 namespace ait::host {
 
 // Short-lived metadata for the two recurrent states in the FP8 prefix buffer.
-// A slot publishes its key only on successful solo completion. The very next
-// admission consumes the metadata, regardless of whether the new key matches.
+// Only successful solo requests can publish or carry this metadata. Short
+// intervening requests track the range to repair from the same radix entry.
 struct IdlePrompt {
   std::vector<int32_t> key;  // mode (including MTP and tile size), then token IDs
   std::shared_ptr<const std::vector<uint16_t>> logits;
   int32_t argmax = -1;
   int32_t tile_end = 0;
+  uint64_t snapshot_id = 0;
+  int32_t snapshot_length = 0;
+  int32_t overwritten = 0;
 
   int32_t match(const std::vector<int32_t>& next, bool mtp) const {
     if (!logits || key.size() < 2 || next.size() < 2) return 0;
@@ -33,6 +36,13 @@ struct IdlePrompt {
     // Keep the last block of both layers even when just one ends at a block boundary.
     if (length <= 0 || draft < 0 || draft > length || block_size <= 0) return 0;
     return ((draft ? draft : length) - 1) / block_size;
+  }
+
+  // A radix snapshot excludes the final shifted draft token. Conservatively
+  // omit its last block in both modes. No CPU snapshot is pinned by this key.
+  bool can_repair(int32_t blocks, int32_t block_size) const {
+    return snapshot_id && snapshot_length > 1 && blocks >= 0 && block_size > 0 &&
+           std::max(blocks, overwritten) <= (snapshot_length - 1) / block_size;
   }
 };
 
