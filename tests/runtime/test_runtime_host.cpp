@@ -1022,6 +1022,37 @@ void test_prefill_checkpoints() {
   }
 }
 
+void test_idle_prompt() {
+  using ait::host::IdlePrompt;
+  IdlePrompt entry;
+  entry.key = {-1, 10, 20, 30, 40, 50, 60};
+  entry.tile_end = 4;
+  CHECK(entry.match(entry.key, false) == 0);
+  entry.logits = std::make_shared<std::vector<uint16_t>>(16);
+  CHECK(entry.match(entry.key, false) == 6);
+  CHECK(entry.match(entry.key, true) == 6);
+  CHECK(entry.match({-1, 10, 20, 30, 40, 50, 99}, true) == 4);
+  CHECK(entry.match({-1, 10, 20, 30, 40, 50}, true) == 4);
+  CHECK(entry.match({-1, 10, 20, 30, 40, 50, 60, 70}, true) == 4);
+  // Draft input is shifted by one. A changed token just after the tile
+  // invalidates the draft state even though all main-model tokens match.
+  CHECK(entry.match({-1, 10, 20, 30, 40, 99}, true) == 0);
+  CHECK(entry.match({-1, 10, 20, 30, 40, 99}, false) == 4);
+  CHECK(entry.match({-2, 10, 20, 30, 40, 50, 60}, false) == 0);
+  CHECK(entry.match({-1, 10, 20, 31, 40, 50, 60}, false) == 0);
+  CHECK(entry.match({-1, 10, 20, 30, 40}, false) == 0);
+  CHECK(entry.match({}, true) == 0);
+  entry.tile_end = 0;
+  CHECK(entry.match({-1, 10, 20, 30, 40, 50, 99}, true) == 0);
+  CHECK(IdlePrompt::immutable_blocks(131072, 0, 4) == 32767);
+  CHECK(IdlePrompt::immutable_blocks(131073, 0, 4) == 32768);
+  CHECK(IdlePrompt::immutable_blocks(131073, 131072, 4) == 32767);
+  CHECK(IdlePrompt::immutable_blocks(131074, 131073, 4) == 32768);
+  CHECK(IdlePrompt::immutable_blocks(260096, 260096, 4) == 65023);
+  CHECK(IdlePrompt::immutable_blocks(262080, 262079, 4) == 65519);
+  CHECK(IdlePrompt::immutable_blocks(0, 0, 4) == 0);
+}
+
 void test_radix_prefix_cache() {
   const std::string dir = "/tmp/ait_test_radix_" + std::to_string(::getpid());
   std::filesystem::remove_all(dir);
@@ -1685,6 +1716,25 @@ void test_tokenizer_and_stream_parser() {
     CHECK(same.load());
     const auto with_control = tok.tokenize_segment(long_text + "<think>", true);
     CHECK(std::count(with_control.begin(), with_control.end(), ait::host::Qwen4Tokenizer::kThinkOpen) == 351);
+  }
+
+  // Compare the parallel scanner and the unsplittable fallback with the
+  // serial encoder. Join only after a complete newline run or a digit.
+  {
+    const std::string cases[] = {
+        "甲乙!!!\r\n \t\n\n甲\u0301文\n", "don't ...\t a9", "中英\r\n...\n",
+        // No digit or newline for >4 KiB. Each row is below the worker threshold.
+        std::string(31231, 'a') + "智能\r\n"};
+    for (const auto& row : cases) {
+      const auto ids = tok.tokenize_segment(row, false);
+      std::string text;
+      std::vector<int32_t> expected;
+      while (text.size() < 197 * 1024) {
+        text += row;
+        expected.insert(expected.end(), ids.begin(), ids.end());
+      }
+      CHECK(tok.tokenize_segment(text, false) == expected);
+    }
   }
 
   // Anti-injection test: literal "<think>" in user message MUST NOT become control token 248068,
@@ -2456,6 +2506,7 @@ int main() {
   test_shared_paged_block_allocator();
   test_kv_tier_manager_multislot();
   test_prefill_checkpoints();
+  test_idle_prompt();
   test_radix_prefix_cache();
   test_vision_preproc_and_mrope();
   test_vision_formats_tiling_and_safety();

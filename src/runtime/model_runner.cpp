@@ -518,6 +518,7 @@ struct SlotState {
   std::shared_ptr<const std::vector<uint16_t>> restored_logits;
   int32_t restored_argmax = -1;
   PromptPrefix prompt_prefix;
+  host::IdlePrompt idle_prompt;
   bool reuse_prefix_blocks = false;
   int32_t prompt_len = 0;
   int32_t prefill_pos = 0;
@@ -577,6 +578,7 @@ struct SlotState {
     restored_logits.reset();
     restored_argmax = -1;
     prompt_prefix = {};
+    idle_prompt = {};
     reuse_prefix_blocks = false;
     prompt_len = 0;
     prefill_pos = 0;
@@ -695,6 +697,12 @@ struct ModelRunner::Impl {
     bool in_place = false;
   };
   std::array<HotPrompt, kMaxPromptImages> hot_prompts{};
+  // Never promote these entries into the LRU. Their immutable blocks are
+  // borrowed from the idle allocator and cannot survive another admission.
+  host::IdlePrompt last_idle_prompt;
+  // Slot zero alone may retain tier mappings while the allocator is idle.
+  // No physical IDs are reserved. A miss must drop them before any writes.
+  std::vector<int32_t> idle_hot_phys;
   host::VisionPreprocessor vision_preproc;
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
@@ -1945,8 +1953,11 @@ struct ModelRunner::Impl {
     return st.is_ok();
   }
 
-  // Zero ONLY `slot_id`'s recurrent & conv states, QSA tails, and tiered block table row on both GPUs.
-  void reset_slot_device_states(int32_t slot_id) {
+  // Clear this slot on both GPUs. Only a checked idle restore may keep
+  // the leading part of its hot KV table. Always rebuild the indexer row.
+  Status reset_slot_device_states(int32_t slot_id, int32_t keep_hot = 0) {
+    if (keep_hot < 0 || keep_hot > max_blocks_per_slot)
+      return Status::error("Invalid hot prefix length");
     const bool is_tiered =
         (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot;
@@ -1954,34 +1965,36 @@ struct ModelRunner::Impl {
     if (h_bt_shadow.host_ptr) {
       std::memset(static_cast<int32_t*>(h_bt_shadow.host_ptr) + row_off, 0xFF, row_bytes);
     }
-    run_dual_gpu([&](int g) -> Status {
+    return run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       void* cs = dev.compute_stream.native_handle();
+      Status cleared = Status::ok();
+      auto clear = [&](void* data, size_t size, int value = 0) {
+        if (cleared) cleared = memset_device_byte(dev.device_id, data, value, size, cs);
+      };
       for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
         auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
         auto conv = dev.dn_conv_pools[i].slice_dim0(slot_id, 1);
-        memset_device_zero(dev.device_id, ssm.data, ssm.nbytes(), cs);
-        memset_device_zero(dev.device_id, conv.data, conv.nbytes(), cs);
+        clear(ssm.data, ssm.nbytes());
+        clear(conv.data, conv.nbytes());
       }
       auto ple_s = dev.ple_slot_state(slot_id);
-      memset_device_zero(dev.device_id, ple_s.data, ple_s.nbytes(), cs);
+      clear(ple_s.data, ple_s.nbytes());
       if (dev.d_all_indexer_block_tables) {
-        memset_device_byte(dev.device_id, dev.d_all_indexer_block_tables + row_off, 0xFF,
-                           row_bytes, cs);
+        clear(dev.d_all_indexer_block_tables + row_off, row_bytes, 0xFF);
       }
       for (size_t q = 0; q < dev.qsa_caches.size(); ++q) {
         auto tail_s = dev.qsa_indexer_tails_pool[q].slice_dim0(slot_id, 1);
-        memset_device_zero(dev.device_id, tail_s.data, tail_s.nbytes(), cs);
-        memset_device_zero(dev.device_id, dev.qsa_indexer_tail_pos_pool[q] + slot_id * 3,
-                           3 * sizeof(int32_t), cs);
-        memset_device_zero(dev.device_id, dev.qsa_indexer_tail_len_pool[q] + slot_id,
-                           sizeof(int32_t), cs);
+        clear(tail_s.data, tail_s.nbytes());
+        clear(dev.qsa_indexer_tail_pos_pool[q] + slot_id * 3, 3 * sizeof(int32_t));
+        clear(dev.qsa_indexer_tail_len_pool[q] + slot_id, sizeof(int32_t));
         if (is_tiered && dev.d_layer_block_tables[q]) {
-          memset_device_byte(dev.device_id, dev.d_layer_block_tables[q] + row_off, 0xFF,
-                             row_bytes, cs);
+          clear(dev.d_layer_block_tables[q] + row_off + keep_hot,
+                row_bytes - size_t(keep_hot) * sizeof(int32_t), 0xFF);
         }
       }
-      return dev.compute_stream.synchronize();
+      auto drained = dev.compute_stream.synchronize();
+      return cleared ? drained : cleared;
     });
   }
 
@@ -2019,22 +2032,46 @@ struct ModelRunner::Impl {
     });
   }
 
-  // Immediately release a completed/cancelled slot's physical blocks & tiered KV hot slots!
-  void release_slot_resources(int32_t slot_id) {
+  // Transfer the first 'keep' mappings to an admitted slot with identical
+  // physical IDs. With keep=0, invalidate everything before a different
+  // admission (including a cancellation before initialization).
+  void consume_idle_mappings(int32_t keep = 0) {
+    const int32_t count = static_cast<int32_t>(idle_hot_phys.size());
+    if (keep < count) {
+      for (int g = 0; g < 2; ++g) {
+        for (size_t q = 0; q < gpus[g].qsa_caches.size(); ++q) {
+          host::kv_tier_release_phys_blocks(kv_tier, g, q, idle_hot_phys.data() + keep, count - keep);
+        }
+      }
+    }
+    idle_hot_phys.clear();
+  }
+
+  bool release_slot_resources(int32_t slot_id, bool retain_hot = false) {
+    consume_idle_mappings();
+    bool drained = true;
     const bool is_tiered =
         (rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered);
     if (is_tiered) {
       // Ensure any in-flight D2H cold-RAM archive finishes BEFORE freeing physical IDs / hot slots!
-      run_dual_gpu([&](int g) -> Status {
+      drained = run_dual_gpu([&](int g) -> Status {
         auto& dev = gpus[static_cast<size_t>(g)];
-        dev.copy_stream.synchronize();
+        auto st = dev.copy_stream.synchronize();
         dev.kv_copy_ev_recorded = false;
-        return Status::ok();
-      });
+        if (!st || !retain_hot) return st;
+        return dev.compute_stream.synchronize();
+      }).is_ok();
     }
 
     std::vector<int32_t> freed_phys;
     block_allocator.free_slot(slot_id, &freed_phys);
+
+    if (drained && retain_hot && slot_id == 0 && block_allocator.allocated_total() == 0 &&
+        identity_mapping(freed_phys.data(), static_cast<int32_t>(freed_phys.size())) &&
+        !std::getenv("AIT_DISABLE_IDLE_HOT")) {
+      idle_hot_phys = std::move(freed_phys);
+      return true;
+    }
 
     if (is_tiered && !freed_phys.empty()) {
       const int32_t n_qsa = static_cast<int32_t>(gpus[0].qsa_caches.size());
@@ -2047,19 +2084,21 @@ struct ModelRunner::Impl {
       // Clear device tiered block table row for this slot so no stale hot slot pointers remain
       const int64_t row_off = static_cast<int64_t>(slot_id) * max_blocks_per_slot;
       const size_t row_bytes = static_cast<size_t>(max_blocks_per_slot) * sizeof(int32_t);
-      run_dual_gpu([&](int g) -> Status {
+      const auto cleared = run_dual_gpu([&](int g) -> Status {
         auto& dev = gpus[static_cast<size_t>(g)];
         void* cs = dev.compute_stream.native_handle();
         for (int32_t q = 0; q < n_qsa; ++q) {
           if (dev.d_layer_block_tables[static_cast<size_t>(q)]) {
-            memset_device_byte(dev.device_id,
-                               dev.d_layer_block_tables[static_cast<size_t>(q)] + row_off, 0xFF,
-                               row_bytes, cs);
+            auto st = memset_device_byte(dev.device_id, dev.d_layer_block_tables[q] + row_off,
+                                         0xFF, row_bytes, cs);
+            if (!st) return st;
           }
         }
         return dev.compute_stream.synchronize();
       });
+      drained = drained && cleared.is_ok();
     }
+    return drained;
   }
 
   bool compact_embeddings(bool prefill, int32_t tokens) const {
@@ -5532,15 +5571,43 @@ struct ModelRunner::Impl {
            fixed + layers * (blocks - prefix.blocks) * block <= kPromptBytes;
   }
 
+  bool can_use_idle_prefix(const SlotState& sl, int32_t length) const {
+    return rt_cfg.kv_mode == KvMode::Fp8Tiered && sl.peak_batch_size == 1 &&
+           length > gpus[0].qsa_gpu_slots * model_cfg.qsa_block_size &&
+           prompt_cache_enabled(sl) && gpus[0].prefix_image && gpus[1].prefix_image &&
+           all_qsa_have_cold_uva() && (!sl.mtp_full_synced || mtp_qsa_has_cold_uva()) &&
+           !std::getenv("AIT_DISABLE_IDLE_PREFIX");
+  }
+
+  bool owns_idle_prefix(int32_t sid, int32_t length) const {
+    const int32_t bs = model_cfg.qsa_block_size;
+    const int32_t blocks = (length + bs - 1) / bs;
+    return block_allocator.allocated_total() == block_allocator.slot_blocks(sid) &&
+           block_allocator.slot_blocks(sid) >= blocks &&
+           identity_mapping(block_allocator.slot_table_data(sid), blocks);
+  }
+
+  enum class PromptImage { Resident, IdleTile, IdleFinal };
+
   Status transfer_prompt(int32_t sid, int32_t length, int32_t mtp_length, bool restore,
-                         int32_t skip_blocks) {
+                         int32_t skip_blocks, PromptImage kind = PromptImage::Resident) {
     const int32_t bs = model_cfg.qsa_block_size;
     const bool tiered = rt_cfg.kv_mode == KvMode::Fp8Tiered || rt_cfg.kv_mode == KvMode::Bf16Tiered;
     if (block_allocator.slot_blocks(sid) < (length + bs - 1) / bs)
       return Status::error("Incomplete prompt block table");
     const int32_t* phys = block_allocator.slot_table_data(sid) + skip_blocks;
+    // A long request has already exceeded the mirrored radix snapshot. Its
+    // authoritative copy stays in RAM. Reuse the 64 MiB GPU mirror for the
+    // last natural tile and the exact prompt without growing either KV pool.
+    const bool idle = kind != PromptImage::Resident;
+    const size_t capacity = idle ? kPrefixBytes / 2 : kPromptBytes;
+    if (idle && !restore) resident_snapshot_id = 0;
     return run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
+      if (idle && !restore) dev.prefix_valid = 0;
+      auto* buffer = static_cast<uint8_t*>(idle ? dev.prefix_image : dev.prompt_images[0]);
+      if (!buffer) return Status::error("Missing prompt buffer");
+      if (kind == PromptImage::IdleFinal) buffer += capacity;
       auto& stream = dev.compute_stream;
       void* cs = stream.native_handle();
       if (tiered) {
@@ -5553,11 +5620,11 @@ struct ModelRunner::Impl {
       size_t cursor = 0;
       auto transfer = [&](void* ptr, size_t size) {
         if (!guard.status || size == 0) return;
-        if (!ptr || size > kPromptBytes - cursor) {
+        if (!ptr || size > capacity - cursor) {
           guard.status = Status::error("Invalid resident prompt range");
           return;
         }
-        void* image = static_cast<uint8_t*>(dev.prompt_images[0]) + cursor;
+        void* image = buffer + cursor;
         guard.status = cuda_memcpy_async(restore ? ptr : image, restore ? image : ptr, size,
                                           MemorySpace::Device, MemorySpace::Device, cs);
         cursor += size;
@@ -5629,6 +5696,19 @@ struct ModelRunner::Impl {
     });
   }
 
+  Status transfer_idle_prompt(const SlotState& sl, int32_t length, bool restore) {
+    const bool final = length == sl.prompt_len;
+    const int32_t draft = sl.mtp_full_synced ? length - int(final) : 0;
+    if ((!restore && sl.mtp_seq_len != draft) || !owns_idle_prefix(sl.slot_id, length))
+      return Status::error("Cannot reuse tiered prompt mapping");
+    const int32_t skip = host::IdlePrompt::immutable_blocks(length, draft, model_cfg.qsa_block_size);
+    // The GPU indexer and archived FP8 KV/scales share physical block IDs.
+    // Cold blocks still use table -1. Only the saved suffix needs new
+    // hot slots, including the block a previous decode could modify.
+    return transfer_prompt(sl.slot_id, length, draft, restore, skip,
+                           final ? PromptImage::IdleFinal : PromptImage::IdleTile);
+  }
+
   Status restore_prompt(const SlotState& sl, const host::RadixSnapshot& snapshot) {
     const auto& prefix = hot_prompts[0].prefix;
     if (!ensure_and_sync_slot_blocks(sl.slot_id, sl.prompt_len))
@@ -5645,6 +5725,8 @@ struct ModelRunner::Impl {
   }
 
   void reset_all_sequence_states() {
+    last_idle_prompt = {};
+    idle_hot_phys.clear();
     block_allocator.reset_all();
     kv_tier.reset_sequence(0);
     for (int32_t s = 0; s < max_slots; ++s) {
@@ -6058,8 +6140,17 @@ struct ModelRunner::Impl {
       if (!st.is_ok()) oss << " err=\"" << st.message << "\"";
       log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
     }
-    hot_prompts[0].in_place = st.is_ok() && !was_cancelled && contiguous_prompt_blocks(sl);
-    release_slot_resources(sid);
+    const bool success = st.is_ok() && !was_cancelled;
+    const bool in_place = success && contiguous_prompt_blocks(sl);
+    const bool keep_idle = success && sl.initialized && sl.generated_count && sl.idle_prompt.logits &&
+                           sl.peak_batch_size == 1 && owns_idle_prefix(sid, sl.prompt_len);
+    const bool drained = release_slot_resources(sid, keep_idle);
+    hot_prompts[0].in_place = drained && in_place;
+    last_idle_prompt = {};
+    if (drained && keep_idle) {
+      last_idle_prompt = std::move(sl.idle_prompt);
+      last_idle_prompt.key = std::move(sl.radix_key_tokens);
+    }
     sl.clear_for_free();
     update_slot_snapshot(sl);
     if (req_ptr) {
@@ -6135,6 +6226,8 @@ struct ModelRunner::Impl {
     // Consume before any early return, including disabled cache and vision.
     const bool previous_in_place = hot_prompts[0].in_place;
     hot_prompts[0].in_place = false;
+    auto previous_idle = std::move(last_idle_prompt);
+    last_idle_prompt = {};
     const auto& greq = sl.req->req;
     const int32_t sid = sl.slot_id;
 
@@ -6286,8 +6379,12 @@ struct ModelRunner::Impl {
       }
     }
 
-    host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
-                                     sl.prompt_pos_3xT, sl.mrope_delta);
+    // Full text-only hits never run a prefill slice. Their decode position
+    // delta is zero, so avoid materializing 3 * prompt_len positions.
+    auto prepare_positions = [&] {
+      host::compute_mrope_position_ids(greq.prompt_tokens, img_grids, vid_grids, model_cfg,
+                                       sl.prompt_pos_3xT, sl.mrope_delta);
+    };
 
     // Detect initial <think> state from prompt suffix (handles enabled, disabled, and prefills).
     sl.in_thinking = false;
@@ -6336,6 +6433,46 @@ struct ModelRunner::Impl {
     sl.qsa_seq_len = 0;
     sl.mtp_seq_len = 0;
 
+    if (previous_idle.logits && current_active_count == 1 && block_allocator.allocated_total() == 0 &&
+        can_use_idle_prefix(sl, sl.prompt_len)) {
+      const int32_t length = previous_idle.match(sl.radix_key_tokens, use_mtp);
+      if (length > 0) {
+        const bool exact = length == sl.prompt_len;
+        const int32_t draft = use_mtp ? length - int(exact) : 0;
+        const int32_t skip = host::IdlePrompt::immutable_blocks(length, draft, model_cfg.qsa_block_size);
+        // Keep a hot pointer only after checking the original slot and the
+        // identity mapping. Drop the previous generated suffix in all layers.
+        const int32_t keep = sid == 0 && size_t(skip) <= idle_hot_phys.size() ? skip : 0;
+        auto reset = reset_slot_device_states(sid, keep);
+        if (!reset) return reset;
+        const bool acquired = ensure_and_sync_slot_blocks(sid, length) && owns_idle_prefix(sid, length);
+        consume_idle_mappings(acquired ? keep : 0);
+        if (acquired && transfer_idle_prompt(sl, length, true)) {
+          sl.idle_prompt.tile_end = previous_idle.tile_end;
+          if (exact) {
+            sl.idle_prompt.logits = std::move(previous_idle.logits);
+            sl.idle_prompt.argmax = previous_idle.argmax;
+            sl.restored_logits = sl.idle_prompt.logits;
+            sl.restored_argmax = sl.idle_prompt.argmax;
+          } else {
+            prepare_positions();
+          }
+          // At a tile boundary the shifted draft has already consumed the
+          // first suffix token. Do not run the radix boundary step again.
+          sl.mtp_seq_len = draft;
+          sl.qsa_seq_len = sl.prefill_pos = sl.prefix_hit_tokens = length;
+          sl.initialized = true;
+          log_diag("ait-radix", "idle tiered hit id=" + greq.request_id +
+                                    " matched=" + std::to_string(length) + "/" +
+                                    std::to_string(sl.prompt_len));
+          return Status::ok();
+        }
+        if (!release_slot_resources(sid))
+          return Status::error("Failed to drain partial tiered restore");
+      }
+    }
+    consume_idle_mappings();
+
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
     size_t hit = 0;
     bool full_hit = false;
@@ -6365,7 +6502,10 @@ struct ModelRunner::Impl {
     const bool immediate = full_hit && current_active_count == 1;
     // A promoted entry cannot inherit a different prompt's block mapping.
     sl.reuse_prefix_blocks = immediate && hit == 0 && previous_in_place;
-    if (!immediate) reset_slot_device_states(sid);
+    if (!immediate) {
+      auto reset = reset_slot_device_states(sid);
+      if (!reset) return reset;
+    }
     if (full_hit) {
       sl.mtp_seq_len = use_mtp ? hot_prompts[0].mtp_length : 0;
       if (immediate || restore_prompt(sl, base)) {
@@ -6386,9 +6526,11 @@ struct ModelRunner::Impl {
       }
       hot_prompts[0] = {};
       sl.mtp_seq_len = 0;
-      release_slot_resources(sid);
-      reset_slot_device_states(sid);
+      if (!release_slot_resources(sid)) return Status::error("Failed to drain partial prompt restore");
+      auto reset = reset_slot_device_states(sid);
+      if (!reset) return reset;
     }
+    prepare_positions();
     if (cache_prompt) {
       // Length `sl.prompt_len` = 1 mode tag + (prompt_len - 1) prompt tokens!
       const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), sl.prompt_len);
@@ -6407,8 +6549,9 @@ struct ModelRunner::Impl {
                                           *snapshot.qsa_kv, d_h39_slot, restored_qsa_sl,
                                           restored_mtp_sl)) {
           // A failed restore may have already uploaded part of this slot.
-          release_slot_resources(sid);
-          reset_slot_device_states(sid);
+          if (!release_slot_resources(sid)) return Status::error("Failed to drain partial radix restore");
+          auto reset = reset_slot_device_states(sid);
+          if (!reset) return reset;
           log_diag("ait-warn",
                    "radix unpack_radix_snapshot rejected id=" + greq.request_id +
                        " snap=" + std::to_string(match.snapshot_id) +
@@ -6833,11 +6976,18 @@ struct ModelRunner::Impl {
     if (cur_len > 0) {
       const bool reaches_snap = (waiting_for_snap && sl.prefill_pos + cur_len == cur_snap_target);
       const bool reaches_end = (!waiting_for_snap && sl.prefill_pos + cur_len == sl.prompt_len);
+      const int32_t tile_end = sl.prefill_pos + cur_len;
+      const bool save_tile = !waiting_for_snap && !reaches_end && tile_end % max_chunk == 0 &&
+                             sl.prompt_len - tile_end <= max_chunk && can_use_idle_prefix(sl, tile_end);
       const int32_t mtp_end = waiting_for_snap ? (cur_snap_target - 1) : (sl.prompt_len - 1);
       Status st = exec_one_slice(sl.prefill_pos, cur_len, mtp_end,
                                  /*need_final_logits=*/reaches_end,
-                                 /*need_final_h39=*/(reaches_snap || reaches_end));
+                                 /*need_final_h39=*/(reaches_snap || reaches_end || save_tile));
       if (!st) return st;
+
+      if (save_tile) {
+        sl.idle_prompt.tile_end = transfer_idle_prompt(sl, tile_end, false) ? tile_end : 0;
+      }
 
       if (reaches_snap) {
         std::vector<uint8_t> dn_ple_buf;
@@ -6906,6 +7056,8 @@ struct ModelRunner::Impl {
 
     // Prompt complete! Sample first output token immediately and emit!
     std::shared_ptr<std::vector<uint16_t>> raw_logits;
+    const bool save_resident = !sl.restored_logits && plan_prompt_image(sl);
+    const bool save_idle = !sl.restored_logits && !save_resident && can_use_idle_prefix(sl, sl.prompt_len);
     const auto& sp = sl.req->req.sampling;
     const bool greedy = can_reduce_greedy_shards(sp);
     int32_t first_tok = model_cfg.eos_token_id;
@@ -6922,7 +7074,7 @@ struct ModelRunner::Impl {
                                     MemorySpace::Device, MemorySpace::Host,
                                     dev0.compute_stream.native_handle());
         if (!st) return st;
-      } else if (plan_prompt_image(sl)) {
+      } else if (save_resident || save_idle) {
         raw_logits = std::make_shared<std::vector<uint16_t>>(model_cfg.vocab_size);
         auto st = cuda_memcpy_async(raw_logits->data(), logits_1.data, logits_1.nbytes(),
                                     MemorySpace::Host, MemorySpace::Device,
@@ -6975,8 +7127,8 @@ struct ModelRunner::Impl {
     sl.restored_logits.reset();
     sl.restored_argmax = -1;
     if (restore_after_first && !first_stop && !sl.req->is_cancelled()) {
-      reset_slot_device_states(sid);
-      auto st = restore_prompt(sl, *restore_after_first);
+      auto st = reset_slot_device_states(sid);
+      if (st) st = restore_prompt(sl, *restore_after_first);
       if (!st) {
         hot_prompts[0] = {};
         return st;
@@ -6984,7 +7136,12 @@ struct ModelRunner::Impl {
     }
     // Publish the first token before saving the recurrent and attention
     // state. No decode step can run until the scheduler leaves this turn.
-    if (raw_logits && !sl.req->is_cancelled()) {
+    if (save_idle && !sl.req->is_cancelled()) {
+      if (transfer_idle_prompt(sl, sl.prompt_len, false)) {
+        sl.idle_prompt.logits = std::move(raw_logits);
+        sl.idle_prompt.argmax = raw_argmax;
+      }
+    } else if (raw_logits && !sl.req->is_cancelled()) {
       reserve_prompt(sl.radix_key_tokens);
       if (transfer_prompt(sid, sl.prompt_len, sl.mtp_seq_len, false, sl.prompt_prefix.blocks)) {
         hot_prompts[0] = {sl.radix_key_tokens, std::move(raw_logits), sl.mtp_seq_len,
@@ -9906,6 +10063,9 @@ struct ModelRunner::Impl {
   Status warm_prefill() {
     const int32_t n = std::min<uint32_t>({37U, rt_cfg.prefill_chunk_size, rt_cfg.max_context});
     if (n <= 0 || !has_pack) return Status::ok();
+    // Reset clears the device indexer row. Populate its mapping afterwards.
+    auto st = reset_slot_device_states(0);
+    if (!st) return st;
     if (!ensure_and_sync_slot_blocks(0, n)) return Status::error("Failed to reserve warmup blocks");
     std::vector<int32_t> tokens(n), positions(n * 3);
     for (int i = 0; i < n; ++i) {
@@ -9915,12 +10075,12 @@ struct ModelRunner::Impl {
     TensorView logits[2] = {gpus[0].dec.d_logits.slice_dim0(0, 1),
                             gpus[1].dec.d_logits.slice_dim0(0, 1)};
     TensorView unused[2];
-    reset_slot_device_states(0);
-    const auto st = forward_40_layers(0, tokens.data(), n, 0, n, positions.data(), true, logits, unused);
-    release_slot_resources(0);
-    reset_slot_device_states(0);
+    st = forward_40_layers(0, tokens.data(), n, 0, n, positions.data(), true, logits, unused);
+    const bool drained = release_slot_resources(0);
+    const auto reset = reset_slot_device_states(0);
     req_timing.reset();
-    return st;
+    if (!st) return st;
+    return drained ? reset : Status::error("Failed to drain warmup blocks");
   }
 
   void start_scheduler() {
@@ -10229,6 +10389,8 @@ void ModelRunner::shutdown() {
   impl_->comm.signal_abort();
   impl_->stop_scheduler_thread();
   impl_->hot_prompts = {};
+  impl_->last_idle_prompt = {};
+  impl_->idle_hot_phys.clear();
   impl_->resident_snapshot_id = 0;
   impl_->invalidate_cuda_graphs();
   for (int g = 0; g < 2; ++g) {
@@ -10342,6 +10504,8 @@ Status ModelRunner::switch_profile(Profile new_profile,
   impl_->rt_cfg = trial_cfg;
   impl_->resident_snapshot_id = 0;
   impl_->hot_prompts = {};
+  impl_->last_idle_prompt = {};
+  impl_->consume_idle_mappings();
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
   if (profile_changed || kv_changed || engram_changed) {
     impl_->invalidate_cuda_graphs();

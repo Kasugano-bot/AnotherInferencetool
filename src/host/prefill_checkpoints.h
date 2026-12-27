@@ -2,11 +2,39 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include "ait/config.h"
 
 namespace ait::host {
+
+// Short-lived metadata for the two recurrent states in the FP8 prefix buffer.
+// A slot publishes its key only on successful solo completion. The very next
+// admission consumes the metadata, regardless of whether the new key matches.
+struct IdlePrompt {
+  std::vector<int32_t> key;  // mode (including MTP and tile size), then token IDs
+  std::shared_ptr<const std::vector<uint16_t>> logits;
+  int32_t argmax = -1;
+  int32_t tile_end = 0;
+
+  int32_t match(const std::vector<int32_t>& next, bool mtp) const {
+    if (!logits || key.size() < 2 || next.size() < 2) return 0;
+    if (key == next) return static_cast<int32_t>(key.size() - 1);
+    // A non-final draft tile consumes shifted input through token [tile_end].
+    // Require that token too. At least one main token must remain to get logits.
+    if (tile_end <= 0 || static_cast<size_t>(tile_end) >= std::min(key.size(), next.size()) - 1)
+      return 0;
+    return std::equal(key.begin(), key.begin() + 1 + tile_end + int(mtp), next.begin())
+               ? tile_end : 0;
+  }
+
+  static int32_t immutable_blocks(int32_t length, int32_t draft, int32_t block_size) {
+    // Keep the last block of both layers even when just one ends at a block boundary.
+    if (length <= 0 || draft < 0 || draft > length || block_size <= 0) return 0;
+    return ((draft ? draft : length) - 1) / block_size;
+  }
+};
 
 // Multi-chunk prefill must run the same tiles on a radix miss as with
 // caching disabled. A checkpoint partway through a tile changes both

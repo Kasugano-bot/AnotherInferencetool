@@ -609,41 +609,41 @@ void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_
   // Only parallelize complete pretokens. Neither UTF-8 codepoints nor
   // control-token boundaries may be split at a worker boundary.
   constexpr size_t kMinParallel = 96 * 1024;
-  const bool large = text.size() >= kMinParallel;
-  std::vector<uint16_t> lengths;
-  if (large) lengths.reserve(bytes.size() / 3);
-  auto emit = [&](size_t start, size_t len) {
-    if (large) lengths.push_back(static_cast<uint16_t>(len));
-    else byte_pair_encode(bytes.substr(start, len), out);
-  };
-  size_t pos = 0;
-  while (pos < text.size()) {
-    const size_t len = match_qwen4_pretoken(text, pos);
-    if (len == 0) break;
-    if (len <= kMaxBpePretokenBytes) {
-      emit(pos, len);
-    } else {
-      // Chunk abnormally long unbroken runs on UTF-8 codepoint boundaries to prevent CPU DoS.
-      size_t sub_pos = pos;
-      const size_t end_pos = pos + len;
-      while (sub_pos < end_pos) {
-        size_t chunk_end = sub_pos;
-        while (chunk_end < end_pos) {
-          const Utf8Char ch = decode_utf8_at(text, chunk_end);
-          const size_t step = std::min(ch.len, end_pos - chunk_end);
-          if (chunk_end > sub_pos && (chunk_end - sub_pos) + step > kMaxBpePretokenBytes) {
-            break;
+  auto for_each_piece = [&](size_t begin, size_t limit, auto emit) {
+    size_t pos = begin;
+    while (pos < limit) {
+      const size_t len = match_qwen4_pretoken(text, pos);
+      if (len == 0) break;
+      if (len <= kMaxBpePretokenBytes) {
+        emit(pos, len);
+      } else {
+        // Chunk abnormally long unbroken runs on UTF-8 codepoint boundaries to prevent CPU DoS.
+        size_t sub_pos = pos;
+        const size_t end_pos = pos + len;
+        while (sub_pos < end_pos) {
+          size_t chunk_end = sub_pos;
+          while (chunk_end < end_pos) {
+            const Utf8Char ch = decode_utf8_at(text, chunk_end);
+            const size_t step = std::min(ch.len, end_pos - chunk_end);
+            if (chunk_end > sub_pos && (chunk_end - sub_pos) + step > kMaxBpePretokenBytes) {
+              break;
+            }
+            chunk_end += step;
           }
-          chunk_end += step;
+          if (chunk_end == sub_pos) chunk_end = sub_pos + 1;
+          emit(sub_pos, chunk_end - sub_pos);
+          sub_pos = chunk_end;
         }
-        if (chunk_end == sub_pos) chunk_end = sub_pos + 1;
-        emit(sub_pos, chunk_end - sub_pos);
-        sub_pos = chunk_end;
       }
+      pos += len;
     }
-    pos += len;
+  };
+  if (text.size() < kMinParallel) {
+    for_each_piece(0, bytes.size(), [&](size_t start, size_t len) {
+      byte_pair_encode(bytes.substr(start, len), out);
+    });
+    return;
   }
-  if (!large || lengths.empty()) return;
 
   // Keep CPU capacity for the two GPU submission threads. Concurrent
   // requests share the same limit on *extra* threads and may run inline.
@@ -661,9 +661,52 @@ void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_
     lease.count = 0;
   }
   const size_t parts = lease.count + 1;
+  // An ASCII digit is a single pretoken. A newline followed by
+  // non-whitespace also ends a pretoken, even inside a punctuation run.
+  // At these cuts workers can scan and encode independently. Always
+  // inspect the original input so regex lookahead is unchanged.
+  std::vector<size_t> cuts(parts + 1);
+  cuts.back() = bytes.size();
+  for (size_t p = 1; p < parts; ++p) {
+    const size_t target = bytes.size() * p / parts;
+    const size_t end = std::min(target + 4096, bytes.size() - 1);
+    for (size_t i = target; i < end; ++i) {
+      if ((text[i] >= '0' && text[i] <= '9') ||
+          (text[i] == '\n' && !is_unicode_space(decode_utf8_at(text, i + 1).cp))) {
+        cuts[p] = i + 1;
+        break;
+      }
+    }
+    if (!cuts[p]) {
+      cuts.clear();
+      break;
+    }
+  }
+
+  // Unbroken runs can exceed the BPE byte cap. Find exact UTF-8-safe
+  // pieces first in that case, then distribute the expensive merges.
+  std::vector<uint16_t> lengths;
+  std::vector<size_t> first_piece;
+  if (cuts.empty()) {
+    cuts.resize(parts + 1);
+    cuts.back() = bytes.size();
+    first_piece.resize(parts + 1);
+    lengths.reserve(bytes.size() / 3);
+    size_t part = 1;
+    size_t target = bytes.size() / parts;
+    for_each_piece(0, bytes.size(), [&](size_t begin, size_t len) {
+      if (part < parts && begin >= target) {
+        cuts[part] = begin;
+        first_piece[part++] = lengths.size();
+        target = bytes.size() * part / parts;
+      }
+      lengths.push_back(static_cast<uint16_t>(len));
+    });
+    first_piece.back() = lengths.size();
+  }
   std::vector<std::vector<int32_t>> chunks(parts);
   std::vector<std::future<void>> jobs;
-  auto encode = [&](size_t part, size_t begin, size_t end, size_t offset) {
+  auto encode = [&](size_t part) {
     // A request-local table reuses exact byte sequences. Offsets stay
     // valid if a worker's output vector reallocates. No text is retained.
     struct Recent {
@@ -672,10 +715,8 @@ void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_
     };
     std::array<Recent, 512> recent{};
     auto& ids = chunks[part];
-    ids.reserve((end - begin) * 2);
-    for (size_t i = begin; i < end; ++i) {
-      const auto piece = bytes.substr(offset, lengths[i]);
-      offset += lengths[i];
+    auto encode_piece = [&](size_t start_byte, size_t len) {
+      const auto piece = bytes.substr(start_byte, len);
       auto& entry = recent[PieceHash{}(piece) % recent.size()];
       if (piece == entry.key) {
         for (size_t j = 0; j < entry.count; ++j) ids.push_back(ids[entry.start + j]);
@@ -684,19 +725,22 @@ void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_
         byte_pair_encode(piece, ids);
         entry = {piece, start, ids.size() - start};
       }
+    };
+    if (first_piece.empty()) {
+      ids.reserve((cuts[part + 1] - cuts[part]) / 2);
+      for_each_piece(cuts[part], cuts[part + 1], encode_piece);
+    } else {
+      ids.reserve((first_piece[part + 1] - first_piece[part]) * 2);
+      size_t offset = cuts[part];
+      for (size_t i = first_piece[part]; i < first_piece[part + 1]; ++i) {
+        encode_piece(offset, lengths[i]);
+        offset += lengths[i];
+      }
     }
   };
-  size_t first = 0, offset = 0;
-  for (size_t p = 0; p < parts; ++p) {
-    size_t end = first, next = offset;
-    const size_t target = bytes.size() * (p + 1) / parts;
-    while (end < lengths.size() && next < target) next += lengths[end++];
-    if (p + 1 == parts) encode(p, first, lengths.size(), offset);
-    else jobs.push_back(std::async(std::launch::async | std::launch::deferred, encode,
-                                   p, first, end, offset));
-    first = end;
-    offset = next;
-  }
+  for (size_t p = 0; p + 1 < parts; ++p)
+    jobs.push_back(std::async(std::launch::async | std::launch::deferred, encode, p));
+  encode(parts - 1);
   for (auto& job : jobs) job.get();
   size_t total = out.size();
   for (const auto& chunk : chunks) total += chunk.size();
