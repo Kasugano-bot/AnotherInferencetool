@@ -1750,6 +1750,88 @@ __device__ __forceinline__ void qsa_ldmatrix_x4_trans(uint32_t (&r)[4], uint32_t
       : "r"(smem_addr));
 }
 
+// Prefill indexer, 64 key blocks x 32 queries per CTA. Both inputs are
+// already FP16 with the same scaling as the cuBLAS path. Keep four dot
+// products in registers and write only the packed score to global memory.
+// Full tiles only: cuBLAS still handles the unaligned causal suffix.
+__global__ void __launch_bounds__(256, 2) qsa_indexer_score_tile_f16_kernel(
+    const __half* __restrict__ k, const __half* __restrict__ q,
+    uint16_t* __restrict__ scores, int32_t stride) {
+  constexpr int kRows = 64;
+  constexpr int qRows = 128;  // 32 queries, 4 heads each
+  __shared__ __align__(16) __half sm[kRows + qRows][128];
+  const int tid = threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+  const int k_base = blockIdx.y * kRows;
+  const int q_base = blockIdx.x * qRows;
+
+  // Each lane copies twelve 16-byte vectors. Use the same XOR swizzle
+  // for ldmatrix as for shared-memory staging.
+  #pragma unroll
+  for (int i = 0; i < (kRows + qRows) / 16; ++i) {
+    const int r = i * 16 + (tid >> 4);
+    const int col = tid & 15;
+    const __half* src = i < kRows / 16 ? k + (k_base + r) * 128
+                                       : q + (q_base + r - kRows) * 128;
+    const uint32_t dst = qsa_smem_u32(&sm[r][(col ^ (r & 7)) * 8]);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(dst), "l"(src + col * 8) : "memory");
+  }
+  asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+  __syncthreads();
+
+  // Each warp evaluates two 16-key fragments against four 8-head
+  // fragments. Accumulate in increasing dimension order across 128 dims.
+  const int kw = (wid >> 2) * 32;
+  const int qw = (wid & 3) * 32;
+  uint32_t dots[2][4][2] = {};
+  #pragma unroll
+  for (int d = 0; d < 16; d += 2) {
+    uint32_t ak[2][4], bq[4][2];
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      const int r = kw + i * 16 + (lane & 15);
+      const int col = (d + (lane >> 4)) ^ (r & 7);
+      qsa_ldmatrix_x4(ak[i], qsa_smem_u32(&sm[r][col * 8]));
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int r = kRows + qw + j * 8 + (lane & 7);
+      const int col = (d + ((lane >> 3) & 1)) ^ (r & 7);
+      qsa_ldmatrix_x2(bq[j], qsa_smem_u32(&sm[r][col * 8]));
+    }
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+      #pragma unroll
+      for (int j = 0; j < 4; ++j)
+        qsa_mma_m16n8k16_f16_f16(dots[i][j], ak[i], bq[j]);
+    }
+  }
+
+  // A lane pair contains heads 0..3 for two keys eight rows apart.
+  // Exchange the other half of each pair before reducing in head order.
+  const int odd = lane & 1;
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const int key = k_base + kw + i * 16 + (lane >> 2) + 8 * odd;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const uint32_t a = dots[i][j][0], b = dots[i][j][1];
+      const uint32_t other = __shfl_xor_sync(0xffffffffu, odd ? a : b, 1);
+      const uint32_t lo = odd ? other : a;
+      const uint32_t hi = odd ? b : other;
+      const float2 h01 = __half22float2(*reinterpret_cast<const __half2*>(&lo));
+      const float2 h23 = __half22float2(*reinterpret_cast<const __half2*>(&hi));
+      const float sum = fmaxf(h01.x, 0.f) + fmaxf(h01.y, 0.f) +
+                        fmaxf(h23.x, 0.f) + fmaxf(h23.y, 0.f);
+      const int query = (q_base + qw) / 4 + j * 2 + ((lane >> 1) & 1);
+      const float score = fminf(65504.f, sum * 0.25f);
+      scores[query * stride + key] = __half_as_ushort(__float2half_rn(score)) & 0x7fffu;
+    }
+  }
+}
+
 // 100% branchless, ZERO-SMEM SWAR+HFMA2 FP8 E4M3 pair -> __half2 (bit-exact for ALL 254 finite values!)
 // Input `u01` has b0 in bits 15:8 and b1 in bits 31:24 (low bytes zero, from __byte_perm(0u, w, ...)).
 __device__ __forceinline__ __half2 qsa_fp8_u01_to_h2(uint32_t u01) {
@@ -4188,8 +4270,24 @@ Status qsa_indexer_topk(const TensorView& indexer_q_bf16,
             indexer_q_bf16.as<__nv_bfloat16>() + static_cast<int64_t>(q0) * 512LL,
             q_sub_f16, qb);
 
-        // Tile across K blocks in chunks of `eff_tile` (2048 blocks)
-        for (int32_t g0 = 0; g0 < sub_max_complete; g0 += eff_tile) {
+        // Fuse aligned long-context rows without materializing [qb,4,K].
+        // Preserve the original query batching and the exact final 2048-wide
+        // cuBLAS tile boundary: rounding a suffix can change FP16 ranking.
+        int32_t fused_end = 0;
+        if (cache_all_k && max_complete >= 8192 && qb >= 128 && (qb & 31) == 0) {
+          fused_end = (sub_max_complete & 63) == 0
+                          ? sub_max_complete
+                          : (sub_max_complete / eff_tile) * eff_tile;
+          if (fused_end > 0) {
+            const dim3 grid(qb / 32, fused_end / 64);
+            qsa_indexer_score_tile_f16_kernel<<<grid, 256, 0, stream>>>(
+                k_f16_buf, q_sub_f16, scores_sub, score_stride_f16);
+            auto st = cuda_status(cudaGetLastError(), "qsa_indexer_score_tile_f16_kernel");
+            if (!st) return st;
+          }
+        }
+
+        for (int32_t g0 = fused_end; g0 < sub_max_complete; g0 += eff_tile) {
           const int32_t gn = std::min(eff_tile, sub_max_complete - g0);
           const __half* k_ptr = nullptr;
           if (cache_all_k) {

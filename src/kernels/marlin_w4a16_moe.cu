@@ -793,7 +793,7 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
 //    Stage 2: Fused Shared Expert Gate+Up+SiLU + Sigmoid Gate Scalar (1 launch for W4 or W8!)
 //    Stage 3: 100% Deterministic Down + Shared Expert Reduce (ZERO atomicAdd, ZERO memset, ZERO finalize!)
 // ===========================================================================
-template <int kWarps = 8>
+template <int kWarps = 8, bool kSoloQwen = false>
 __global__ void marlin_moe_decode_gate_up_silu_kernel(
     const __nv_bfloat16* __restrict__ hidden,         // [M, H]
     const uint32_t* __restrict__ gate_up_qweight,     // [E_local, H/16, (2*I)*2]
@@ -809,12 +809,19 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
     int32_t H,
     int32_t I,
     int32_t group_size) {
-  // Grid: (I / 64, M * top_k, split_k), Block: kWarps * 32 (256 threads)
+  // The solo path uses the same eight warp reduction and BF16 boundaries as
+  // the multi-token path. Its one row needs no cross-token deduplication.
+  if constexpr (kSoloQwen) {
+    H = 2048;
+    I = 512;
+    group_size = 128;
+    scale_dtype = DType::FP16;
+  }
   const int32_t tn = blockIdx.x;
   const int32_t pair = blockIdx.y;
-  const int32_t sk_id = blockIdx.z;
-  const int32_t sk_cnt = gridDim.z;
-  const int32_t m = pair / top_k;
+  const int32_t sk_id = kSoloQwen ? 0 : blockIdx.z;
+  const int32_t sk_cnt = kSoloQwen ? 1 : gridDim.z;
+  const int32_t m = kSoloQwen ? 0 : pair / top_k;
   const int32_t global_eid = topk_ids[pair];
   const int32_t local_e = global_eid - expert_start;
   if (local_e < 0 || local_e >= num_local_experts) return;
@@ -851,7 +858,7 @@ __global__ void marlin_moe_decode_gate_up_silu_kernel(
 
   for (int32_t tk = tk_start + wid; tk < tk_end; tk += kWarps) {
     const int32_t g = tk / k_tiles_per_group;
-    if (g != cached_g) {
+    if (kSoloQwen || g != cached_g) {
       cached_g = g;
       const uint8_t* s_row = s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes;
       load_marlin_scales_8(s_row, scale_dtype, tn, col, sg);
@@ -1411,45 +1418,40 @@ __global__ void marlin_moe_decode_gate_up_silu_batched_kernel(
   const int32_t total_pairs = M * top_k;
   if (pair >= total_pairs) return;
 
-  __shared__ int32_t s_local_e;
+  const int32_t eid = topk_ids[pair];
+  const int32_t local_e = eid - expert_start;
+  if (local_e < 0 || local_e >= num_local_experts) return;
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
   __shared__ int32_t s_hit_cnt;
   __shared__ int32_t s_hit_pair[64];
   __shared__ int32_t s_hit_m[64];
 
-  if (threadIdx.x == 0) {
-    const int32_t eid = topk_ids[pair];
-    const int32_t le = eid - expert_start;
-    if (le < 0 || le >= num_local_experts) {
-      s_hit_cnt = 0;
-    } else {
-      bool dup = false;
-      for (int32_t q = 0; q < pair; ++q) {
-        if (topk_ids[q] == eid) { dup = true; break; }
+  // A single warp identifies the first owner and compacts the matching rows
+  // in original pair order. All lanes participate, including partial masks.
+  if (wid == 0) {
+    const uint32_t lo = __ballot_sync(0xffffffffu, lane < total_pairs && topk_ids[lane] == eid);
+    const uint32_t hi = __ballot_sync(0xffffffffu, lane + 32 < total_pairs && topk_ids[lane + 32] == eid);
+    const int32_t first = lo ? __ffs(lo) - 1 : 32 + __ffs(hi) - 1;
+    if (lane == 0) s_hit_cnt = pair == first ? __popc(lo) + __popc(hi) : 0;
+    if (pair == first) {
+      const uint32_t bit = 1u << lane;
+      if (lo & bit) {
+        const int32_t r = __popc(lo & (bit - 1));
+        s_hit_pair[r] = lane;
+        s_hit_m[r] = lane / top_k;
       }
-      if (dup) {
-        s_hit_cnt = 0;
-      } else {
-        int32_t cnt = 0;
-        for (int32_t q = pair; q < total_pairs && cnt < 64; ++q) {
-          if (topk_ids[q] == eid) {
-            s_hit_pair[cnt] = q;
-            s_hit_m[cnt] = q / top_k;
-            ++cnt;
-          }
-        }
-        s_local_e = le;
-        s_hit_cnt = cnt;
+      if (hi & bit) {
+        const int32_t r = __popc(lo) + __popc(hi & (bit - 1));
+        s_hit_pair[r] = lane + 32;
+        s_hit_m[r] = (lane + 32) / top_k;
       }
     }
   }
   __syncthreads();
-
   const int32_t hit_cnt = s_hit_cnt;
   if (hit_cnt == 0) return;
 
-  const int32_t local_e = s_local_e;
-  const int32_t wid = threadIdx.x >> 5;
-  const int32_t lane = threadIdx.x & 31;
   const int32_t col = lane >> 2;
   const int32_t t = lane & 3;
 
@@ -2049,71 +2051,48 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
   const int32_t sk_id = blockIdx.y;
   const int32_t sk_cnt = gridDim.y;
 
-  __shared__ int32_t s_ids[64];
-  __shared__ int32_t s_num_unique;
-  __shared__ int32_t s_unique_le[64];
-  __shared__ int32_t s_hit_start[64];
+  __shared__ int32_t s_local_e[64];
   __shared__ int32_t s_hit_cnt[64];
   __shared__ int32_t s_hit_m[64];
   __shared__ int32_t s_hit_pair[64];
   __shared__ float s_hit_rw[64];
 
   const int32_t total_pairs = kM * top_k;
-  if (threadIdx.x < total_pairs) {
-    s_ids[threadIdx.x] = topk_ids[threadIdx.x];
-  }
-  __syncthreads();
-
-  if (threadIdx.x == 0) {
-    int32_t u_cnt = 0;
-    int32_t h_total = 0;
-    for (int32_t p = 0; p < total_pairs; ++p) {
-      const int32_t eid = s_ids[p];
-      const int32_t le = eid - expert_start;
-      if (le < 0 || le >= num_local_experts) continue;
-      bool seen = false;
-      for (int32_t q = 0; q < p; ++q) {
-        if (s_ids[q] == eid) { seen = true; break; }
-      }
-      if (seen) continue;
-      s_unique_le[u_cnt] = le;
-      s_hit_start[u_cnt] = h_total;
-      int32_t cnt = 0;
-      for (int32_t q = p; q < total_pairs; ++q) {
-        if (s_ids[q] == eid) {
-          s_hit_m[h_total] = q / top_k;
-          s_hit_pair[h_total] = q;
-          s_hit_rw[h_total] = topk_weights[q];
-          ++h_total;
-          ++cnt;
-        }
-      }
-      s_hit_cnt[u_cnt] = cnt;
-      ++u_cnt;
-    }
-    // Canonical ascending local_e order guarantees 100% batch-invariant FP32 reduction across M=1..8!
-    for (int32_t i = 1; i < u_cnt; ++i) {
-      const int32_t ke = s_unique_le[i];
-      const int32_t ks = s_hit_start[i];
-      const int32_t kc = s_hit_cnt[i];
-      int32_t j = i - 1;
-      while (j >= 0 && s_unique_le[j] > ke) {
-        s_unique_le[j + 1] = s_unique_le[j];
-        s_hit_start[j + 1] = s_hit_start[j];
-        s_hit_cnt[j + 1] = s_hit_cnt[j];
-        --j;
-      }
-      s_unique_le[j + 1] = ke;
-      s_hit_start[j + 1] = ks;
-      s_hit_cnt[j + 1] = kc;
-    }
-    s_num_unique = u_cnt;
-  }
-  __syncthreads();
-
-  const int32_t n_unique = s_num_unique;
   const int32_t wid = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
+
+  // One warp ranks each pair by (local expert, original pair) using two
+  // ballots per 32 candidates. This replaces a lane-0 search, insertion sort
+  // and serial global weight loads in every output tile. Remote experts map
+  // to the sentinel so they never occupy a local rank.
+  const int32_t id0 = lane < total_pairs ? topk_ids[lane] - expert_start : -1;
+  const int32_t id1 = lane + 32 < total_pairs ? topk_ids[lane + 32] - expert_start : -1;
+  const int32_t e0 = id0 >= 0 && id0 < num_local_experts ? id0 : num_local_experts;
+  const int32_t e1 = id1 >= 0 && id1 < num_local_experts ? id1 : num_local_experts;
+  const float rw0 = lane < total_pairs ? topk_weights[lane] : 0.0f;
+  const float rw1 = lane + 32 < total_pairs ? topk_weights[lane + 32] : 0.0f;
+  int32_t n_local = __popc(__ballot_sync(0xffffffffu, e0 < num_local_experts));
+  if (total_pairs > 32) n_local += __popc(__ballot_sync(0xffffffffu, e1 < num_local_experts));
+  for (int32_t p = wid; p < total_pairs; p += kWarps) {
+    const int32_t le = __shfl_sync(0xffffffffu, p < 32 ? e0 : e1, p & 31);
+    if (le == num_local_experts) continue;
+    const float rw = __shfl_sync(0xffffffffu, p < 32 ? rw0 : rw1, p & 31);
+    int32_t rank = __popc(__ballot_sync(0xffffffffu, e0 < le || (e0 == le && lane < p)));
+    int32_t count = __popc(__ballot_sync(0xffffffffu, e0 == le));
+    if (total_pairs > 32) {
+      rank += __popc(__ballot_sync(0xffffffffu, e1 < le || (e1 == le && lane + 32 < p)));
+      count += __popc(__ballot_sync(0xffffffffu, e1 == le));
+    }
+    if (lane == 0) {
+      s_local_e[rank] = le;
+      s_hit_cnt[rank] = count;
+      s_hit_m[rank] = kM == 1 ? 0 : p / top_k;
+      s_hit_pair[rank] = p;
+      s_hit_rw[rank] = rw;
+    }
+  }
+  __syncthreads();
+
   const int32_t col = lane >> 2;
   const int32_t t = lane & 3;
 
@@ -2135,10 +2114,9 @@ __global__ void __launch_bounds__(256, kMinBlocks) marlin_moe_decode_down_and_sh
     for (int i = 0; i < 8; ++i) acc[m][i] = 0.0f;
   }
 
-  for (int32_t u = 0; u < n_unique; ++u) {
-    const int32_t local_e = s_unique_le[u];
-    const int32_t h_base = s_hit_start[u];
-    const int32_t h_cnt = s_hit_cnt[u];
+  for (int32_t h_base = 0; h_base < n_local; h_base += s_hit_cnt[h_base]) {
+    const int32_t local_e = s_local_e[h_base];
+    const int32_t h_cnt = s_hit_cnt[h_base];
 
     const uint32_t* q_base = down_qweight + static_cast<int64_t>(local_e) * q_expert_stride;
     const uint8_t* s_base = reinterpret_cast<const uint8_t*>(down_scales) +
@@ -3850,7 +3828,7 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   const size_t extra_ws_bytes = workspace_bytes - used_ws;
 
   // Unified Deduplicated Fused Decode & MTP Verify Path (M = 1..8):
-  //   - Identical Stage 1/2/3 kernels + canonical ascending expert order across M=1..8 -> 100% bit-exact K=0..K=4 parity!
+  //   - Matched reduction trees and canonical ascending expert order across M=1..8.
   //   - Deduplicates overlapping local experts across tokens (zero host sync, 100% deterministic!)
   //   - Batches Shared Expert W4/W8 Gate+Up and Down across all M tokens (reads weights ONCE!)
   //   - Deterministic Split-K=2 Stage 3 saturates all 28 SMs of RTX 3060 in 1 wave for M=1..5!
@@ -3858,13 +3836,21 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
     // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul
     {
       dim3 grid(I / 64, M * top_k);
-      marlin_moe_decode_gate_up_silu_batched_kernel<8><<<grid, 256, 0, stream>>>(
-          hidden_bf16.as<__nv_bfloat16>(),
-          weights.gate_up_qweight.as<uint32_t>(),
-          weights.gate_up_scales.data, weights.gate_up_scales.dtype,
-          topk_ids.as<int32_t>(), inter_buf,
-          M, top_k, weights.expert_start, weights.num_local_experts, H, I, gu_gsize);
-      auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_gate_up_silu_batched_kernel");
+      if (M == 1 && H == 2048 && I == 512 && gu_gsize == 128 &&
+          weights.gate_up_scales.dtype == DType::FP16) {
+        marlin_moe_decode_gate_up_silu_kernel<8, true><<<grid, 256, 0, stream>>>(
+            hidden_bf16.as<__nv_bfloat16>(), weights.gate_up_qweight.as<uint32_t>(),
+            weights.gate_up_scales.data, weights.gate_up_scales.dtype,
+            topk_ids.as<int32_t>(), inter_buf, nullptr,
+            M, top_k, weights.expert_start, weights.num_local_experts, H, I, gu_gsize);
+      } else {
+        marlin_moe_decode_gate_up_silu_batched_kernel<8><<<grid, 256, 0, stream>>>(
+            hidden_bf16.as<__nv_bfloat16>(), weights.gate_up_qweight.as<uint32_t>(),
+            weights.gate_up_scales.data, weights.gate_up_scales.dtype,
+            topk_ids.as<int32_t>(), inter_buf,
+            M, top_k, weights.expert_start, weights.num_local_experts, H, I, gu_gsize);
+      }
+      auto st = cuda_status(cudaGetLastError(), "marlin_moe_decode_gate_up_silu");
       if (!st) return st;
     }
 

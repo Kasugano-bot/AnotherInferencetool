@@ -72,13 +72,32 @@ double MtpScheduler::avg_accepted_tokens() const {
 uint32_t MtpScheduler::choose_adaptive_solo_k(uint32_t base_k,
                                               uint32_t decode_steps,
                                               double ema_acc,
-                                              bool allow_boost_k5) {
+                                              bool allow_boost_k5,
+                                              double draft_ms,
+                                              double verify_ms) {
   if (base_k == 0U) return 0U;
   uint32_t k = std::min<uint32_t>(base_k, 4U);
   // On two 3060s the extra draft passes cost more than the accepted tokens
   // for ordinary greedy text. Start at two and expand on predictable spans.
   // Keep stochastic scheduling stable because changing K consumes different RNG draws.
-  if (!allow_boost_k5 && ema_acc < 0.87) return std::min(k, 2U);
+  if (!allow_boost_k5) {
+    if (k <= 1U) return k;
+    if (decode_steps < 6 || draft_ms <= 0 || verify_ms <= 0) {
+      return ema_acc < 0.87 ? 2U : k;
+    }
+    // Compare expected tokens per millisecond at depths 1, 2 and the
+    // configured maximum. Each later draft requires all earlier ones to pass.
+    // The small-M target GEMVs also grow with each extra verification row.
+    const double marginal = draft_ms + 0.10 * verify_ms;
+    const double p = std::clamp(ema_acc, 0.0, 1.0);
+    const double rate1 = (1.0 + p) / (verify_ms + marginal);
+    const double rate2 = (1.0 + p + p*p) / (verify_ms + 2 * marginal);
+    if (rate1 > 1.08 * rate2) return 1U;
+    if (k == 2 || p < 0.80) return 2U;
+    const double extra = p*p*p * (k == 4 ? 1.0 + p : 1.0);
+    const double rate_max = (1.0 + p + p*p + extra) / (verify_ms + k * marginal);
+    return rate_max > 1.04 * rate2 ? k : 2U;
+  }
   if (allow_boost_k5 && base_k >= 4U && decode_steps >= 6U && ema_acc >= 0.78) {
     return 5U;
   }

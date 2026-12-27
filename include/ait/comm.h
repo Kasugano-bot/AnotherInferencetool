@@ -114,7 +114,9 @@ class DualGpuComm {
                          const void* d_local_in,
                          void* d_gathered_out,
                          size_t local_num_elements,
-                         void* cuda_stream);
+                         void* cuda_stream,
+                         // Both ranks must agree. Rank 1 output may be skipped.
+                         bool rank0_only = false);
 
   // Zero-payload spin-wait barrier between GPU0 and GPU1.
   Status barrier(int gpu_id, void* cuda_stream);

@@ -301,6 +301,16 @@ struct SnapshotCopies {
   const CudaStream& stream;
   Status status;
   bool finished = false;
+  // Mirror only tensor bytes, never host headers, padding or block tables.
+  const uint8_t* host_base = nullptr;
+  uint8_t* device_base = nullptr;
+  size_t resident = 0;
+
+  void mirror(const uint8_t* host, void* device, size_t offset, size_t capacity) {
+    resident = (device && capacity > offset) ? capacity - offset : 0;
+    host_base = host;
+    device_base = resident ? static_cast<uint8_t*>(device) + offset : nullptr;
+  }
 
   explicit SnapshotCopies(const CudaStream& s) : stream(s) {}
   ~SnapshotCopies() {
@@ -309,6 +319,24 @@ struct SnapshotCopies {
 
   void copy(void* dst, const void* src, size_t bytes) {
     if (!status || bytes == 0) return;
+    if (resident) {
+      const auto* host = static_cast<const uint8_t*>(upload ? src : dst);
+      const size_t offset = static_cast<size_t>(host - host_base);
+      if (offset < resident) {
+        const size_t n = std::min(bytes, resident - offset);
+        auto* cached = device_base + offset;
+        status = cuda_memcpy_async(upload ? dst : cached, upload ? cached : src, n,
+                                   MemorySpace::Device, MemorySpace::Device, stream.native_handle());
+        if (!status) return;
+        if constexpr (upload) {
+          if (n == bytes) return;
+          // For large snapshots transfer just the uncached suffix from RAM.
+          dst = static_cast<uint8_t*>(dst) + n;
+          src = host + n;
+          bytes -= n;
+        }
+      }
+    }
     status = cuda_memcpy_async(dst, src, bytes, Destination,
                                upload ? MemorySpace::Host : MemorySpace::Device,
                                stream.native_handle());
@@ -497,6 +525,8 @@ struct SlotState {
   bool mtp_full_synced = false;
   bool mtp_ready_for_draft = false;
   double mtp_ema_acc = 0.65;
+  double draft_ms = 0.0;
+  double verify_ms = 0.0;
   uint64_t proposed_drafts = 0;
   uint64_t accepted_drafts = 0;
 
@@ -548,6 +578,7 @@ struct SlotState {
     mtp_full_synced = false;
     mtp_ready_for_draft = false;
     mtp_ema_acc = 0.65;
+    draft_ms = verify_ms = 0.0;
     proposed_drafts = accepted_drafts = 0;
     last_tok = 0;
     generated_count = 0;
@@ -626,6 +657,8 @@ struct ModelRunner::Impl {
   host::EngramTable engram;
   host::KvTierManager kv_tier;
   host::RadixPrefixCache radix_cache;
+  uint64_t resident_snapshot_id = 0;  // Published by the scheduler after both streams drain.
+  static constexpr size_t kPrefixBytes = 64ULL << 20;
   host::VisionPreprocessor vision_preproc;
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
@@ -908,6 +941,8 @@ struct ModelRunner::Impl {
     size_t deltanet_state_bytes = 0;
     void* deltanet_backup_buf = nullptr;
     size_t deltanet_single_slot_bytes = 0;
+    void* prefix_image = nullptr;
+    size_t prefix_valid = 0;
     std::vector<TensorView> dn_ssm_pools;   // [n_dn], each [max_slots, v_local, 128, 128] FP32
     std::vector<TensorView> dn_conv_pools;  // [n_dn], each [max_slots, conv_dim_local, 3] BF16
 
@@ -1685,14 +1720,40 @@ struct ModelRunner::Impl {
     dev.vram_bd.deltanet_state_mb =
         static_cast<double>(dev.deltanet_state_bytes + ple_pool_bytes) / kMiB;
     dev.vram_bd.qsa_indexer_mb = static_cast<double>(dev.qsa_indexer_bytes) / kMiB;
-    dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / kMiB;
     dev.vram_bd.arena_mb = static_cast<double>(dev.arena.capacity_bytes()) / kMiB;
     dev.vram_bd.arena_peak_mb = static_cast<double>(dev.arena.peak_bytes()) / kMiB;
+    return allocate_prefix_image(gpu_idx);
+  }
+
+  Status allocate_prefix_image(int gpu_idx) {
+    auto& dev = gpus[static_cast<size_t>(gpu_idx)];
+    // Optional single-entry device cache. Leave room for graphs, transient
+    // library allocations and the desktop. Host snapshots remain authoritative.
+#if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
+    if (rt_cfg.enable_radix_cache && !dev.prefix_image) {
+      size_t available = 0, total = 0;
+      auto err = cudaMemGetInfo(&available, &total);
+      if (err != cudaSuccess) return Status::error(cudaGetErrorString(err));
+      if (available >= kPrefixBytes + (640ULL << 20)) {
+        err = cudaMalloc(&dev.prefix_image, kPrefixBytes);
+        if (err == cudaErrorMemoryAllocation) {
+          (void)cudaGetLastError();
+          dev.prefix_image = nullptr;
+        } else if (err != cudaSuccess) {
+          return Status::error(cudaGetErrorString(err));
+        }
+      }
+    }
+#endif
+    dev.vram_bd.hot_kv_mb =
+        static_cast<double>(dev.qsa_kv_bytes + (dev.prefix_image ? kPrefixBytes : 0)) / (1024.0 * 1024.0);
     return Status::ok();
   }
 
   void release_states_and_kv(int gpu_idx) {
     auto& dev = gpus[static_cast<size_t>(gpu_idx)];
+    free_device_bytes(dev.device_id, dev.prefix_image);
+    dev.prefix_valid = 0;
     free_device_bytes(dev.device_id, dev.deltanet_state_buf);
     free_device_bytes(dev.device_id, dev.deltanet_backup_buf);
     free_device_bytes(dev.device_id, dev.ple_conv_state_buf);
@@ -2811,8 +2872,10 @@ struct ModelRunner::Impl {
             static_cast<const uint8_t*>(d_local_logits.data) + static_cast<size_t>(r) * local_row_bytes;
         uint8_t* dst_row =
             static_cast<uint8_t*>(d_logits_out_g.data) + static_cast<size_t>(r) * full_row_bytes;
+        // Only rank 0 samples the target or verifies drafts. Draft heads
+        // still use a symmetric gather because both devices sample there.
         st = comm.all_gather_bf16(dev.device_id, src_row, dst_row,
-                                  static_cast<size_t>(local_vocab), cs);
+                                  static_cast<size_t>(local_vocab), cs, /*rank0_only=*/true);
         if (!st) return st;
       }
       mark_ev(7);
@@ -4906,10 +4969,14 @@ struct ModelRunner::Impl {
     out_qsa.resize(sizeof(hdr) + 2ULL * static_cast<size_t>(n_qsa) * per_layer_bytes);
     std::memcpy(out_qsa.data(), &hdr, sizeof(hdr));
 
+    resident_snapshot_id = 0;
     const auto packed = run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
       SnapshotCopies<MemorySpace::Host> copies(dev.compute_stream);
       uint8_t* dn_dst = out_dn_ple.data() + static_cast<size_t>(g) * (dn_b + ple_b + h39_b);
+      const size_t dn_bytes = dn_b + ple_b + h39_b;
+      dev.prefix_valid = dev.prefix_image ? kPrefixBytes : 0;
+      copies.mirror(dn_dst, dev.prefix_image, 0, dev.prefix_valid);
       uint8_t* dn_cur = dn_dst;
       for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
         auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
@@ -4927,10 +4994,12 @@ struct ModelRunner::Impl {
         copies.copy(dn_dst + dn_b + ple_b, d_h39_last[g].data, h39_b);
       } else {
         std::memset(dn_dst + dn_b + ple_b, 0, h39_b);
+        dev.prefix_valid = std::min(dev.prefix_valid, dn_b + ple_b);
       }
 
       uint8_t* q_dst = out_qsa.data() + sizeof(hdr) +
                        static_cast<size_t>(g) * static_cast<size_t>(n_qsa) * per_layer_bytes;
+      copies.mirror(q_dst, dev.prefix_image, dn_bytes, dev.prefix_valid);
       std::vector<int32_t> kv_src_slots(static_cast<size_t>(num_blocks), -1);
       for (int32_t q = 0; q < n_qsa; ++q) {
         const auto& c = dev.qsa_caches[static_cast<size_t>(q)];
@@ -4958,6 +5027,13 @@ struct ModelRunner::Impl {
           auto st = host::kv_tier_get_hot_slots(kv_tier, g, q, slot_phys, num_blocks,
                                                 kv_src_slots.data());
           if (!st) return st;
+          // Evicted KV is packed directly on the host. Never read unwritten
+          // ranges from the device mirror on a later fragmented restore.
+          if (copies.resident && std::find(kv_src_slots.begin(), kv_src_slots.end(), -1) !=
+                                    kv_src_slots.end()) {
+            dev.prefix_valid = std::min(dev.prefix_valid, dn_bytes + q * per_layer_bytes);
+            copies.resident = 0;
+          }
         } else if (q == 0) {
           std::copy_n(slot_phys, num_blocks, kv_src_slots.data());
         }
@@ -5006,6 +5082,7 @@ struct ModelRunner::Impl {
 
   bool unpack_radix_snapshot(int32_t slot_id,
                              int32_t matched_len,
+                             uint64_t snapshot_id,
                              const std::vector<uint8_t>& dn_ple,
                              const std::vector<uint8_t>& qsa_buf,
                              TensorView d_h39_out[2],
@@ -5089,6 +5166,9 @@ struct ModelRunner::Impl {
         dev.kv_copy_ev_recorded = false;
       }
       const uint8_t* dn_src = dn_ple.data() + static_cast<size_t>(g) * (dn_b + ple_b + h39_b);
+      const size_t valid = (snapshot_id && resident_snapshot_id == snapshot_id)
+                               ? dev.prefix_valid : 0;
+      copies.mirror(dn_src, dev.prefix_image, 0, valid);
       const uint8_t* dn_cur = dn_src;
       for (size_t i = 0; i < dev.dn_ssm_pools.size(); ++i) {
         auto ssm = dev.dn_ssm_pools[i].slice_dim0(slot_id, 1);
@@ -5108,6 +5188,7 @@ struct ModelRunner::Impl {
 
       const uint8_t* q_src = qsa_buf.data() + sizeof(hdr) +
                              static_cast<size_t>(g) * static_cast<size_t>(n_qsa) * per_layer_bytes;
+      copies.mirror(q_src, dev.prefix_image, dn_b + ple_b + h39_b, valid);
       for (int32_t q = 0; q < n_qsa; ++q) {
         auto& c = dev.qsa_caches[static_cast<size_t>(q)];
         const uint8_t* p = q_src + static_cast<size_t>(q) * per_layer_bytes;
@@ -5884,7 +5965,7 @@ struct ModelRunner::Impl {
                    "radix restore_snapshot failed id=" + greq.request_id +
                        " snap=" + std::to_string(match.snapshot_id) + ": " + rst.message,
                    true);
-        } else if (!unpack_radix_snapshot(sid, matched_prompt_toks, *snapshot.deltanet,
+        } else if (!unpack_radix_snapshot(sid, matched_prompt_toks, match.snapshot_id, *snapshot.deltanet,
                                           *snapshot.qsa_kv, d_h39_slot, restored_qsa_sl,
                                           restored_mtp_sl)) {
           // A failed restore may have already uploaded part of this slot.
@@ -5918,6 +5999,8 @@ struct ModelRunner::Impl {
                    "hit id=" + greq.request_id + " snap=" + std::to_string(match.snapshot_id) +
                        " matched=" + std::to_string(sl.prefix_hit_tokens) + "/" +
                        std::to_string(sl.prompt_len) +
+                       " gpu_snapshot=" + std::to_string(match.snapshot_id == resident_snapshot_id &&
+                            gpus[0].prefix_valid && gpus[1].prefix_valid) +
                        " nvme=" + std::to_string(match.from_nvme ? 1 : 0));
         }
       }
@@ -6198,14 +6281,14 @@ struct ModelRunner::Impl {
     return Status::ok();
   }
 
-  // Execute ONE interleaved prefill chunk for `sl`.
-  // When `has_decoding_peers == true`, caps chunk <= 1024 tokens so active streaming chats
-  // continue emitting tokens smoothly without multi-second stalls!
-  Status step_prefill_chunk(SlotState& sl, bool has_decoding_peers) {
+  // Shorter quanta keep streams progressing while long prompts enter a batch.
+  Status step_prefill_chunk(SlotState& sl, size_t decoding_peers) {
     const int32_t sid = sl.slot_id;
     const int32_t base_chunk =
         std::max<int32_t>(1, static_cast<int32_t>(rt_cfg.prefill_chunk_size));
-    int32_t max_chunk = has_decoding_peers ? std::min<int32_t>(base_chunk, 1024) : base_chunk;
+    int32_t max_chunk = decoding_peers
+                            ? std::min<int32_t>(base_chunk, decoding_peers >= 3 ? 256 : 512)
+                            : base_chunk;
 
     // In tiered KV modes (fp8-tiered / bf16-tiered) WITHOUT Direct-UVA Cold-KV, once blocks spill
     // past the ~84K GPU hot pool, cap prefill chunk <= 512 tokens so miss-resolution never thrashes
@@ -6326,7 +6409,8 @@ struct ModelRunner::Impl {
           const size_t dn_kb = dn_ple_buf.size() / 1024;
           const size_t qsa_kb = qsa_buf.size() / 1024;
           Status ist = radix_cache.insert_snapshot(sl.radix_key_tokens.data(), cur_snap_target + 1,
-                                                   std::move(dn_ple_buf), std::move(qsa_buf));
+                                                   std::move(dn_ple_buf), std::move(qsa_buf),
+                                                   &resident_snapshot_id);
           if (!ist.is_ok()) {
             log_diag("ait-warn",
                      "radix insert_snapshot failed id=" + sl.req->req.request_id + ": " +
@@ -6393,10 +6477,12 @@ struct ModelRunner::Impl {
       st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
                                        dev0.compute_stream.native_handle());
       if (!st) return st;
-      cuda_memcpy_async(h_tok_out_stage.host_ptr, tok_out_1.data, sizeof(int32_t),
-                        MemorySpace::PinnedHost, MemorySpace::Device,
-                        dev0.compute_stream.native_handle());
-      dev0.compute_stream.synchronize();
+      st = cuda_memcpy_async(h_tok_out_stage.host_ptr, tok_out_1.data, sizeof(int32_t),
+                             MemorySpace::PinnedHost, MemorySpace::Device,
+                             dev0.compute_stream.native_handle());
+      if (!st) return st;
+      st = dev0.compute_stream.synchronize();
+      if (!st) return st;
       std::memcpy(&first_tok, h_tok_out_stage.host_ptr, sizeof(int32_t));
     }
 
@@ -6460,7 +6546,7 @@ struct ModelRunner::Impl {
     // Greedy verification uses at most K=4. Only stochastic streams may boost to K=5.
     const bool allow_boost_k5 = (greq.sampling.temperature > 1e-6f && greq.sampling.top_k != 1);
     const uint32_t adaptive_k = MtpScheduler::choose_adaptive_solo_k(
-        slot_mtp_k, sl.decode_steps, sl.mtp_ema_acc, allow_boost_k5);
+        slot_mtp_k, sl.decode_steps, sl.mtp_ema_acc, allow_boost_k5, sl.draft_ms, sl.verify_ms);
     uint32_t k_mtp = (use_mtp && max_step_tokens > 1)
                          ? std::min<uint32_t>(adaptive_k, max_step_tokens - 1)
                          : 0U;
@@ -6526,14 +6612,9 @@ struct ModelRunner::Impl {
       const auto t0 = std::chrono::steady_clock::now();
       Status dst = run_mtp_draft_steps(sl, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
                                        step_sp, draft_toks, has_draft_dist);
-      if (!dst) {
-        log_diag("ait-warn",
-                 "mtp_draft fallback id=" + greq.request_id + " slot=" + std::to_string(sid) +
-                     ": " + dst.message,
-                 true);
-        draft_toks.clear();
-        has_draft_dist = false;
-      }
+      // A failed draft can already have advanced the MTP indexer tail.
+      // Never continue the same slot with a partially written draft cache.
+      if (!dst) return dst;
       if (do_time) {
         req_timing.mtp_draft_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -6541,6 +6622,7 @@ struct ModelRunner::Impl {
       }
     }
 
+    const auto draft_end = std::chrono::steady_clock::now();
     const int32_t n_verify = 1 + static_cast<int32_t>(draft_toks.size());
     if (n_verify > 1) {
       for (int32_t dt : draft_toks) sl.context.push_back(dt);
@@ -6579,10 +6661,12 @@ struct ModelRunner::Impl {
       st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
                                        dev0.compute_stream.native_handle());
       if (!st) return st;
-      cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
+      st = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
                         MemorySpace::PinnedHost, MemorySpace::Device,
                         dev0.compute_stream.native_handle());
-      dev0.compute_stream.synchronize();
+      if (!st) return st;
+      st = dev0.compute_stream.synchronize();
+      if (!st) return st;
       accepted.push_back(h_stage_i32[17]);
       sl.qsa_seq_len = step_start_pos + 1;
       if (do_time) {
@@ -6597,11 +6681,12 @@ struct ModelRunner::Impl {
         if (!st) return st;
         sl.mtp_seq_len = mtp_cache_pos + 1;
       }
-      run_dual_gpu([&](int g) -> Status {
+      st = run_dual_gpu([&](int g) -> Status {
         return cuda_memcpy_async(
             d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
             MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
       });
+      if (!st) return st;
     } else {
       const auto ver_t0 = std::chrono::steady_clock::now();
       auto& dev0 = gpus[0];
@@ -6613,9 +6698,10 @@ struct ModelRunner::Impl {
                   static_cast<size_t>(k_drafts) * sizeof(int32_t));
       TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
       TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
-      cuda_memcpy_async(d_draft.data, h_stage_i32 + 0,
-                        static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
-                        MemorySpace::PinnedHost, cs0);
+      st = cuda_memcpy_async(d_draft.data, h_stage_i32,
+                             static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
+                             MemorySpace::PinnedHost, cs0);
+      if (!st) return st;
       if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
         st = kernels::ops::mtp_verify_tokens_rejection(
             verify_logits[0], d_draft, dev0.dec.d_draft_dist_ids, dev0.dec.d_draft_dist_probs,
@@ -6625,12 +6711,15 @@ struct ModelRunner::Impl {
                                              dev0.dec.d_num_acc_out, cs0);
       }
       if (!st) return st;
-      cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
-                        MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-      cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
-                        static_cast<size_t>(n_verify) * sizeof(int32_t), MemorySpace::PinnedHost,
-                        MemorySpace::Device, cs0);
-      dev0.compute_stream.synchronize();
+      st = cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
+                             MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+      if (!st) return st;
+      st = cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
+                             static_cast<size_t>(n_verify) * sizeof(int32_t),
+                             MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+      if (!st) return st;
+      st = dev0.compute_stream.synchronize();
+      if (!st) return st;
       if (do_time) {
         req_timing.mtp_verify_sample_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
@@ -6672,6 +6761,16 @@ struct ModelRunner::Impl {
     }
 
     const auto step_now = std::chrono::steady_clock::now();
+    if (!allow_boost_k5 && n_verify > 1 && sl.decode_steps > 2) {
+      // Skip initial graph warm-up and bound later graph-capture outliers.
+      auto update = [](double& estimate, double ms) {
+        if (estimate == 0.0) estimate = ms;
+        else estimate += 0.20 * (std::min(ms, 2.0 * estimate) - estimate);
+      };
+      using Millis = std::chrono::duration<double, std::milli>;
+      update(sl.draft_ms, Millis(draft_end - step_wall_t0).count() / (n_verify - 1));
+      update(sl.verify_ms, Millis(step_now - draft_end).count());
+    }
     if (do_time) {
       req_timing.decode_total_wall_ms +=
           std::chrono::duration<double, std::milli>(step_now - step_wall_t0).count();
@@ -8751,6 +8850,8 @@ struct ModelRunner::Impl {
     if (B >= 2 && B <= kMaxBatchedMtpSlots && gpus[0].mtp_weights.available &&
         gpus[0].dec.allocated && h_bmtp_ctrl_stage.host_ptr != nullptr) {
       bool all_mtp_ready = true;
+      bool all_greedy = true;
+      double mean_acceptance = 0;
       uint32_t min_cap = kMaxBatchedMtpK;
       uint32_t max_rem_k = 0;
       for (int32_t sid : active_ids) {
@@ -8761,6 +8862,8 @@ struct ModelRunner::Impl {
           break;
         }
         const auto& greq = sl.req->req;
+        all_greedy &= greq.sampling.temperature <= 1e-6f || greq.sampling.top_k == 1;
+        mean_acceptance += sl.mtp_ema_acc / B;
         const uint32_t rem_tokens = (greq.max_new_tokens > sl.generated_count)
                                         ? (greq.max_new_tokens - sl.generated_count)
                                         : 0U;
@@ -8796,6 +8899,8 @@ struct ModelRunner::Impl {
       uint32_t k_batch = (all_mtp_ready && min_cap >= 1 && max_rem_k >= 1)
                              ? MtpScheduler::choose_batched_k(std::min(min_cap, max_rem_k), B)
                              : 0U;
+      // Avoid verifying eight rows for two streams with poor draft yield.
+      if (B == 2 && all_greedy && mean_acceptance < 0.85) k_batch = std::min(k_batch, 2U);
       while (k_batch >= 1) {
         bool all_blocks_ok = true;
         for (int32_t sid : active_ids) {
@@ -8938,9 +9043,13 @@ struct ModelRunner::Impl {
   }
 
   void scheduler_loop() {
+    std::vector<int32_t> newly_admitted, decoding_slots, prefilling_slots;
+    newly_admitted.reserve(max_slots);
+    decoding_slots.reserve(max_slots);
+    prefilling_slots.reserve(max_slots);
     while (true) {
       // 1. Reap cancelled slots & cancelled queued entries, handle pause/shutdown, and admit FIFO requests
-      std::vector<int32_t> newly_admitted;
+      newly_admitted.clear();
       {
         std::unique_lock<std::mutex> lock(sched_mu);
         for (int32_t s = 0; s < max_slots; ++s) {
@@ -9149,8 +9258,8 @@ struct ModelRunner::Impl {
       }
 
       // 3. Interleaved Chunked Prefill: run at most ONE chunk on one prefilling slot per turn!
-      std::vector<int32_t> decoding_slots;
-      std::vector<int32_t> prefilling_slots;
+      decoding_slots.clear();
+      prefilling_slots.clear();
       for (int32_t s = 0; s < max_slots; ++s) {
         auto& sl = slots[static_cast<size_t>(s)];
         if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->is_cancelled()) {
@@ -9171,11 +9280,29 @@ struct ModelRunner::Impl {
             break;
           }
         }
+        // For a fresh burst, finish one short chat before starting a long
+        // prompt. Only reorder once, then round robin protects the long one.
+        if (decoding_slots.empty() && newly_admitted.size() == prefilling_slots.size() &&
+            prefilling_slots.size() > 1) {
+          auto remaining = [&](int32_t sid) {
+            const auto& slot = slots[static_cast<size_t>(sid)];
+            return slot.prompt_len - slot.prefill_pos;
+          };
+          if (remaining(chosen_pf) > 512) {
+            for (int32_t id : prefilling_slots) {
+              if (remaining(id) <= 128) {
+                chosen_pf = id;
+                next_prefill_rr = (id + 1) % max_slots;
+                break;
+              }
+            }
+          }
+        }
         auto& sl = slots[static_cast<size_t>(chosen_pf)];
         if (sl.req && sl.req->is_cancelled()) {
           complete_and_free_slot(sl, Status::ok());
         } else {
-          Status pst = step_prefill_chunk(sl, !decoding_slots.empty());
+          Status pst = step_prefill_chunk(sl, decoding_slots.size());
           if (!pst) {
             complete_and_free_slot(sl, std::move(pst));
           } else if (sl.phase != SlotState::Phase::Free && sl.req && sl.req->is_cancelled()) {
@@ -9620,6 +9747,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
   const RuntimeConfig old_cfg = impl_->rt_cfg;
   const bool was_ready = impl_->ready.load();
   impl_->rt_cfg = trial_cfg;
+  impl_->resident_snapshot_id = 0;
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
   if (profile_changed || kv_changed || engram_changed) {
     impl_->invalidate_cuda_graphs();
@@ -9664,6 +9792,9 @@ Status ModelRunner::switch_profile(Profile new_profile,
       if (dense_torn_down) {
         rb = impl_->run_dual_gpu([&](int g) -> Status {
           auto& dev = impl_->gpus[static_cast<size_t>(g)];
+          free_device_bytes(dev.device_id, dev.prefix_image);
+          dev.prefix_valid = 0;
+          dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
           free_device_bytes(dev.device_id, dev.dense_buf);
           dev.dense_bytes = 0;
 
@@ -9735,6 +9866,13 @@ Status ModelRunner::switch_profile(Profile new_profile,
       dense_torn_down = true;
       Status st = impl_->run_dual_gpu([&](int g) -> Status {
         auto& dev = impl_->gpus[static_cast<size_t>(g)];
+        // A W4 -> W8 switch can consume the headroom that admitted the
+        // optional mirror. Re-evaluate it only after the new weights load.
+        if (!kv_changed) {
+          free_device_bytes(dev.device_id, dev.prefix_image);
+          dev.prefix_valid = 0;
+          dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
+        }
         free_device_bytes(dev.device_id, dev.dense_buf);
         dev.dense_bytes = 0;
 
@@ -9776,6 +9914,11 @@ Status ModelRunner::switch_profile(Profile new_profile,
       engram_torn_down = true;
       Status st =
           impl_->engram.init(impl_->model_cfg, impl_->rt_cfg, impl_->pack, impl_->pinned_pool);
+      if (!st) return rollback_to_old(st);
+    }
+
+    if (profile_changed && !kv_changed) {
+      Status st = impl_->run_dual_gpu([&](int g) { return impl_->allocate_prefix_image(g); });
       if (!st) return rollback_to_old(st);
     }
 

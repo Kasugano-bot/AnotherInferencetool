@@ -917,12 +917,15 @@ void test_radix_prefix_cache() {
     auto dn_owned = dn_snap, qsa_owned = qsa_snap;
     const auto* dn_addr = dn_owned.data();
     const auto* qsa_addr = qsa_owned.data();
-    CHECK(cache.insert_snapshot(prompt.data(), snap_len, std::move(dn_owned), std::move(qsa_owned))
+    uint64_t inserted_id = 0;
+    CHECK(cache.insert_snapshot(prompt.data(), snap_len, std::move(dn_owned), std::move(qsa_owned),
+                                &inserted_id)
               .is_ok());
 
     // 2. Identical single-turn retry: lookup(prompt, prompt_len - 1) MUST hit `prompt_len - 1`!
     auto m_repeat = cache.lookup(prompt.data(), static_cast<int32_t>(prompt.size()) - 1);
     CHECK(m_repeat.snapshot_id != 0 && m_repeat.matched_tokens == snap_len);
+    CHECK(m_repeat.snapshot_id == inserted_id);
     ait::host::RadixSnapshot view;
     CHECK(cache.acquire_snapshot(m_repeat.snapshot_id, dn_snap.size(), qsa_snap.size(), view));
     CHECK(view.deltanet->data() == dn_addr && view.qsa_kv->data() == qsa_addr);
@@ -1724,6 +1727,12 @@ void test_telemetry_and_http_server() {
   CHECK(mtp.choose_adaptive_solo_k(4, 0, 0.65, true) == 4);
   CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.80, true) == 5);
   CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.35, true) == 2);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.95, false, 1.0, 10.0) == 4);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.82, false, 5.0, 8.0) == 2);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.82, false, 1.0, 8.0) == 4);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.20, false, 2.0, 10.0) == 1);
+  CHECK(mtp.choose_adaptive_solo_k(1, 10, 0.99, false, 1.0, 10.0) == 1);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.80, true, 7.0, 8.0) == 5);
 
   // Spin up HTTP/SSE server in background thread
   std::thread srv_thread([&]() { ait::server::run_http_server(cfg, runner, telemetry); });

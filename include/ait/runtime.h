@@ -137,11 +137,13 @@ class MtpScheduler {
   double acceptance_rate() const;
   double avg_accepted_tokens() const;
 
-  // Dynamic adaptive K selection for solo B=1 decode (K=2..5) and Batched MTP (B=2..4).
+  // Costs are scoped to a request. Zero means no steady-state sample yet.
   static uint32_t choose_adaptive_solo_k(uint32_t base_k,
                                          uint32_t decode_steps,
                                          double ema_acc,
-                                         bool allow_boost_k5);
+                                         bool allow_boost_k5,
+                                         double draft_ms = 0.0,
+                                         double verify_ms = 0.0);
   static uint32_t choose_batched_k(uint32_t min_slot_k, int32_t batch_size);
 
  private:

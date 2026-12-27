@@ -234,7 +234,8 @@ class RadixPrefixCache {
 
   // Transfer ownership directly from the snapshot packer.
   Status insert_snapshot(const int32_t* token_ids, int32_t len,
-                         std::vector<uint8_t>&& deltanet, std::vector<uint8_t>&& qsa_kv);
+                         std::vector<uint8_t>&& deltanet, std::vector<uint8_t>&& qsa_kv,
+                         uint64_t* inserted_id = nullptr);
 
   RadixCacheStats stats() const;
 

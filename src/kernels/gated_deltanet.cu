@@ -1190,7 +1190,7 @@ __global__ void __launch_bounds__(256, 2) deltanet_fused_prep_ut_tc_kernel(
 // ===========================================================================
 // Pipelined cp.async + ldmatrix Inter-Chunk Scan with FUSED Stage 4b (intra_attn @ v_new)!
 //   Grid: (Dv / 32 = 4, BH = 16) = 64 CTAs; Block: 128 threads (4 warps);
-//   SMEM: 31,232 B -> 3 CTAs/SM!
+//   Keep the FP32 recurrent state in MMA accumulator order across chunks.
 //   - Fuses Op 1 (k_cumd @ S) + Op 2 (Q @ S) with 1x FP32->BF16 state conversion hidden behind cp.async!
 //   - Fuses Stage 4b (Vb += intra_attn @ v_new) IN FULL FP32 -> eliminates Stage 4b cuBLAS & v_new HBM round-trip!
 //   - Double-buffered cp.async + ldmatrix.x4.trans Op 3 (S = cdec*S + K^T @ sV) with 1 sync/stage!
@@ -1215,8 +1215,7 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
   const int32_t group_id = lane >> 2; // 0..7
   const int32_t t = lane & 3;         // 0..3
 
-  // 16,896 (sS) + 4,096 (sV) + 8,192 (sM/sIntra) + 2,048 (sS_bf16) = 31,232 B -> 3 CTAs/SM!
-  __shared__ float sS[kDim][33];
+  // Shared memory holds only the transient BF16 operands (14 KiB).
   __shared__ __align__(16) __nv_bfloat16 sV[kChunk][32];
   __shared__ __align__(16) union {
     __nv_bfloat16 sM[2][kChunk][32];
@@ -1225,18 +1224,6 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
   __shared__ __align__(16) __nv_bfloat16 sS_bf16[32][32];
 
   float* s_head = ssm_state + static_cast<int64_t>(bh) * kDim * kDim;
-  #pragma unroll
-  for (int iter = 0; iter < 8; ++iter) {
-    const int32_t idx4 = tid + iter * 128;
-    const int32_t r = idx4 >> 3;
-    const int32_t c4 = (idx4 & 7) << 2;
-    const float4 v = *reinterpret_cast<const float4*>(s_head + r * kDim + vd0 + c4);
-    sS[r][c4 + 0] = v.x;
-    sS[r][c4 + 1] = v.y;
-    sS[r][c4 + 2] = v.z;
-    sS[r][c4 + 3] = v.w;
-  }
-  __syncthreads();
 
   auto issue_sM_64x32 = [&](int32_t buf, const __nv_bfloat16* mat_base, int32_t kd0) {
     #pragma unroll
@@ -1263,6 +1250,24 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
   const int32_t ka_c8_off = (wm * 2) + (mat & 1);
   const int32_t vb_c8_off = (wn * 2) + (mat >> 1);
 
+  // Each lane owns two adjacent columns in each of two 8-column
+  // subtiles and two rows per m16n8 fragment. Load the state once in
+  // that order so the recurrence doesn't round-trip through FP32 SMEM.
+  float state[4][2][4];
+  #pragma unroll
+  for (int ks = 0; ks < 4; ++ks) {
+    #pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int col = vd0 + wn * 16 + nb * 8 + 2 * t;
+      const float2 lo = *reinterpret_cast<const float2*>(s_head + (ks * 32 + kr0) * kDim + col);
+      const float2 hi = *reinterpret_cast<const float2*>(s_head + (ks * 32 + kr1) * kDim + col);
+      state[ks][nb][0] = lo.x;
+      state[ks][nb][1] = lo.y;
+      state[ks][nb][2] = hi.x;
+      state[ks][nb][3] = hi.y;
+    }
+  }
+
   for (int32_t c = 0; c < NC; ++c) {
     const int64_t chunk_idx = static_cast<int64_t>(bh) * NC + c;
     const int64_t chunk_vec_off = chunk_idx * (kChunk * kDim);
@@ -1282,24 +1287,22 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
       acc_q[nb][0]  = 0.0f; acc_q[nb][1]  = 0.0f; acc_q[nb][2]  = 0.0f; acc_q[nb][3]  = 0.0f;
     }
 
-    for (int32_t kd0 = 0; kd0 < kDim; kd0 += 32) {
+    #pragma unroll
+    for (int ks = 0; ks < 4; ++ks) {
+      const int32_t kd0 = ks * 32;
       issue_sM_64x32(0, kc_ptr, kd0);
       issue_sM_64x32(1, q_ptr, kd0);
       dn_cp_async_commit();
 
-      // Convert sS[kd0..kd0+31][0..31] FP32 -> sS_bf16[32][32] ONCE, overlapped with cp.async!
-      {
-        const int32_t r = tid >> 2;
-        const int32_t c8 = tid & 3;
-        const int32_t sc8 = dn_swz_c8_32(r, c8);
-        const int32_t col = c8 << 3;
-        uint4 packed;
-        __nv_bfloat162* dst2 = reinterpret_cast<__nv_bfloat162*>(&packed);
-        #pragma unroll
-        for (int p = 0; p < 4; ++p) {
-          dst2[p] = __floats2bfloat162_rn(sS[kd0 + r][col + 2 * p], sS[kd0 + r][col + 2 * p + 1]);
-        }
-        *reinterpret_cast<uint4*>(&sS_bf16[r][sc8 << 3]) = packed;
+      // Stage the current 32-row BF16 slice while Q and K arrive.
+      #pragma unroll
+      for (int nb = 0; nb < 2; ++nb) {
+        const int col = (dn_swz_c8_32(kr0, wn * 2 + nb) << 3) + 2 * t;
+        // kr1 == kr0 + 8 has the same column swizzle.
+        *reinterpret_cast<__nv_bfloat162*>(&sS_bf16[kr0][col]) =
+            __floats2bfloat162_rn(state[ks][nb][0], state[ks][nb][1]);
+        *reinterpret_cast<__nv_bfloat162*>(&sS_bf16[kr1][col]) =
+            __floats2bfloat162_rn(state[ks][nb][2], state[ks][nb][3]);
       }
 
       dn_cp_async_wait<0>();
@@ -1388,7 +1391,6 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
 
     #pragma unroll
     for (int32_t ks = 0; ks < 4; ++ks) {
-      const int32_t kd0 = ks * 32;
       const int32_t cur = ks & 1;
       const int32_t nxt = cur ^ 1;
 
@@ -1400,14 +1402,11 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
         dn_cp_async_commit();
       }
 
-      float s_acc[2][4];
+      auto& s_acc = state[ks];
       #pragma unroll
       for (int nb = 0; nb < 2; ++nb) {
-        const int32_t sc0 = wn * 16 + nb * 8 + 2 * t;
-        s_acc[nb][0] = cdec * sS[kd0 + kr0][sc0];
-        s_acc[nb][1] = cdec * sS[kd0 + kr0][sc0 + 1];
-        s_acc[nb][2] = cdec * sS[kd0 + kr1][sc0];
-        s_acc[nb][3] = cdec * sS[kd0 + kr1][sc0 + 1];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) s_acc[nb][j] *= cdec;
       }
 
       #pragma unroll
@@ -1424,26 +1423,20 @@ __global__ void __launch_bounds__(128, 3) deltanet_inter_chunk_scan_bf16_dv32_ke
         dn_mma_m16n8k16_bf16_f32(s_acc[0], fa, fb0);
         dn_mma_m16n8k16_bf16_f32(s_acc[1], fa, fb1);
       }
-
-      #pragma unroll
-      for (int nb = 0; nb < 2; ++nb) {
-        const int32_t sc0 = wn * 16 + nb * 8 + 2 * t;
-        sS[kd0 + kr0][sc0]     = s_acc[nb][0];
-        sS[kd0 + kr0][sc0 + 1] = s_acc[nb][1];
-        sS[kd0 + kr1][sc0]     = s_acc[nb][2];
-        sS[kd0 + kr1][sc0 + 1] = s_acc[nb][3];
-      }
     }
-    __syncthreads();  // sS fully updated before next chunk reads sS!
+    __syncthreads();  // All warps have finished reading the previous operands.
   }
 
   #pragma unroll
-  for (int iter = 0; iter < 8; ++iter) {
-    const int32_t idx4 = tid + iter * 128;
-    const int32_t r = idx4 >> 3;
-    const int32_t c4 = (idx4 & 7) << 2;
-    *reinterpret_cast<float4*>(s_head + r * kDim + vd0 + c4) =
-        make_float4(sS[r][c4 + 0], sS[r][c4 + 1], sS[r][c4 + 2], sS[r][c4 + 3]);
+  for (int ks = 0; ks < 4; ++ks) {
+    #pragma unroll
+    for (int nb = 0; nb < 2; ++nb) {
+      const int col = vd0 + wn * 16 + nb * 8 + 2 * t;
+      *reinterpret_cast<float2*>(s_head + (ks * 32 + kr0) * kDim + col) =
+          make_float2(state[ks][nb][0], state[ks][nb][1]);
+      *reinterpret_cast<float2*>(s_head + (ks * 32 + kr1) * kDim + col) =
+          make_float2(state[ks][nb][2], state[ks][nb][3]);
+    }
   }
 }
 

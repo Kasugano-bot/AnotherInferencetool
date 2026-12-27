@@ -1516,12 +1516,17 @@ __global__ void hc_prefill_norm_and_inject_fused_kernel(
   const __nv_bfloat16* x_row = hc_in + static_cast<int64_t>(t) * hc_dim;
   uint16_t* out_row = reinterpret_cast<uint16_t*>(h_norm_out) + static_cast<int64_t>(t) * hc_dim;
 
-  const int32_t vec_h = H >> 3;  // 256
+  // hc_pre_mix_prefill_fast checks H=2048 and four streams at entry.
+  // Keep each lane's two BF16 vectors across the RMS reduction so that the
+  // fused normalization/inject pass reads the residual stream just once.
+  constexpr int kVectorsPerLane = 2048 / (128 * 8);
+  uint4 residual[kVectorsPerLane];
   const uint4* xv = reinterpret_cast<const uint4*>(x_row + s * H);
   float sum_sq = 0.0f;
-  for (int32_t i = stid; i < vec_h; i += 128) {
-    uint4 v = xv[i];
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+  #pragma unroll
+  for (int j = 0; j < kVectorsPerLane; ++j) {
+    residual[j] = xv[stid + j * 128];
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&residual[j]);
     #pragma unroll
     for (int p = 0; p < 4; ++p) {
       float2 f = __bfloat1622float2(b2[p]);
@@ -1538,9 +1543,10 @@ __global__ void hc_prefill_norm_and_inject_fused_kernel(
   uint4* ov = reinterpret_cast<uint4*>(out_row + s * H);
   uint4* sv = reinterpret_cast<uint4*>(s_hn + s * H);
   const int32_t w_base = s * H;
-  for (int32_t i = stid; i < vec_h; i += 128) {
-    uint4 v = xv[i];
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+  #pragma unroll
+  for (int j = 0; j < kVectorsPerLane; ++j) {
+    const int32_t i = stid + j * 128;
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&residual[j]);
     uint4 res_bf, res_out;
     __nv_bfloat162* r2 = reinterpret_cast<__nv_bfloat162*>(&res_bf);
     __half2* h2 = reinterpret_cast<__half2*>(&res_out);
@@ -1577,10 +1583,11 @@ __global__ void hc_prefill_norm_and_inject_fused_kernel(
   __syncthreads();
 
   if (inj_weight != nullptr && inj_out != nullptr) {
-    const int32_t vec_all = hc_dim >> 3;  // 1024
+    constexpr int32_t vec_all = (4 * 2048) >> 3;
     const uint4* h_sv = reinterpret_cast<const uint4*>(s_hn);
     const uint4* w_sv = reinterpret_cast<const uint4*>(inj_weight + static_cast<int64_t>(s) * hc_dim);
     float dot = 0.0f;
+    #pragma unroll 2
     for (int32_t i = stid; i < vec_all; i += 128) {
       uint4 a = h_sv[i];
       uint4 b = __ldg(&w_sv[i]);

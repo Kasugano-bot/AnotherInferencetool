@@ -817,9 +817,11 @@ __global__ void allreduce_hc_inject_large_bf16_kernel(
 //     across both GPUs so replicated MoE routers & Indexers NEVER diverge!).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ float subgrp8_max_f32(float v) {
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 4));
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 2));
-  v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, 1));
+  // A partial last tile can contain fewer than four 8-lane groups per warp.
+  const uint32_t mask = 0xffu << (threadIdx.x & 24);
+  v = fmaxf(v, __shfl_xor_sync(mask, v, 4));
+  v = fmaxf(v, __shfl_xor_sync(mask, v, 2));
+  v = fmaxf(v, __shfl_xor_sync(mask, v, 1));
   return v;
 }
 
@@ -877,7 +879,10 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
   __shared__ uint32_t s_epoch;
   __shared__ int s_aborted;
   __shared__ float s_fp8_lut[256];
-  __shared__ __align__(16) uint16_t s_scales[32];
+  // One 4 KiB window holds 64 tiles of scales. A 2048-token prefill
+  // needs at most 37 tiles per CTA on 28 SMs.
+  constexpr int kWindowTiles = 64;
+  __shared__ __align__(16) uint16_t s_scales[kWindowTiles * 32];
 
   s_fp8_lut[threadIdx.x] = fp8_e4m3_u8_to_f32_comm(static_cast<uint8_t>(threadIdx.x));
   if (threadIdx.x == 0) {
@@ -915,8 +920,10 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
   const int32_t sl = threadIdx.x & 7;   // 0..7  (16-elem chunk within 128-elem group)
   const uint4* in_u4 = reinterpret_cast<const uint4*>(d_partial_in);
 
-  // Phase 1: 128-bit coalesced quantize -> 4096B uint4 FP8 burst + 64B uint4 scale burst into WC mailbox!
+  // Phase 1. Each tile writes disjoint payload and scale slots. Flush all
+  // scales in one burst per window instead of two CTA barriers per tile.
   for (size_t tile = t_start; tile < t_end; ++tile) {
+    const int local_tile = (tile - t_start) % kWindowTiles;
     const size_t g0 = tile << 5;
     const size_t g = g0 + static_cast<size_t>(sg);
     if (g < total_groups) {
@@ -927,20 +934,24 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
       const float sf = __half2float(sh);
       const float inv_s = (sf > 0.0f) ? (1.0f / sf) : 0.0f;
       if (sl == 0) {
-        s_scales[sg] = *reinterpret_cast<const uint16_t*>(&sh);
+        s_scales[local_tile * 32 + sg] = *reinterpret_cast<const uint16_t*>(&sh);
       }
       my_fp8_u4[g * 8ULL + sl] = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
     }
-    __syncthreads();
-    if (g0 + 32ULL <= total_groups) {
-      if (threadIdx.x < 4) {
-        reinterpret_cast<uint4*>(my_scales_u16 + g0)[threadIdx.x] =
+    if (local_tile == kWindowTiles - 1 || tile + 1 == t_end) {
+      const size_t base = (tile - local_tile) << 5;
+      const int count = min(static_cast<size_t>((local_tile + 1) * 32), total_groups - base);
+      __syncthreads();
+      if (threadIdx.x < (count >> 3)) {
+        reinterpret_cast<uint4*>(my_scales_u16 + base)[threadIdx.x] =
             reinterpret_cast<const uint4*>(s_scales)[threadIdx.x];
       }
-    } else if (threadIdx.x < 32 && g0 + threadIdx.x < total_groups) {
-      my_scales_u16[g0 + threadIdx.x] = s_scales[threadIdx.x];
+      if (threadIdx.x < (count & 7)) {
+        const int tail = (count & ~7) + threadIdx.x;
+        my_scales_u16[base + tail] = s_scales[tail];
+      }
+      __syncthreads();
     }
-    __syncthreads();
   }
 
   if (threadIdx.x == 0) {
@@ -957,23 +968,39 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
   const size_t u4_h = static_cast<size_t>(hidden_size >> 3);  // 8 BF16s per uint4
   uint4* hc_u4 = reinterpret_cast<uint4*>(d_hc_stream_inout);
 
+  // Issue the first payload read alongside the scale fetch. Subsequently
+  // overlap the next PCIe read with local quantization and HC injection.
+  auto read_peer = [&](size_t tile) {
+    const size_t g = (tile << 5) + sg;
+    return tile < t_end && g < total_groups
+               ? ld_cv_u4(&peer_fp8_u4[g * 8ULL + sl])
+               : make_uint4(0, 0, 0, 0);
+  };
+  uint4 pending = read_peer(t_start);
   for (size_t tile = t_start; tile < t_end; ++tile) {
     const size_t g0 = tile << 5;
-    if (g0 + 32ULL <= total_groups) {
-      if (threadIdx.x < 4) {
+    const int local_tile = (tile - t_start) % kWindowTiles;
+    if (local_tile == 0) {
+      if (tile != t_start) __syncthreads();
+      const size_t tiles = min(t_end - tile, static_cast<size_t>(kWindowTiles));
+      const int count = min(tiles << 5, total_groups - g0);
+      if (threadIdx.x < (count >> 3)) {
         reinterpret_cast<uint4*>(s_scales)[threadIdx.x] =
             ld_cv_u4(reinterpret_cast<const uint4*>(peer_scales_u16 + g0) + threadIdx.x);
       }
-    } else if (threadIdx.x < 32 && g0 + threadIdx.x < total_groups) {
-      s_scales[threadIdx.x] = ld_cv_u16(&peer_scales_u16[g0 + threadIdx.x]);
+      if (threadIdx.x < (count & 7)) {
+        const int tail = (count & ~7) + threadIdx.x;
+        s_scales[tail] = ld_cv_u16(&peer_scales_u16[g0 + tail]);
+      }
+      __syncthreads();
     }
-    __syncthreads();
 
+    const uint4 peer_q = pending;
+    pending = read_peer(tile + 1);
     const size_t g = g0 + static_cast<size_t>(sg);
     if (g < total_groups) {
-      const uint16_t p_sc_u16 = s_scales[sg];
+      const uint16_t p_sc_u16 = s_scales[local_tile * 32 + sg];
       const float peer_sf = __half2float(*reinterpret_cast<const __half*>(&p_sc_u16));
-      const uint4 peer_q = ld_cv_u4(&peer_fp8_u4[g * 8ULL + sl]);
 
       const uint4 v0 = in_u4[g * 16ULL + sl * 2];
       const uint4 v1 = in_u4[g * 16ULL + sl * 2 + 1];
@@ -1023,7 +1050,6 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
         hc_u4[idx0 + 1] = c1;
       }
     }
-    __syncthreads();
   }
 }
 
@@ -1107,7 +1133,7 @@ __global__ void allgather_small_bf16_kernel(
 }
 
 __global__ void allgather_large_bf16_kernel(
-    int rank,
+    int rank, bool rank0_only,
     const __nv_bfloat16* __restrict__ d_local_in,
     __nv_bfloat16* __restrict__ d_gathered_out,
     size_t local_num_elements,
@@ -1155,14 +1181,14 @@ __global__ void allgather_large_bf16_kernel(
 
   for (size_t i = v_start + threadIdx.x; i < v_end; i += blockDim.x) {
     uint4 v = in_vec[i];
-    my_mb_vec[i] = v;
-    my_dst_vec[i] = v;
+    if (!rank0_only || rank == 1) my_mb_vec[i] = v;
+    if (!rank0_only || rank == 0) my_dst_vec[i] = v;
   }
   if (bid == gridDim.x - 1) {
     for (size_t i = total_vec * 8 + threadIdx.x; i < local_num_elements; i += blockDim.x) {
       uint16_t v = reinterpret_cast<const uint16_t*>(d_local_in)[i];
-      reinterpret_cast<uint16_t*>(my_mb)[i] = v;
-      reinterpret_cast<uint16_t*>(my_dst)[i] = v;
+      if (!rank0_only || rank == 1) reinterpret_cast<uint16_t*>(my_mb)[i] = v;
+      if (!rank0_only || rank == 0) reinterpret_cast<uint16_t*>(my_dst)[i] = v;
     }
   }
 
@@ -1175,7 +1201,9 @@ __global__ void allgather_large_bf16_kernel(
     }
   }
   __syncthreads();
-  if (s_aborted) return;
+  // Both ranks still participate in every epoch, including flag publication
+  // and the peer wait, so the producer cannot lap the double-buffered reader.
+  if (s_aborted || (rank0_only && rank == 1)) return;
 
   const uint4* peer_mb_vec = reinterpret_cast<const uint4*>(peer_mb);
   uint4* peer_dst_vec = reinterpret_cast<uint4*>(peer_dst);
@@ -3707,7 +3735,8 @@ Status DualGpuComm::all_gather_bf16(int gpu_id,
                                     const void* d_local_in,
                                     void* d_gathered_out,
                                     size_t local_num_elements,
-                                    void* cuda_stream) {
+                                    void* cuda_stream,
+                                    bool rank0_only) {
   if (!initialized_ || !impl_) return Status::error("DualGpuComm not initialized");
   if (local_num_elements == 0) return Status::ok();
   const int r = impl_->rank_of(gpu_id);
@@ -3742,7 +3771,7 @@ Status DualGpuComm::all_gather_bf16(int gpu_id,
     const size_t max_elems = impl_->max_payload_bytes / sizeof(__nv_bfloat16);
     if (local_num_elements <= max_elems) {
       allgather_large_bf16_kernel<<<kLargeBlocks, 256, 0, stream>>>(
-          r,
+          r, rank0_only,
           reinterpret_cast<const __nv_bfloat16*>(d_local_in),
           reinterpret_cast<__nv_bfloat16*>(d_gathered_out),
           local_num_elements,

@@ -327,6 +327,27 @@ void test_dual_gpu_comm() {
     CHECK_OK(s0.synchronize());
     CHECK_OK(s1.synchronize());
     assert_cos("all_gather_bf16 (248320 vocab logits)", from_bf16_vec(out0.copy_to()), ref, 0.999999);
+    // Alternate payloads across epochs to detect stale slots or incomplete gathers.
+    for (int i = 0; i < 6; ++i) {
+      const bool only = (i % 3) != 2;
+      if (i & 1) {
+        in0.copy_from(a16); in1.copy_from(b16);
+      } else {
+        in0.copy_from(b16); in1.copy_from(a16);
+      }
+      CHECK_OK(comm.all_gather_bf16(0, in0.ptr, out0.ptr, local_n, s0.native_handle(), only));
+      CHECK_OK(comm.all_gather_bf16(1, in1.ptr, out1.ptr, local_n, s1.native_handle(), only));
+      CHECK_OK(s0.synchronize());
+      CHECK_OK(s1.synchronize());
+      auto result = out0.copy_to();
+      if (std::memcmp(result.data(), (i & 1 ? a16 : b16).data(), local_n * 2) ||
+          std::memcmp(result.data() + local_n, (i & 1 ? b16 : a16).data(), local_n * 2) ||
+          (!only && result != out1.copy_to())) {
+        std::fprintf(stderr, "rank-0 gather mismatch at epoch %d\n", i);
+        std::exit(1);
+      }
+    }
+    std::printf("  [PARITY] asymmetric and symmetric logits gathers exact PASS\n");
   }
 
   // 1d. CUDA Graph Capture + 100x Replay + Latency Benchmark (4KB & 16KB)
@@ -1420,8 +1441,9 @@ void test_qsa_sparse_attn() {
     auto check_selection = [&](const std::vector<int32_t>& ids, int row, int complete) {
       std::vector<int32_t> expected;
       for (float score : {4.f, 2.f, 1.f}) {
+        const uint16_t bits = f32_to_f16_bits(score);
         for (int id = 0; id < complete && expected.size() < 512; ++id) {
-          if (h_sc[id] == f32_to_f16_bits(score)) expected.push_back(id);
+          if (h_sc[id] == bits) expected.push_back(id);
         }
       }
       std::sort(expected.begin(), expected.end());
@@ -1439,6 +1461,47 @@ void test_qsa_sparse_attn() {
     check_selection(dsel.copy_to(), 0, max_blocks);
     auto selected32 = dsel32.copy_to();
     for (int q = 0; q < 32; ++q) check_selection(selected32, q, (cache.seq_len - 31 + q) / 4);
+
+    // Fused 64-key x 32-query scoring, including a nonaligned key suffix
+    // and a trailing 129-query group that must use the original GEMM.
+    // Test all-zero and all-negative rows, and rotate the only positive
+    // head over a wide range of magnitudes to expose fragment mix-ups.
+    constexpr int rows = 385;
+    DevBuf<uint16_t> long_q(rows * H_idx * D_idx);
+    DevBuf<int32_t> long_ids(rows * 512);
+    std::vector<uint16_t> query_data(long_q.count);
+    for (int r = 0; r < rows; ++r) {
+      const float magnitude = (r & 1) ? 0x1p20f : 0x1p-24f;
+      for (int h = 0; h < H_idx; ++h) {
+        const float x = (r % 9 == 7) ? 0.f :
+            ((r % 9 != 8 && h == r % H_idx) ? magnitude : -magnitude);
+        std::fill_n(query_data.begin() + (r * H_idx + h) * D_idx, D_idx, f32_to_bf16_bits(x));
+      }
+    }
+    long_q.copy_from(query_data);
+    for (int length : {262144, 131071, 32983}) {
+      const int n = length == 262144 ? 128 : (length == 131071 ? 256 : rows);
+      cache.seq_len = length;
+      auto inputs = TensorView::make_contiguous(long_q.ptr, {n, H_idx, D_idx}, DType::BF16);
+      auto outputs = TensorView::make_contiguous(long_ids.ptr, {n, 512}, DType::INT32);
+      CHECK_OK(kernels::qsa::qsa_indexer_topk(
+          inputs, cache, outputs, unused, unused, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      const auto ids = long_ids.copy_to();
+      for (int r = 0; r < n; ++r) {
+        if (r % 9 < 7) {
+          check_selection(ids, r, (length - n + r + 1) / 4);
+        } else {
+          for (int j = 0; j < 512; ++j) {
+            if (ids[r * 512 + j] != j) {
+              std::fprintf(stderr, "FAIL: QSA all-tie order at row %d, index %d\n", r, j);
+              std::exit(1);
+            }
+          }
+        }
+      }
+    }
+    std::printf("  [PARITY] QSA fused scoring and uneven tails PASS\n");
 
     // Exercise the 256-thread prefill histogram and a non-aligned final word.
     cache.seq_len = 4099 * 4 + 1;
@@ -4336,9 +4399,105 @@ void test_v2_comm_and_w8a16_tc() {
   comm.shutdown();
 }
 
+// Single-GPU long-context prefill microbenchmark. Keep the inputs fixed
+// across binaries and include every selected ID in the comparison digest.
+void benchmark_long_indexer() {
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream stream;
+  CHECK_OK(stream.create(0));
+  constexpr int blocks = 65536, queries = 2048, topk = 512;
+  DevBuf<uint8_t> ws(64ULL << 20), keys(blocks * 128);
+  DevBuf<uint16_t> scales(blocks), q(queries * 4 * 128);
+  DevBuf<int32_t> selected(queries * topk);
+  std::mt19937 rng(737);
+  std::vector<uint8_t> fp8(keys.count);
+  for (auto& v : fp8) {
+    const uint32_t bits = rng();
+    v = static_cast<uint8_t>((bits & 0x80u) | (0x28u + bits % 32));
+  }
+  keys.copy_from(fp8);
+  std::vector<uint16_t> scale(blocks);
+  for (auto& v : scale) v = f32_to_f16_bits(0.025f + 0.0001f * (rng() % 50));
+  scales.copy_from(scale);
+  q.copy_from(to_bf16_vec(rand_vec(q.count, 738, 0.35f)));
+
+  kernels::qsa::QsaLayerCacheView cache;
+  cache.indexer_k_fp8 = TensorView::make_contiguous(keys.ptr, {blocks, 1, 128}, DType::FP8_E4M3);
+  cache.indexer_k_scales = TensorView::make_contiguous(scales.ptr, {blocks, 1}, DType::FP16);
+  auto vq = TensorView::make_contiguous(q.ptr, {queries, 4, 128}, DType::BF16);
+  auto ids = TensorView::make_contiguous(selected.ptr, {queries, topk}, DType::INT32);
+  TensorView empty;
+  CudaEvent begin, end;
+  CHECK_OK(begin.create(0)); CHECK_OK(end.create(0));
+  for (int length : {32768, 131071, 262144}) {
+    cache.seq_len = length;
+    auto run = [&]() {
+      CHECK_OK(kernels::qsa::qsa_indexer_topk(
+          vq, cache, ids, empty, empty, ws.ptr, ws.count, stream.native_handle()));
+    };
+    run(); run();
+    CHECK_OK(stream.synchronize());
+    const auto reference = selected.copy_to();
+    CHECK_OK(begin.record(stream));
+    for (int i = 0; i < 7; ++i) run();
+    CHECK_OK(end.record(stream)); CHECK_OK(end.synchronize());
+    if (selected.copy_to() != reference) {
+      std::fprintf(stderr, "FAIL: QSA indexer results changed between runs\n");
+      std::exit(1);
+    }
+    uint64_t digest = 14695981039346656037ULL;
+    for (int r = 0; r < queries; ++r) {
+      int prev = -1;
+      for (int j = 0; j < topk; ++j) {
+        const int id = reference[r * topk + j];
+        if (id <= prev || id >= (length - queries + r + 1) / 4) {
+          std::fprintf(stderr, "FAIL: out-of-order or noncausal block in QSA row %d\n", r);
+          std::exit(1);
+        }
+        prev = id;
+        digest = (digest ^ static_cast<uint32_t>(id)) * 1099511628211ULL;
+      }
+    }
+    std::printf("  [BENCH] QSA indexer 2048Q @ seq=%d: %.4f ms/layer digest=%016llx\n",
+                length, CudaEvent::elapsed_ms(begin, end) / 7.0, static_cast<unsigned long long>(digest));
+  }
+
+  // With 4 MiB beyond the key size there is enough room for 128 queries
+  // and a 2048-key tile, but less than the 8 MiB required to cache all K.
+  // This exercises the unfused cuBLAS path with the same causal rows.
+  constexpr int compare_rows = 128;
+  auto q128 = vq.slice_dim0(0, compare_rows);
+  auto fused = ids.slice_dim0(0, compare_rows);
+  auto unfused = ids.slice_dim0(compare_rows, compare_rows);
+  for (int length : {32768, 32773, 32800, 33024, 40959, 131071, 261888, 262144}) {
+    cache.seq_len = length;
+    const size_t small_ws = size_t(length / 4) * 128 * sizeof(uint16_t) + (4ULL << 20);
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(
+        q128, cache, fused, empty, empty, ws.ptr, ws.count, stream.native_handle()));
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(
+        q128, cache, unfused, empty, empty, ws.ptr, small_ws, stream.native_handle()));
+    CHECK_OK(stream.synchronize());
+    const auto h = selected.copy_to();
+    const auto middle = h.begin() + compare_rows * topk;
+    if (!std::equal(h.begin(), middle, middle)) {
+      std::fprintf(stderr, "FAIL: fused and cuBLAS indexer results differ at length %d\n", length);
+      std::exit(1);
+    }
+  }
+  std::printf("  [PARITY] QSA fused vs cuBLAS, eight boundary lengths exact PASS\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--indexer-only") == 0) {
+    benchmark_long_indexer();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--deltanet-only") == 0) {
+    test_gated_deltanet();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--qsa-only") == 0) {
     test_qsa_sparse_attn();
     return 0;

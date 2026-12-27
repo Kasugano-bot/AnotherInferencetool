@@ -154,6 +154,12 @@ struct RadixPrefixCache::Impl {
     std::shared_ptr<std::vector<uint8_t>> deltanet;
     std::shared_ptr<std::vector<uint8_t>> qsa_kv;
     uint64_t payload_crc64 = 0;
+    uint64_t reserved_bytes = 0;
+
+    uint64_t retained_bytes() const {
+      return sizeof(FlushTask) + final_path.capacity() + tokens.capacity() * sizeof(int32_t) +
+             (deltanet ? deltanet->capacity() : 0) + (qsa_kv ? qsa_kv->capacity() : 0);
+    }
   };
 
   ModelConfig model_cfg;
@@ -180,8 +186,13 @@ struct RadixPrefixCache::Impl {
   // Async NVMe persistence worker
   std::mutex flush_mu;
   std::condition_variable flush_cv;
+  std::condition_variable flush_space_cv;
   std::deque<FlushTask> flush_queue;
-  bool stop_flusher = false;
+  // Count both queued and in-flight buffers. Evicting L1 does not free these
+  // shared payloads until the writer releases its last reference.
+  static constexpr uint64_t kFlushBudget = 512ULL << 20;
+  uint64_t flush_bytes = 0;
+  bool stop_flusher = true;
   std::thread flush_thread;
 
   ~Impl() { stop(); }
@@ -197,6 +208,7 @@ struct RadixPrefixCache::Impl {
       stop_flusher = true;
     }
     flush_cv.notify_all();
+    flush_space_cv.notify_all();
     if (flush_thread.joinable()) flush_thread.join();
     uring.shutdown();
   }
@@ -399,6 +411,14 @@ struct RadixPrefixCache::Impl {
           }
         }
       }
+      // Release the byte reservation on both success and I/O failure.
+      const uint64_t bytes = task.reserved_bytes;
+      task = {};
+      {
+        std::lock_guard<std::mutex> lock(flush_mu);
+        flush_bytes -= bytes;
+      }
+      flush_space_cv.notify_all();
     }
   }
 
@@ -843,7 +863,8 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids,
 
 Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
                                          std::vector<uint8_t>&& deltanet,
-                                         std::vector<uint8_t>&& qsa_kv) {
+                                         std::vector<uint8_t>&& qsa_kv, uint64_t* inserted_id) {
+  if (inserted_id) *inserted_id = 0;
   if (!impl_) return Status::error("RadixPrefixCache not initialized");
   if (!token_ids || len <= 0) return Status::ok();
 
@@ -888,14 +909,26 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
     impl_->trie_insert_locked(token_ids, len, snap_id);
     impl_->snapshots[snap_id] = std::move(entry);
     impl_->evict_l1_if_needed_locked();
+    if (inserted_id) *inserted_id = snap_id;
   }
 
   if (task.snapshot_id != 0) {
+    const uint64_t bytes = task.retained_bytes();
+    task.reserved_bytes = bytes;
+    auto& writer = *impl_;
     {
-      std::lock_guard<std::mutex> flock(impl_->flush_mu);
-      impl_->flush_queue.push_back(std::move(task));
+      // Never wait under the trie/LRU lock. A single oversized snapshot may
+      // proceed alone to preserve persistence for long contexts.
+      std::unique_lock<std::mutex> flock(writer.flush_mu);
+      writer.flush_space_cv.wait(flock, [&] {
+        return writer.stop_flusher || writer.flush_bytes == 0 ||
+               (bytes <= Impl::kFlushBudget && writer.flush_bytes <= Impl::kFlushBudget - bytes);
+      });
+      if (writer.stop_flusher) return Status::error("Radix NVMe writer stopped");
+      writer.flush_queue.push_back(std::move(task));
+      writer.flush_bytes += bytes;
     }
-    impl_->flush_cv.notify_one();
+    writer.flush_cv.notify_one();
   }
   return Status::ok();
 }

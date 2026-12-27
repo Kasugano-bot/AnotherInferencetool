@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <thread>
@@ -938,11 +939,74 @@ void test_deltanet_prefill_scan(DevBuf<uint8_t>& ws, CudaStream& strm) {
   std::printf("  [BENCH]  DeltaNet Chunkwise Scan (L=2048): %.3f ms/layer (x30 = %.1f ms/chunk)\n", ms, ms * 30.0);
 }
 
+// Exact E4M3 oracle for partial scale vectors and reuse of the shared scale window.
+void check_fp8_comm_shape(comm::DualGpuComm& comm, CudaStream& s0, CudaStream& s1,
+                          int T, int H) {
+  constexpr int HC = 4;
+  const size_t n = size_t(T) * H;
+  std::vector<uint16_t> p0(n), p1(n);
+  std::vector<float> inj(size_t(T) * HC), sums(n / 128 * 2);
+  constexpr float weights[HC] = {1.f, -1.f, 0.5f, -0.25f};
+  for (size_t i = 0; i < inj.size(); ++i) inj[i] = weights[(i + i / HC) % HC];
+  for (size_t g = 0; g < n / 128; ++g) {
+    // Exactly representable FP16 scales. In E4M3, 440 rounds up to 448,
+    // so the reference also detects an unintended unquantized fallback.
+    const float a = 1.f / (1u << (4 + g % 7));
+    const float b = 1.f / (1u << (5 + (g / 7) % 6));
+    const float odd = (g % 3 == 0 ? 112.f : 224.f);
+    for (int j = 0; j < 128; ++j) {
+      p0[g * 128 + j] = f32_to_bf16_bits((j == 0 ? 448.f : 440.f) * a);
+      p1[g * 128 + j] = f32_to_bf16_bits((j & 1 ? odd : 448.f) * b);
+    }
+    for (int j = 0; j < 2; ++j) {
+      const float sum = 448.f * a + (j ? odd : 448.f) * b;
+      sums[g * 2 + j] = bf16_bits_to_f32(f32_to_bf16_bits(sum));
+    }
+  }
+  DevBuf<uint16_t> dp0(n, 0), dp1(n, 1), hc0(n * HC, 0), hc1(n * HC, 1);
+  DevBuf<float> iw0(inj.size(), 0), iw1(inj.size(), 1);
+  dp0.copy_from(p0); dp1.copy_from(p1);
+  iw0.copy_from(inj); iw1.copy_from(inj);
+  hc0.copy_from_zero(); hc1.copy_from_zero();
+  auto run = [&](int gpu) {
+    auto& stream = gpu ? s1 : s0;
+    CHECK_CUDA(cudaSetDevice(gpu));
+    CHECK_OK(comm.all_reduce_hc_inject_bf16(gpu, gpu ? dp1.ptr : dp0.ptr,
+        gpu ? iw1.ptr : iw0.ptr, gpu ? hc1.ptr : hc0.ptr, T, H, HC, stream.native_handle()));
+    CHECK_OK(stream.synchronize());
+  };
+  std::thread t0(run, 0), t1(run, 1);
+  t0.join(); t1.join();
+  if (comm.is_aborted_or_timed_out()) {
+    std::fprintf(stderr, "[FAIL] FP8 communication aborted or timed out (T=%d H=%d)\n", T, H);
+    std::exit(1);
+  }
+  const auto out0 = hc0.copy_to(), out1 = hc1.copy_to();
+  for (size_t row = 0; row < inj.size(); ++row) {
+    for (int d = 0; d < H; ++d) {
+      const size_t g = (row / HC * H + d) / 128;
+      const uint16_t ref = f32_to_bf16_bits(sums[g * 2 + (d & 1)] * inj[row]);
+      const size_t i = row * H + d;
+      if (out0[i] != ref || out1[i] != ref) {
+        std::fprintf(stderr, "[FAIL] FP8 HC4 T=%d H=%d index=%zu GPU0=%04x GPU1=%04x ref=%04x\n",
+                     T, H, i, unsigned(out0[i]), unsigned(out1[i]), unsigned(ref));
+        std::exit(1);
+      }
+    }
+  }
+  std::printf("  [DET]    FP8 HC4 both GPUs match exact reference (T=%d H=%d)\n", T, H);
+}
+
 // 5. Dual-GPU Symmetric FP8-E4M3 Prefill AllReduce + HC-4 Inject Parity & Bit-Exact GPU0==GPU1
-void test_fp8_prefill_allreduce() {
+void test_fp8_prefill_allreduce(bool comm_only = false) {
   std::printf("\n=== 5. Dual-GPU Symmetric FP8 Prefill AllReduce + HC-4 Inject ===\n");
   int dev_count = 0;
   CHECK_CUDA(cudaGetDeviceCount(&dev_count));
+  const char* disabled = std::getenv("AIT_DISABLE_FP8_ALLREDUCE");
+  if (comm_only && (dev_count < 2 || (disabled && disabled[0] == '1'))) {
+    std::fprintf(stderr, "[FAIL] --comm-only requires two GPUs and FP8 allreduce enabled\n");
+    std::exit(1);
+  }
   if (dev_count < 2) {
     std::printf("  [SKIP] Only %d GPU available\n", dev_count);
     return;
@@ -952,6 +1016,14 @@ void test_fp8_prefill_allreduce() {
   CudaStream s0, s1;
   CHECK_OK(s0.create(0));
   CHECK_OK(s1.create(1));
+
+  if (comm_only) {
+    // Exercise every scalar tail after uint4 scale transfers, then the first
+    // shape needing 65 tiles/CTA (28 CTAs, 32 groups/tile, 16 groups/token).
+    for (int tail = 1; tail < 8; ++tail)
+      check_fp8_comm_shape(comm, s0, s1, 512 + tail, 128);
+    check_fp8_comm_shape(comm, s0, s1, 3585, 2048);
+  }
 
   const int32_t T = 2048, H = 2048, HC = 4;
   auto p0_f = rand_vec(size_t(T) * H, 701, 0.5f);
@@ -1018,6 +1090,10 @@ void test_fp8_prefill_allreduce() {
   }
   CHECK_CUDA(cudaSetDevice(0)); CHECK_OK(e1.record(s0));
   CHECK_OK(s0.synchronize()); CHECK_OK(s1.synchronize());
+  if (comm.is_aborted_or_timed_out()) {
+    std::fprintf(stderr, "[FAIL] FP8 communication benchmark aborted or timed out\n");
+    std::exit(1);
+  }
   double ms = CudaEvent::elapsed_ms(e0, e1) / 40.0;
   std::printf("  [BENCH]  FP8 Prefill AllReduce+HC4 (T=2048, 8MB->4MB): %.3f ms/call (x80 = %.1f ms/chunk)\n",
               ms, ms * 80.0);
@@ -1276,6 +1352,10 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
 
 int main(int argc, char** argv) {
   std::printf("=== AIT Prefill-Turbo Kernel Parity & Perf Suite ===\n");
+  if (argc == 2 && std::strcmp(argv[1], "--comm-only") == 0) {
+    test_fp8_prefill_allreduce(true);
+    return 0;
+  }
   CudaStream strm;
   CHECK_OK(strm.create(0));
   if (argc == 2 && std::strcmp(argv[1], "--router-only") == 0) {

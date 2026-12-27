@@ -218,8 +218,13 @@ Allowed `type` values:
 The request defaults to the server's configured MTP depth. A smaller
 `mtp_steps` applies to this run only. The reported value is the configured
 depth after clamping to the loaded model. The adaptive scheduler can vary
-the actual depth between rounds. Greedy single-request decoding starts at
-up to two drafts and expands when its moving average acceptance reaches 87%.
+the actual depth between rounds. Greedy single-request decoding normally
+starts with up to two drafts. After six rounds with usable timings, the
+scheduler scores candidate depths using the observed acceptance rate and
+the time spent drafting and verifying. It can shorten the next round to one
+draft or extend it to the configured limit. This cost rule does not change
+stochastic sampling. In two-request greedy batches, mean acceptance below
+85% caps the proposal count at two per request.
 
 Response (`202 Accepted`):
 
