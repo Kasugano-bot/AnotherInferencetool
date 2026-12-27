@@ -37,6 +37,8 @@ struct GenerationRequest {
 
   // Per-request optional overrides (-1 = use server default; 0 = disabled).
   int32_t mtp_steps_override = -1;
+  // Cold prefill benchmarks must neither consume nor populate shared snapshots.
+  bool use_prefix_cache = true;
   // Optional hard thinking token cap (>0 forces closing </think> once reached).
   int32_t thinking_budget_tokens = 0;
 
@@ -71,6 +73,7 @@ struct StreamedToken {
   bool is_finished = false;
   std::string finish_reason;  // "stop" | "length" | "tool_calls"
   double ttft_ms = 0.0;
+  double prefill_tps = 0.0;
   double decode_tps = 0.0;
   double raw_tps_no_mtp = 0.0;
   double mtp_accept_rate = 0.0;

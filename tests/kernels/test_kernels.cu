@@ -1069,6 +1069,58 @@ void test_gated_deltanet() {
   assert_cos("DeltaNet Chunkwise-64 vs Decode SSM State",
              s_chunk.copy_to(), s_seq.copy_to(), 0.9999);
 
+  // Reuse the prefill buffers to compare MTP groups with single-token
+  // decode. A stale convolution sample can affect a later token only.
+  s_chunk.copy_from_zero();
+  c_chunk.copy_from_zero();
+  for (int t = 0; t < L; ++t) {
+    auto sq = TensorView::make_contiguous(dqkv.ptr + t * C, {1, 1, C}, DType::BF16);
+    auto sz = TensorView::make_contiguous(dz.ptr + t * Hv * D, {1, 1, Hv * D}, DType::BF16);
+    auto sa = TensorView::make_contiguous(da.ptr + t * Hv, {1, 1, Hv}, DType::BF16);
+    auto sb = TensorView::make_contiguous(db.ptr + t * Hv, {1, 1, Hv}, DType::BF16);
+    auto so = TensorView::make_contiguous(out_chunk.ptr + t * Hv * D, {1, 1, Hv, D}, DType::BF16);
+    CHECK_OK(kernels::deltanet::deltanet_decode_step(
+        sq, sz, vcw, sa, sb, valog, vdtb, vnw, st_chunk, so, p, cs));
+  }
+  CHECK_OK(strm.synchronize());
+  if (out_chunk.copy_to() != out_seq.copy_to() || c_chunk.copy_to() != c_seq.copy_to() ||
+      s_chunk.copy_to() != s_seq.copy_to()) {
+    std::fprintf(stderr, "FAIL: DeltaNet MTP and single-token output/state differ\n");
+    std::exit(1);
+  }
+  std::printf("  [PARITY] DeltaNet MTP vs single-step outputs and states exact PASS\n");
+
+  // Exactly one fused chunk fits. A 1..3 token tail must not switch to
+  // the larger cuBLAS layout or discard the previous convolution history.
+  const size_t one_chunk = size_t(Hv) * 64 * (5 * D + 64) * sizeof(uint16_t) + 1024;
+  DevBuf<uint8_t> narrow(one_chunk + 160 * 1024);
+  narrow.copy_from(std::vector<uint8_t>(narrow.count, 0xa5u));
+  for (int n : {65, 66, 67}) {
+    auto q = TensorView::make_contiguous(dqkv.ptr, {1, n, C}, DType::BF16);
+    auto g = TensorView::make_contiguous(dz.ptr, {1, n, Hv * D}, DType::BF16);
+    auto a = TensorView::make_contiguous(da.ptr, {1, n, Hv}, DType::BF16);
+    auto b = TensorView::make_contiguous(db.ptr, {1, n, Hv}, DType::BF16);
+    auto ref = TensorView::make_contiguous(out_chunk.ptr, {1, n, Hv, D}, DType::BF16);
+    auto split = TensorView::make_contiguous(out_seq.ptr, {1, n, Hv, D}, DType::BF16);
+    s_chunk.copy_from_zero(); c_chunk.copy_from_zero();
+    s_seq.copy_from_zero(); c_seq.copy_from_zero();
+    CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+        q, g, vcw, a, b, valog, vdtb, vnw, st_chunk, ref, p, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+        q, g, vcw, a, b, valog, vdtb, vnw, st_seq, split, p, narrow.ptr, one_chunk, cs));
+    CHECK_OK(strm.synchronize());
+    const auto bytes = narrow.copy_to();
+    const auto expected = out_chunk.copy_to();
+    const auto actual = out_seq.copy_to();
+    if (!std::all_of(bytes.begin() + one_chunk, bytes.end(), [](uint8_t v) { return v == 0xa5u; }) ||
+        !std::equal(expected.begin(), expected.begin() + n * Hv * D, actual.begin()) ||
+        c_chunk.copy_to() != c_seq.copy_to() || s_chunk.copy_to() != s_seq.copy_to()) {
+      std::fprintf(stderr, "FAIL: DeltaNet limited workspace guard or prefill parity (L=%d)\n", n);
+      std::exit(1);
+    }
+  }
+  std::printf("  [PARITY] DeltaNet one-chunk workspace and 1..3 token tails PASS\n");
+
   // Benchmark: 1-step Decode & 2048-token Chunkwise-64 Prefill
   {
     auto sq = TensorView::make_contiguous(dqkv.ptr, {1, 1, C}, DType::BF16);
@@ -1355,6 +1407,61 @@ void test_qsa_sparse_attn() {
     CHECK_OK(strm.synchronize());
     std::printf("  [PARITY] %-44s 0-byte HBM workspace PASS\n",
                 "QSA Prefill Fused Bitonic Top-512 (T=32)");
+
+    // Spaced ties cross multiple CTA scan tiles. The final high-score
+    // block becomes visible only to the last causal prefill query.
+    std::fill(h_fp8.begin(), h_fp8.end(), 0x38u);  // 1.0
+    for (int id = 0; id < max_blocks; ++id) {
+      const bool high = id % 503 == 0 || id == max_blocks - 1;
+      h_sc[id] = f32_to_f16_bits(high ? 4.f : (id % 103 == 7 ? 2.f : 1.f));
+    }
+    dk_fp8.copy_from(h_fp8);
+    dk_sc.copy_from(h_sc);
+    auto check_selection = [&](const std::vector<int32_t>& ids, int row, int complete) {
+      std::vector<int32_t> expected;
+      for (float score : {4.f, 2.f, 1.f}) {
+        for (int id = 0; id < complete && expected.size() < 512; ++id) {
+          if (h_sc[id] == f32_to_f16_bits(score)) expected.push_back(id);
+        }
+      }
+      std::sort(expected.begin(), expected.end());
+      if (expected.size() != 512 ||
+          !std::equal(expected.begin(), expected.end(), ids.begin() + row * 512)) {
+        std::fprintf(stderr, "FAIL: QSA tie selection/order (row=%d, blocks=%d)\n", row, complete);
+        std::exit(1);
+      }
+    };
+    cache.seq_len = max_blocks * 4;
+    TensorView unused;
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(vq, cache, vsel, unused, unused, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(vq32, cache, vsel32, unused, unused, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    check_selection(dsel.copy_to(), 0, max_blocks);
+    auto selected32 = dsel32.copy_to();
+    for (int q = 0; q < 32; ++q) check_selection(selected32, q, (cache.seq_len - 31 + q) / 4);
+
+    // Exercise the 256-thread prefill histogram and a non-aligned final word.
+    cache.seq_len = 4099 * 4 + 1;
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(vq32, cache, vsel32, unused, unused, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    selected32 = dsel32.copy_to();
+    for (int q = 0; q < 32; ++q) check_selection(selected32, q, (cache.seq_len - 31 + q) / 4);
+    cache.seq_len = max_blocks * 4;
+
+    DevBuf<int32_t> lengths(2);
+    lengths.copy_from({cache.seq_len, 8194 * 4 + 3});
+    kernels::qsa::QsaBatchedSlotViews slots;
+    slots.batch_size = slots.max_slots = 2;
+    slots.d_seq_len_per_slot = lengths.ptr;
+    auto vq2 = vq32.slice_dim0(0, 2);
+    auto vsel2 = vsel32.slice_dim0(0, 2);
+    CHECK_OK(kernels::qsa::qsa_indexer_topk_batched(
+        vq2, cache, slots, vsel2, unused, unused, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    auto selected2 = dsel32.copy_to();
+    check_selection(selected2, 0, max_blocks);
+    check_selection(selected2, 1, 8194);
+    std::printf("  [PARITY] QSA Top-K cross-tile ties and causal order PASS\n");
   }
 }
 
@@ -3315,6 +3422,95 @@ void test_decode_turbo_kernels() {
     }
   }
 
+  // Full-vocabulary verification must reach beyond the 128-token draft
+  // support. Use a uniform target with a known seed and an extra workspace
+  // row to check that the next slot's output remains untouched.
+  {
+    constexpr int32_t V = 1024, K = 2, S = kernels::ops::kMaxSamplingDistK;
+    DevBuf<uint16_t> d_logits((K + 2) * V);
+    d_logits.copy_from_zero();
+    DevBuf<int32_t> d_drafts(K), d_ids(K * S), d_lens(K), d_out(K + 2), d_n(1), d_ref(K + 1);
+    DevBuf<float> d_probs(K * S);
+    auto logits = TensorView::make_contiguous(d_logits.ptr, {K + 2, V}, DType::BF16);
+    auto drafts = TensorView::make_contiguous(d_drafts.ptr, {K}, DType::INT32);
+    auto out = TensorView::make_contiguous(d_out.ptr, {K + 1}, DType::INT32);
+    auto n = TensorView::make_contiguous(d_n.ptr, {1}, DType::INT32);
+    auto ref = TensorView::make_contiguous(d_ref.ptr, {K + 1}, DType::INT32);
+    std::vector<int32_t> ids(K * S);
+    for (int32_t i = 0; i < K * S; ++i) ids[i] = i % S;
+    d_ids.copy_from(ids);
+    d_drafts.copy_from({0, 1});
+    auto verify = [&](float top_p, int32_t top_k, int32_t support) {
+      kernels::ops::SamplingParams sp{1.0f, top_p, top_k, 42};
+      d_probs.copy_from(std::vector<float>(K * S, 1.0f / support));
+      d_lens.copy_from({support, support});
+      d_out.copy_from({-1, -1, -1, -777});
+      CHECK_OK(kernels::ops::sample_tokens(logits.slice_dim0(0, K + 1), sp, ref, cs));
+      CHECK_OK(kernels::ops::mtp_verify_tokens_rejection(
+          logits, drafts, d_ids.ptr, d_probs.ptr, d_lens.ptr, sp, out, n, cs));
+      CHECK_OK(strm.synchronize());
+      const auto got = d_out.copy_to();
+      const auto direct = d_ref.copy_to();
+      const int32_t accepted = d_n.copy_to()[0];
+      const bool full = top_k == 0 && top_p >= 0.9999f;
+      const bool ok = full ? (direct[0] >= S && got[0] == direct[0] && accepted == 1)
+                           : (got[0] == 0 && got[1] == 1 && accepted == K + 1);
+      if (!ok || got[K + 1] != -777) {
+        std::fprintf(stderr, "FAIL: MTP vocabulary verification top_k=%d top_p=%.5f\n",
+                     top_k, top_p);
+        std::exit(1);
+      }
+    };
+    verify(1.0f, 0, S);
+    verify(0.9999f, 0, S);
+    verify(0.9998f, 0, S);
+    verify(1.0f, 16, 16);
+
+    // Accept row zero, then reject a zero-mass proposal even when the
+    // second SplitMix draw is exactly zero.
+    constexpr uint64_t step = 0x9e3779b97f4a7c15ULL;
+    kernels::ops::SamplingParams sp{1.0f, 1.0f, 2, 0ULL - 2 * step};
+    std::vector<uint16_t> values(d_logits.count, f32_to_bf16_bits(-1000.0f));
+    values[0] = values[V + 2] = 0;
+    d_logits.copy_from(values);
+    d_probs.copy_from(std::vector<float>(K * S, 0.5f));
+    d_lens.copy_from({2, 2});
+    CHECK_OK(kernels::ops::mtp_verify_tokens_rejection(
+        logits, drafts, d_ids.ptr, d_probs.ptr, d_lens.ptr, sp, out, n, cs));
+    CHECK_OK(strm.synchronize());
+    const auto got = d_out.copy_to();
+    if (got[0] != 0 || got[1] != 2 || d_n.copy_to()[0] != 2) {
+      std::fprintf(stderr, "FAIL: MTP accepted a zero-probability proposal\n");
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s PASS\n", "MTP full-vocab and sparse boundaries");
+  }
+
+  // Two tiles per row. The first draw is zero and must skip both masked
+  // tiles and masked leading entries within a non-empty tile.
+  {
+    constexpr int V = 4096;
+    std::vector<float> values(4 * V, -INFINITY);
+    values[2050] = 0.0f;
+    values[V + 17] = 0.0f;
+    values[V + 3000] = INFINITY;
+    values[2 * V + 20] = NAN;
+    values[3 * V + 32] = 1.0f;
+    DevBuf<float> d_logits(values.size());
+    DevBuf<int32_t> d_out(4);
+    d_logits.copy_from(values);
+    auto logits = TensorView::make_contiguous(d_logits.ptr, {4, V}, DType::FP32);
+    auto out = TensorView::make_contiguous(d_out.ptr, {4}, DType::INT32);
+    kernels::ops::SamplingParams sp{1.0f, 1.0f, 0, 0ULL - 0x9e3779b97f4a7c15ULL};
+    CHECK_OK(kernels::ops::sample_tokens(logits, sp, out, cs));
+    CHECK_OK(strm.synchronize());
+    if (d_out.copy_to() != std::vector<int32_t>{2050, 3000, 0, 32}) {
+      std::fprintf(stderr, "FAIL: full-vocab masked tiles and non-finite logits\n");
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s PASS\n", "Full-vocab masked tiles and non-finite logits");
+  }
+
   // -------------------------------------------------------------------------
   // 9c. UVA Pinned Embed Gather + Device-Ctrl Sampling & Penalties in CUDA Graph
   // -------------------------------------------------------------------------
@@ -3407,6 +3603,72 @@ void test_decode_turbo_kernels() {
     CHECK_CUDA(cudaFreeHost(h_embed_raw));
     std::printf("  [PARITY] %-44s exact UVA + dynamic graph flip PASS\n",
                 "UVA Embed Gather + Dynamic Graph Sampling");
+  }
+
+  // Reuse one K=5 graph with different histories, coefficients and draft IDs.
+  // Compare every BF16 logit to independently updated host counts. The long
+  // history spans multiple iterations of the kernel's 16 x 256 base grid.
+  {
+    constexpr int32_t V = 8192, K = 5, N = 4099;
+    DevBuf<int32_t> d_ids(N), d_counts(N), d_drafts(K - 1);
+    DevBuf<kernels::ops::DevicePenaltyCtrl> d_ctrl(1);
+    DevBuf<uint16_t> d_logits(K * V);
+    const auto initial = to_bf16_vec(rand_vec(K * V, 39, 3.0f));
+    auto logits = TensorView::make_contiguous(d_logits.ptr, {K, V}, DType::BF16);
+    CudaGraph graph;
+    CHECK_OK(graph.begin_capture(strm));
+    for (int32_t step = 0; step < K; ++step) {
+      auto row = logits.slice_dim0(step, 1);
+      CHECK_OK(kernels::ops::apply_sampling_penalties_device_ctrl(
+          row, d_ids.ptr, d_counts.ptr, d_ctrl.ptr, N, cs, d_drafts.ptr, step));
+    }
+    CHECK_OK(graph.end_capture(strm));
+
+    auto replay = [&](kernels::ops::DevicePenaltyCtrl ctrl, const std::vector<int32_t>& ids,
+                      const std::vector<int32_t>& drafts) {
+      std::vector<int32_t> counts(N, 1), generated(V, 0);
+      std::vector<bool> prompt(V, false);
+      for (int32_t i = 0; i < ctrl.num_unique; ++i) {
+        if (i < ctrl.num_unique - ctrl.num_prompt_only) {
+          counts[i] = generated[ids[i]] = 1 + i % 7;
+        } else {
+          prompt[ids[i]] = true;
+        }
+      }
+      d_ctrl.copy_from({ctrl});
+      d_ids.copy_from(ids);
+      d_counts.copy_from(counts);
+      d_drafts.copy_from(drafts);
+      d_logits.copy_from(initial);
+      CHECK_OK(graph.launch(strm));
+      CHECK_OK(strm.synchronize());
+      const auto got = d_logits.copy_to();
+      for (int32_t step = 0; step < K; ++step) {
+        for (int32_t tid = 0; tid < V; ++tid) {
+          const int32_t pos = step * V + tid;
+          float x = bf16_bits_to_f32(initial[pos]);
+          if (prompt[tid] || generated[tid] > 0) {
+            x = x > 0.0f ? x / ctrl.repetition_penalty : x * ctrl.repetition_penalty;
+          }
+          if (generated[tid] > 0) {
+            x -= ctrl.frequency_penalty * generated[tid];
+            x -= ctrl.presence_penalty;
+          }
+          if (got[pos] != f32_to_bf16_bits(x)) {
+            std::fprintf(stderr, "FAIL: MTP penalty replay N=%d step=%d token=%d\n",
+                         ctrl.num_unique, step, tid);
+            std::exit(1);
+          }
+        }
+        if (step + 1 < K) ++generated[drafts[step]];
+      }
+    };
+    std::vector<int32_t> ids(N);
+    std::iota(ids.begin(), ids.end(), 0);
+    replay({N, 2.0f, 0.125f, 1.5f, 3}, ids, {4096, 7777, 7777, 41});
+    replay({2, 1.0f, -0.25f, -0.5f, 0}, {7777, 1}, {41, 1, 41, 1});
+    replay({}, {1}, {7777, 1, 41, 1});
+    std::printf("  [PARITY] %-44s bit-exact BF16 PASS\n", "MTP draft penalty graph replay");
   }
 
   // -------------------------------------------------------------------------
@@ -4076,7 +4338,12 @@ void test_v2_comm_and_w8a16_tc() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--qsa-only") == 0) {
+    test_qsa_sparse_attn();
+    return 0;
+  }
+  if (argc != 1) return 2;
   test_dual_gpu_comm();
   test_ops_common();
   test_marlin_and_moe();

@@ -539,6 +539,8 @@ void test_shared_paged_block_allocator() {
 
   CHECK(alloc.ensure_blocks(1, 400, first_new, new_cnt) && first_new == 0 && new_cnt == 400);
   CHECK(alloc.allocated_total() == 750);
+  CHECK(alloc.get_phys(1, 0) == 300 && alloc.get_phys(1, 149) == 449);
+  CHECK(alloc.get_phys(1, 150) == 100 && alloc.get_phys(1, 349) == 299);
   verify_all_unique();
   int32_t min_p = kTotalBlocks, max_p = -1;
   for (int32_t lb = 0; lb < 400; ++lb) {
@@ -736,6 +738,27 @@ void test_kv_tier_manager_multislot() {
   }
   CHECK(!ait::host::kv_tier_has_evictions(mgr, 0, 0));
 
+  // Both a fragmented release and a small, sequential release must leave
+  // the next idle request with coalescible ascending transfers.
+  for (int n : {17, 5, 32}) {
+    std::vector<ait::host::KvPagedBlockRef> refs;
+    std::vector<int32_t> ids, hot, lookup(n);
+    for (int i = 0; i < n; ++i) {
+      ids.push_back(i);
+      refs.push_back({0, i, i, false});
+    }
+    bool evicted = false;
+    CHECK(ait::host::kv_tier_prepare_write_slots_paged(
+        mgr, 0, 0, refs.data(), n, static_cast<int32_t*>(d_all_bt), kMaxBlocks, d_hot_k,
+        d_hot_v, d_hot_ks, d_hot_vs, stream.native_handle(), hot, evicted));
+    CHECK(stream.synchronize() && !evicted && hot == ids);
+    CHECK(ait::host::kv_tier_get_hot_slots(mgr, 0, 0, ids.data(), n, lookup.data()));
+    CHECK(lookup == hot);
+    ait::host::kv_tier_release_phys_blocks(mgr, 0, 0, ids.data(), n);
+    CHECK(ait::host::kv_tier_get_hot_slots(mgr, 0, 0, ids.data(), n, lookup.data()));
+    CHECK(lookup == std::vector<int32_t>(n, -1));
+  }
+
   // Verify bulk dirty-slice block-table DMA (>16 patches) + coalesced H2D + dual-GPU lock-free concurrency!
   {
     ait::DeviceArena gpu1_arena;
@@ -837,6 +860,11 @@ void test_radix_prefix_cache() {
     CHECK(cache.insert_snapshot(p1.data(), static_cast<int32_t>(p1.size()), dn1.data(), dn1.size(),
                                 qsa1.data(), qsa1.size())
               .is_ok());
+    const auto hot = cache.lookup(p1.data(), static_cast<int32_t>(p1.size()));
+    ait::host::RadixSnapshot retained;
+    CHECK(!cache.acquire_snapshot(hot.snapshot_id, dn1.size() - 1, qsa1.size(), retained));
+    CHECK(!retained.deltanet && !retained.qsa_kv);
+    CHECK(cache.acquire_snapshot(hot.snapshot_id, dn1.size(), qsa1.size(), retained).is_ok());
     // Wait briefly so async NVMe flusher writes snap 1 before eviction
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     // Inserting p2 exceeds 2048B L1 budget -> evicts p1 from L1 RAM to L2 NVMe!
@@ -856,6 +884,7 @@ void test_radix_prefix_cache() {
               .is_ok());
     CHECK(out_dn == dn1 && out_qsa == qsa1);
     cache.shutdown();
+    CHECK(*retained.deltanet == dn1 && *retained.qsa_kv == qsa1);
   }
 
   // Restart recovery: brand new RadixPrefixCache instance must reload snapshots from NVMe dir!
@@ -885,13 +914,18 @@ void test_radix_prefix_cache() {
 
     // 1. Insert snapshot at `prompt_len - 1` (exact ModelRunner::generate() behavior)
     const int32_t snap_len = static_cast<int32_t>(prompt.size()) - 1;
-    CHECK(cache.insert_snapshot(prompt.data(), snap_len, dn_snap.data(), dn_snap.size(),
-                                qsa_snap.data(), qsa_snap.size())
+    auto dn_owned = dn_snap, qsa_owned = qsa_snap;
+    const auto* dn_addr = dn_owned.data();
+    const auto* qsa_addr = qsa_owned.data();
+    CHECK(cache.insert_snapshot(prompt.data(), snap_len, std::move(dn_owned), std::move(qsa_owned))
               .is_ok());
 
     // 2. Identical single-turn retry: lookup(prompt, prompt_len - 1) MUST hit `prompt_len - 1`!
     auto m_repeat = cache.lookup(prompt.data(), static_cast<int32_t>(prompt.size()) - 1);
     CHECK(m_repeat.snapshot_id != 0 && m_repeat.matched_tokens == snap_len);
+    ait::host::RadixSnapshot view;
+    CHECK(cache.acquire_snapshot(m_repeat.snapshot_id, dn_snap.size(), qsa_snap.size(), view));
+    CHECK(view.deltanet->data() == dn_addr && view.qsa_kv->data() == qsa_addr);
     std::vector<uint8_t> out_dn(512, 0), out_qsa(128, 0);
     CHECK(cache.restore_snapshot(m_repeat.snapshot_id, out_dn.data(), out_dn.size(),
                                  out_qsa.data(), out_qsa.size())
@@ -1655,7 +1689,9 @@ void test_telemetry_and_http_server() {
   ait::RuntimeConfig cfg;
   cfg.host = "127.0.0.1";
   cfg.port = static_cast<uint16_t>(18080 + (::getpid() % 1000));
-  cfg.max_context = 1024;
+  // The standby tokenizer counts bytes. The Responses tool template alone
+  // takes over 1K tokens, while the overflow test below still exceeds 4K.
+  cfg.max_context = 4096;
   cfg.telemetry_interval_ms = 100;
   const std::string static_dir = "/tmp/ait_test_webui_" + std::to_string(::getpid());
   std::filesystem::remove_all(static_dir);
@@ -1680,6 +1716,14 @@ void test_telemetry_and_http_server() {
   mtp.record_acceptance(3, 3);
   CHECK(std::abs(mtp.acceptance_rate() - (5.0 / 6.0)) < 1e-6);
   CHECK(std::abs(mtp.avg_accepted_tokens() - 3.5) < 1e-6);
+  CHECK(mtp.choose_adaptive_solo_k(0, 0, 0.65, false) == 0);
+  CHECK(mtp.choose_adaptive_solo_k(1, 0, 0.65, false) == 1);
+  CHECK(mtp.choose_adaptive_solo_k(4, 0, 0.65, false) == 2);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.90, false) == 4);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.65, false) == 2);
+  CHECK(mtp.choose_adaptive_solo_k(4, 0, 0.65, true) == 4);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.80, true) == 5);
+  CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.35, true) == 2);
 
   // Spin up HTTP/SSE server in background thread
   std::thread srv_thread([&]() { ait::server::run_http_server(cfg, runner, telemetry); });
@@ -1961,11 +2005,22 @@ void test_telemetry_and_http_server() {
     CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,!!!NOT_BASE64!!!"}}]}]})").find("400 Bad Request") != std::string::npos);
     CHECK(post_json("/v1/chat/completions", R"({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"/etc/passwd"}}]}]})").find("400 Bad Request") != std::string::npos);
 
-    // No-op POST /api/config/profile (same active speed/fp4-vram/mtp) returns 200 with reload_ms==0
+    // Test 5 selected fidelity. Switch back once before checking the no-op.
+    // A real reload under 1 ms used to match the substring "reload_ms":0.
     {
-      const std::string r_noop = post_json("/api/config/profile", R"({"profile":"speed"})");
+      const std::string speed = R"({"profile":"speed"})";
+      const std::string switched = post_json("/api/config/profile", speed);
+      CHECK(switched.find("200 OK") != std::string::npos);
+      CHECK(switched.find("\"profile\":\"speed\"") != std::string::npos);
+      const std::string r_noop = post_json("/api/config/profile", speed);
       CHECK(r_noop.find("200 OK") != std::string::npos);
-      CHECK(r_noop.find("\"reload_ms\":0") != std::string::npos);
+      const auto pos = r_noop.find("\r\n\r\n");
+      CHECK(pos != std::string::npos);
+      ait::JsonValue response;
+      std::string err;
+      CHECK(ait::parse_json(r_noop.substr(pos + 4), response, err));
+      const auto* reload_ms = response.find("reload_ms");
+      CHECK(reload_ms && reload_ms->as_double(-1.0) == 0.0);
     }
 
     // Multi-turn same-effort thinking prefix invariance vs effort-change header divergence:

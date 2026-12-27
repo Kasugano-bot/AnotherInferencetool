@@ -209,11 +209,17 @@ Request body:
 ```
 
 Allowed `type` values:
-- `"decode"` — Pure generation throughput (with & without MTP breakdown)
-- `"prefill"` — Chunked prefill TTFT sweep up to `prompt_len`
+- `"decode"` — Generation throughput for one request. Run separately with `mtp_steps: 0` to measure decoding without speculation.
+- `"prefill"` — Cold prefill at the requested length. Skips prefix cache lookup and insertion even on repeated runs.
 - `"needle_256k"` — 256K Needle-in-a-Haystack retrieval test with QSA Hot/Cold KV hit telemetry
 - `"vision"` — Streaming BF16 Vision Tower encode latency (1080p image + 30s 2fps video)
 - `"microbench"` — Dual-GPU PHB AllReduce RTT, GDDR6 bandwidth, Marlin W4A16/W8A16 kernel TFLOPS/BW, NVMe `io_uring` 4KB random read
+
+The request defaults to the server's configured MTP depth. A smaller
+`mtp_steps` applies to this run only. The reported value is the configured
+depth after clamping to the loaded model. The adaptive scheduler can vary
+the actual depth between rounds. Greedy single-request decoding starts at
+up to two drafts and expands when its moving average acceptance reaches 87%.
 
 Response (`202 Accepted`):
 
@@ -237,8 +243,10 @@ Returns a `BenchmarkResult` JSON object matching `ait::benchmark_result_to_json(
   "progress_pct": 100.0,
   "prompt_len": 2048,
   "gen_len": 256,
+  "mtp_steps": 3,
+  "prefix_cache_hit_tokens": 0,
   "ttft_ms": 218.4,
-  "prefill_tps": 9377.2,
+  "prefill_tps": 9377.29,
   "decode_tps": 391.5,
   "raw_tps_no_mtp": 206.1,
   "mtp_accept_rate": 0.76,
@@ -360,6 +368,7 @@ Supports standard OpenAI multimodal content blocks plus native video frames, rea
   "ait_metrics": {
     "profile": "speed",
     "ttft_ms": 184.2,
+    "prefill_tps": 3995.66,
     "decode_tps": 388.4,
     "raw_tps_no_mtp": 201.0,
     "mtp_accept_rate": 0.75,
@@ -369,6 +378,15 @@ Supports standard OpenAI multimodal content blocks plus native video frames, rea
   }
 }
 ```
+
+For chat and generation benchmarks, `prefill_tps` counts only prompt tokens
+that required computation. Divide the prompt length minus
+`prefix_cache_hit_tokens` by time to first token in seconds. This time
+includes queueing and cache restoration. Use `ttft_ms` to compare cache
+hits. Each request reports its own `mtp_accept_rate`. The
+`raw_tps_no_mtp` field reports verification rounds per second during
+speculative decoding. Use a separate run with MTP disabled to measure the
+actual non-speculative baseline.
 
 ---
 

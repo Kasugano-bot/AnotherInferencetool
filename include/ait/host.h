@@ -193,6 +193,12 @@ struct RadixCacheStats {
   double hit_rate = 0.0;
 };
 
+// Keep both buffers alive through the last GPU upload, even after LRU eviction.
+struct RadixSnapshot {
+  std::shared_ptr<const std::vector<uint8_t>> deltanet;
+  std::shared_ptr<const std::vector<uint8_t>> qsa_kv;
+};
+
 class RadixPrefixCache {
  public:
   RadixPrefixCache();
@@ -206,6 +212,10 @@ class RadixPrefixCache {
 
   // Find longest cached prefix matching token_ids[0..len).
   PrefixMatchResult lookup(const int32_t* token_ids, int32_t len) const;
+
+  // Share L1 buffers or load and verify bounded payloads from NVMe.
+  Status acquire_snapshot(uint64_t snapshot_id, size_t max_dn_bytes, size_t max_qsa_bytes,
+                          RadixSnapshot& out);
 
   // Restore cached 30L DeltaNet states + 10L QSA KV/Indexer blocks from RAM/NVMe.
   Status restore_snapshot(uint64_t snapshot_id,
@@ -221,6 +231,10 @@ class RadixPrefixCache {
                          size_t deltanet_bytes,
                          const void* qsa_kv_buf,
                          size_t qsa_kv_bytes);
+
+  // Transfer ownership directly from the snapshot packer.
+  Status insert_snapshot(const int32_t* token_ids, int32_t len,
+                         std::vector<uint8_t>&& deltanet, std::vector<uint8_t>&& qsa_kv);
 
   RadixCacheStats stats() const;
 

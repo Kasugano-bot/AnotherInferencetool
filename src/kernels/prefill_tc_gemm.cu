@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_w8
   }
 
   __half2 s_reg[kNBlks];
-  int32_t cached_g = -1;
+  PrefillScaleCursor scales_cursor;
   if (per_ch) {
     #pragma unroll
     for (int nb = 0; nb < kNBlks; ++nb) {
@@ -343,9 +343,8 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_w8
       }
 
       if (!per_ch) {
-        const int32_t g = (stage * kBK) / group_size;
-        if (g != cached_g) {
-          cached_g = g;
+        if (scales_cursor.advance(stage * kBK, group_size)) {
+          const int32_t g = scales_cursor.index;
           #pragma unroll
           for (int nb = 0; nb < kNBlks; ++nb) {
             const int32_t gn = n_base + wn * kWN + nb * 8 + group_id;
@@ -537,9 +536,8 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_w8
       }
 
       if (!per_ch) {
-        const int32_t g = (stage * kBK) / group_size;
-        if (g != cached_g) {
-          cached_g = g;
+        if (scales_cursor.advance(stage * kBK, group_size)) {
+          const int32_t g = scales_cursor.index;
           #pragma unroll
           for (int nb = 0; nb < kNBlks; ++nb) {
             const int32_t gn = n_base + wn * kWN + nb * 8 + group_id;
@@ -704,7 +702,6 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_ma
   const uint16_t* A_u16 = reinterpret_cast<const uint16_t*>(A_ptr);
   const int32_t num_stages = K / kBK;
   const int32_t q_row_stride = N * 2;
-  const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
   auto issue_stage = [&](int32_t stage, int32_t buf) {
@@ -740,7 +737,7 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_ma
     issue_stage(s, s);
   }
 
-  int32_t cached_g = -1;
+  PrefillScaleCursor scales_cursor;
   __half2 sc_reg[kWordsPerWarp * 2];  // Strictly register-resident (0 stack frame!)
   int32_t cur = 0;
   int32_t wr_buf = preload % kStages;
@@ -770,9 +767,8 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
                                static_cast<int64_t>(g) * N * s_elem_bytes;
         pf_load_marlin_scales_warp<kWordsPerWarp>(s_row, scale_dtype, tn_marlin, group_id, word_off, sc_reg);
@@ -968,9 +964,8 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
                                static_cast<int64_t>(g) * N * s_elem_bytes;
         pf_load_marlin_scales_warp<kWordsPerWarp>(s_row, scale_dtype, tn_marlin, group_id, word_off, sc_reg);
@@ -1700,7 +1695,7 @@ __global__ void __launch_bounds__(128, 4) hc_up_mix_reduce_w8_tc_f16_kernel(
     }
 
     __half2 s_reg[2];
-    int32_t cached_g = -1;
+    PrefillScaleCursor scales_cursor;
     if (per_ch) {
       s_reg[0] = __half2half2(pf_load_scale_f16(W_up_scales, n_stream + wn * 16 + group_id, scale_dtype));
       s_reg[1] = __half2half2(pf_load_scale_f16(W_up_scales, n_stream + wn * 16 + 8 + group_id, scale_dtype));
@@ -1726,9 +1721,8 @@ __global__ void __launch_bounds__(128, 4) hc_up_mix_reduce_w8_tc_f16_kernel(
       }
 
       if (!per_ch) {
-        const int32_t g = (stage * kBK) / group_size;
-        if (g != cached_g) {
-          cached_g = g;
+        if (scales_cursor.advance(stage * kBK, group_size)) {
+          const int32_t g = scales_cursor.index;
           s_reg[0] = __half2half2(pf_load_scale_f16(
               W_up_scales, static_cast<int64_t>(n_stream + wn * 16 + group_id) * num_groups + g, scale_dtype));
           s_reg[1] = __half2half2(pf_load_scale_f16(
@@ -1866,7 +1860,6 @@ __global__ void __launch_bounds__(128, 4) hc_up_mix_reduce_w4_tc_f16_kernel(
   const int32_t hc_dim = hc_count * H;
   const int32_t h_tiles = H >> 6;
   const int32_t q_row_stride = hc_dim * 2;
-  const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
   float mix_acc[4][8];
@@ -1911,7 +1904,7 @@ __global__ void __launch_bounds__(128, 4) hc_up_mix_reduce_w4_tc_f16_kernel(
       up_acc[mr][1][0] = 0u; up_acc[mr][1][1] = 0u;
     }
 
-    int32_t cached_g = -1;
+    PrefillScaleCursor scales_cursor;
     __half2 sc_reg[2];
 
     const int32_t preload = min(kStages - 1, num_stages);
@@ -1933,9 +1926,8 @@ __global__ void __launch_bounds__(128, 4) hc_up_mix_reduce_w4_tc_f16_kernel(
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         const uint8_t* s_row = reinterpret_cast<const uint8_t*>(W_up_scales) +
                                static_cast<int64_t>(g) * hc_dim * s_elem_bytes;
         pf_load_marlin_scales_warp<1>(s_row, scale_dtype, tn_s, group_id, wn, sc_reg);

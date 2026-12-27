@@ -10,6 +10,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <numeric>
 #include <shared_mutex>
 #include <unordered_map>
 #include <vector>
@@ -81,6 +82,8 @@ struct LayerHotLru {
   std::vector<int32_t> prev;
   std::vector<int32_t> next;
   std::vector<int32_t> free_slots;
+  // Only the suffix popped from this stack can be out of order after release.
+  size_t untouched_slots = 0;
   int32_t head = -1;  // MRU
   int32_t tail = -1;  // LRU
 
@@ -96,6 +99,7 @@ struct LayerHotLru {
     for (int32_t s = num_hot_slots - 1; s >= 0; --s) {
       free_slots.push_back(s);
     }
+    untouched_slots = free_slots.size();
     head = -1;
     tail = -1;
   }
@@ -109,6 +113,7 @@ struct LayerHotLru {
     for (int32_t s = num_hot_slots - 1; s >= 0; --s) {
       free_slots.push_back(s);
     }
+    untouched_slots = free_slots.size();
     head = -1;
     tail = -1;
   }
@@ -155,6 +160,7 @@ struct LayerHotLru {
     if (!free_slots.empty()) {
       slot = free_slots.back();
       free_slots.pop_back();
+      untouched_slots = std::min(untouched_slots, free_slots.size());
     } else {
       slot = tail;
       unlink(slot);
@@ -177,6 +183,7 @@ struct LayerHotLru {
     }
     auto it = std::find(free_slots.begin(), free_slots.end(), slot);
     if (it != free_slots.end()) {
+      untouched_slots = std::min(untouched_slots, static_cast<size_t>(it - free_slots.begin()));
       free_slots.erase(it);
     } else if (slot_to_block[static_cast<size_t>(slot)] >= 0) {
       unlink(slot);
@@ -1545,8 +1552,32 @@ void kv_tier_release_phys_blocks(KvTierManager& mgr,
     layer.lru.release_block(pid);
   }
   if (layer.lru.is_empty()) {
+    // Popping a stack populated in logical order would assign reversed GPU
+    // slots to the next prompt. That turns each contiguous KV copy into
+    // thousands of tiny DMA submissions. Reorder only when no live slot
+    // references this layer and leave the unused part of the pool untouched.
+    auto& lru = layer.lru;
+    std::iota(lru.free_slots.rbegin(), lru.free_slots.rend() - lru.untouched_slots, 0);
+    lru.untouched_slots = lru.free_slots.size();
     layer.evictions_this_seq.store(0, std::memory_order_relaxed);
   }
+}
+
+Status kv_tier_get_hot_slots(const KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx,
+                             const int32_t* phys, int32_t count, int32_t* slots) {
+  KvTierState* s = lookup_state(mgr);
+  if (!s || gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 ||
+      qsa_layer_idx >= s->num_qsa_layers || !phys || !slots || count < 0) {
+    return Status::error("Invalid KV hot slot query");
+  }
+  std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+  const auto* mapping = s->is_tiered ? s->layers[gpu_id][qsa_layer_idx]->lru.block_to_slot.data()
+                                     : nullptr;
+  for (int32_t i = 0; i < count; ++i) {
+    if (phys[i] < 0 || phys[i] >= s->max_blocks) return Status::error("Invalid KV block ID");
+    slots[i] = s->is_tiered ? mapping[phys[i]] : phys[i];
+  }
+  return Status::ok();
 }
 
 int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,

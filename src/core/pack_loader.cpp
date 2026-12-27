@@ -1,6 +1,8 @@
 #include "ait/pack_format.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
@@ -82,21 +84,41 @@ std::string join_path(const std::string& dir, const std::string& file) {
 
 }  // namespace
 
-// CRC64-ECMA (polynomial 0x42F0E1EBA9EA3693)
+// Non-reflected CRC64-ECMA, initial value 0. Slicing by 8 keeps the file
+// format unchanged while avoiding 64 serial feedback steps per 8 bytes of KV.
 uint64_t compute_crc64(const void* data, size_t len) {
-  constexpr uint64_t kPoly = 0x42F0E1EBA9EA3693ULL;
-  const auto* bytes = static_cast<const uint8_t*>(data);
-  uint64_t crc = 0;
-  for (size_t i = 0; i < len; ++i) {
-    crc ^= static_cast<uint64_t>(bytes[i]) << 56;
-    for (int bit = 0; bit < 8; ++bit) {
-      if (crc & (1ULL << 63)) {
-        crc = (crc << 1) ^ kPoly;
-      } else {
-        crc <<= 1;
+  static constexpr auto table = [] {
+    std::array<std::array<uint64_t, 256>, 8> t{};
+    for (size_t i = 0; i < 256; ++i) {
+      uint64_t v = static_cast<uint64_t>(i) << 56;
+      for (int bit = 0; bit < 8; ++bit) {
+        v = (v << 1) ^ ((v >> 63) ? 0x42F0E1EBA9EA3693ULL : 0ULL);
+      }
+      t[0][i] = v;
+    }
+    for (size_t n = 1; n < t.size(); ++n) {
+      for (size_t i = 0; i < 256; ++i) {
+        const uint64_t v = t[n - 1][i];
+        t[n][i] = (v << 8) ^ t[0][v >> 56];
       }
     }
+    return t;
+  }();
+  const auto* bytes = static_cast<const uint8_t*>(data);
+  uint64_t crc = 0;
+  while (len >= 8) {
+    uint64_t word;
+    std::memcpy(&word, bytes, sizeof(word));
+    if constexpr (std::endian::native == std::endian::little) word = __builtin_bswap64(word);
+    const uint64_t x = crc ^ word;
+    crc = table[7][x >> 56] ^ table[6][(x >> 48) & 255] ^
+          table[5][(x >> 40) & 255] ^ table[4][(x >> 32) & 255] ^
+          table[3][(x >> 24) & 255] ^ table[2][(x >> 16) & 255] ^
+          table[1][(x >> 8) & 255] ^ table[0][x & 255];
+    bytes += 8;
+    len -= 8;
   }
+  for (size_t i = 0; i < len; ++i) crc = (crc << 8) ^ table[0][(crc >> 56) ^ bytes[i]];
   return crc;
 }
 

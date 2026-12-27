@@ -154,6 +154,10 @@ void kv_tier_release_phys_blocks(KvTierManager& mgr,
                                  const int32_t* idx_phys_blks,
                                  int32_t num_blocks);
 
+// Resolve all physical IDs in a snapshot under one layer lock.
+Status kv_tier_get_hot_slots(const KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx,
+                             const int32_t* phys, int32_t count, int32_t* slots);
+
 // Query current GPU hot slot for a given `idx_phys_blk` (-1 if cold / not resident).
 int32_t kv_tier_get_hot_slot(const KvTierManager& mgr,
                              int32_t gpu_id,

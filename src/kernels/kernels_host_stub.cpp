@@ -87,7 +87,8 @@ Status apply_sampling_penalties(TensorView&, const int32_t*, const int32_t*, int
   return Status::error("CUDA disabled");
 }
 Status apply_sampling_penalties_device_ctrl(TensorView&, const int32_t*, const int32_t*,
-                                            const DevicePenaltyCtrl*, int32_t, void*) {
+                                            const DevicePenaltyCtrl*, int32_t, void*,
+                                            const int32_t*, int32_t) {
   return Status::error("CUDA disabled");
 }
 Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*) {

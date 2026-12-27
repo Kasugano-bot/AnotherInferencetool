@@ -151,6 +151,8 @@ struct BenchmarkResult {
   double progress_pct = 0.0;
   uint32_t prompt_len = 0;
   uint32_t gen_len = 0;
+  uint32_t prefix_cache_hit_tokens = 0;
+  uint32_t mtp_steps = 0;
   double ttft_ms = 0.0;
   double prefill_tps = 0.0;
   double decode_tps = 0.0;

@@ -75,6 +75,10 @@ uint32_t MtpScheduler::choose_adaptive_solo_k(uint32_t base_k,
                                               bool allow_boost_k5) {
   if (base_k == 0U) return 0U;
   uint32_t k = std::min<uint32_t>(base_k, 4U);
+  // On two 3060s the extra draft passes cost more than the accepted tokens
+  // for ordinary greedy text. Start at two and expand on predictable spans.
+  // Keep stochastic scheduling stable because changing K consumes different RNG draws.
+  if (!allow_boost_k5 && ema_acc < 0.87) return std::min(k, 2U);
   if (allow_boost_k5 && base_k >= 4U && decode_steps >= 6U && ema_acc >= 0.78) {
     return 5U;
   }

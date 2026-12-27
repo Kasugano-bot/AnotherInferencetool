@@ -581,6 +581,59 @@ void test_hc4_prefill(DevBuf<uint8_t>& ws, CudaStream& strm) {
   }
 }
 
+void test_router_prefill(CudaStream& strm) {
+  std::printf("\n=== MoE Router Prefill ===\n");
+  constexpr int T = 2048, H = 2048, E = 256, K = 8;
+  DevBuf<uint16_t> x(T * H), w(E * H);
+  auto rows = to_bf16_vec(rand_vec(T * H, 511, 0.3f));
+  // The last row of a partial CTA has all logits tied.
+  std::fill(rows.begin() + 512 * H, rows.begin() + 513 * H, 0);
+  x.copy_from(rows);
+  w.copy_from(to_bf16_vec(rand_vec(E * H, 512, 0.05f)));
+  DevBuf<int32_t> ids(T * K), ref_ids(T * K);
+  DevBuf<float> weights(T * K), ref_weights(T * K);
+  ids.copy_from_zero();
+  ref_ids.copy_from_zero();
+  weights.copy_from_zero();
+  ref_weights.copy_from_zero();
+  auto vw = TensorView::make_contiguous(w.ptr, {E, H}, DType::BF16);
+  auto run = [&](int start, int count, bool normalize, bool reference) {
+    auto vx = TensorView::make_contiguous(x.ptr + start * H, {count, H}, DType::BF16);
+    auto vi = TensorView::make_contiguous((reference ? ref_ids.ptr : ids.ptr) + start * K,
+                                          {count, K}, DType::INT32);
+    auto vp = TensorView::make_contiguous((reference ? ref_weights.ptr : weights.ptr) + start * K,
+                                          {count, K}, DType::FP32);
+    CHECK_OK(kernels::ops::moe_router_topk_bf16(vx, vw, vi, vp, K, normalize, strm.native_handle()));
+  };
+  for (bool normalize : {false, true}) {
+    // Each 64..65-row slice uses the original one-token-per-CTA prefill kernel.
+    constexpr int n = 513;
+    for (int start = 0; start < 512; start += 64) run(start, start == 448 ? 65 : 64, normalize, true);
+    run(0, n, normalize, false);
+    CHECK_OK(strm.synchronize());
+    const auto got_ids = ids.copy_to(), expected_ids = ref_ids.copy_to();
+    const auto got = weights.copy_to(), expected = ref_weights.copy_to();
+    if (std::memcmp(got_ids.data(), expected_ids.data(), n * K * sizeof(int32_t)) ||
+        std::memcmp(got.data(), expected.data(), n * K * sizeof(float))) {
+      std::fprintf(stderr, "[FAIL] Prefill router ID or weight mismatch (norm=%d)\n", int(normalize));
+      std::exit(1);
+    }
+    std::printf("  [DET]    MoE router prefill T=513, norm=%d bit-exact PASS\n", int(normalize));
+  }
+  for (int count : {128, 512, T}) {
+    CudaEvent e0, e1;
+    CHECK_OK(e0.create(0));
+    CHECK_OK(e1.create(0));
+    for (int i = 0; i < 3; ++i) run(0, count, true, false);
+    CHECK_OK(e0.record(strm));
+    for (int i = 0; i < 20; ++i) run(0, count, true, false);
+    CHECK_OK(e1.record(strm));
+    CHECK_OK(e1.synchronize());
+    std::printf("  [BENCH]  MoE router prefill T=%d: %.3f ms/layer\n",
+                count, CudaEvent::elapsed_ms(e0, e1) / 20.0);
+  }
+}
+
 // 3. Marlin MoE Prefill Grouped BM=64 Parity + Bit-Exact Determinism + Speed
 void test_moe_prefill_bm64(DevBuf<uint8_t>& ws, CudaStream& strm) {
   std::printf("\n=== 3. Marlin MoE Prefill Grouped BM=64 ===\n");
@@ -1221,14 +1274,20 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
   std::printf("=== AIT Prefill-Turbo Kernel Parity & Perf Suite ===\n");
   CudaStream strm;
   CHECK_OK(strm.create(0));
+  if (argc == 2 && std::strcmp(argv[1], "--router-only") == 0) {
+    test_router_prefill(strm);
+    return 0;
+  }
+  if (argc != 1) return 2;
   DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
 
   test_prefill_tc_linear(ws, strm);
   test_hc4_prefill(ws, strm);
+  test_router_prefill(strm);
   test_moe_prefill_bm64(ws, strm);
   test_deltanet_prefill_scan(ws, strm);
   test_fp8_prefill_allreduce();

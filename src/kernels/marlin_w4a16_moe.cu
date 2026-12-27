@@ -1,6 +1,7 @@
 #include "ait/kernels.h"
 #include "ait/pack_format.h"
 #include "cuda_helpers.cuh"
+#include "prefill_tc_gemm.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -2691,18 +2692,11 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t group_id = lane >> 2;
   const int32_t t = lane & 3;
 
-  __shared__ int32_t s_tok[kBM];
-  if (threadIdx.x < kBM) {
-    s_tok[threadIdx.x] = (threadIdx.x < row_count) ? sorted_tok_id[row_start + threadIdx.x] : -1;
-  }
-  __syncthreads();
-
   const int32_t N_gu = 2 * I;
   const int32_t num_k_tiles = H >> 4;
   const int32_t num_k_stages = H >> 5;
   const int32_t q_row_stride = N_gu * 2;
   const int32_t num_groups = H / group_size;
-  const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
   const uint32_t* q_base = gate_up_qweight + static_cast<int64_t>(local_e) * num_k_tiles * q_row_stride;
@@ -2714,6 +2708,18 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   __shared__ __align__(16) uint32_t sBg[kStages][2][128];
   __shared__ __align__(16) uint32_t sBu[kStages][2][128];
 
+  // Each lane fetches the same two routed rows for all 64 stages (H=2048).
+  // Resolve them once. A partial tile must never read beyond sorted_tok_id.
+  const uint16_t* hidden_rows[kAIters];
+  int32_t src_bytes[kAIters];
+  #pragma unroll
+  for (int iter = 0; iter < kAIters; ++iter) {
+    const int32_t r = (threadIdx.x >> 2) + iter * 32;
+    const int32_t tok = r < row_count ? sorted_tok_id[row_start + r] : 0;
+    hidden_rows[iter] = hidden_u16 + static_cast<int64_t>(tok) * H + (t << 3);
+    src_bytes[iter] = r < row_count ? 16 : 0;
+  }
+
   auto issue_stage = [&](int32_t stage, int32_t buf) {
     const int32_t k0 = stage * kBK;
     #pragma unroll
@@ -2722,11 +2728,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
       const int32_t r = idx >> 2;
       const int32_t c8 = idx & 3;
       const int32_t sc8 = moe_swz_c8_bk32(r, c8);
-      const int32_t tok = s_tok[r];
-      const bool valid = (tok >= 0);
-      const void* gptr = valid ? static_cast<const void*>(hidden_u16 + static_cast<int64_t>(tok) * H + k0 + (c8 << 3))
-                               : static_cast<const void*>(hidden_u16);
-      cp_async_cg_16(&sA[buf][r][sc8 << 3], gptr, valid ? 16 : 0);
+      cp_async_cg_16(&sA[buf][r][sc8 << 3], hidden_rows[iter] + k0, src_bytes[iter]);
     }
     const int32_t is_up = threadIdx.x >> 6;
     const int32_t sub = threadIdx.x & 63;
@@ -2743,7 +2745,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t preload = min(kStages - 1, num_k_stages);
   for (int32_t s = 0; s < preload; ++s) issue_stage(s, s);
 
-  int32_t cached_g = -1;
+  internal::PrefillScaleCursor scales_cursor;
   __half2 sg_reg[2];
   __half2 su_reg[2];
   int32_t cur = 0;
@@ -2774,9 +2776,8 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         const uint8_t* s_row = s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes;
         moe_load_marlin_scales_warp<1>(s_row, scale_dtype, tn_g, group_id, wn, sg_reg);
         moe_load_marlin_scales_warp<1>(s_row, scale_dtype, tn_u, group_id, wn, su_reg);
@@ -2878,9 +2879,8 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         const uint8_t* s_row = s_base + static_cast<int64_t>(g) * N_gu * s_elem_bytes;
         moe_load_marlin_scales_warp<1>(s_row, scale_dtype, tn_g, group_id, wn, sg_reg);
         moe_load_marlin_scales_warp<1>(s_row, scale_dtype, tn_u, group_id, wn, su_reg);
@@ -2999,7 +2999,6 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t num_k_stages = I >> 5;
   const int32_t q_row_stride = H * 2;
   const int32_t num_groups = I / group_size;
-  const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
   const uint32_t* q_base = down_qweight + static_cast<int64_t>(local_e) * num_k_tiles * q_row_stride;
@@ -3036,7 +3035,7 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
   const int32_t preload = min(kStages - 1, num_k_stages);
   for (int32_t s = 0; s < preload; ++s) issue_stage(s, s);
 
-  int32_t cached_g = -1;
+  internal::PrefillScaleCursor scales_cursor;
   __half2 sc_reg[kNBlks];
   int32_t cur = 0;
   int32_t wr_buf = preload % kStages;
@@ -3065,9 +3064,8 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         moe_load_marlin_scales_warp<kWordsPerWarp>(
             s_base + static_cast<int64_t>(g) * H * s_elem_bytes,
             scale_dtype, tn_global, group_id, word_off, sc_reg);
@@ -3164,9 +3162,8 @@ __global__ void __launch_bounds__(128, (kBM == 128) ? 3 : (kFp16Acc ? 5 : 4)) ma
         wr_buf = (wr_buf + 1 == kStages) ? 0 : (wr_buf + 1);
       }
 
-      const int32_t g = (stage * 2) / k_tiles_per_group;
-      if (g != cached_g) {
-        cached_g = g;
+      if (scales_cursor.advance(stage * kBK, group_size)) {
+        const int32_t g = scales_cursor.index;
         moe_load_marlin_scales_warp<kWordsPerWarp>(
             s_base + static_cast<int64_t>(g) * H * s_elem_bytes,
             scale_dtype, tn_global, group_id, word_off, sc_reg);

@@ -8,6 +8,12 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 ## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
+The [2026-12-27 A/B report](docs/benchmarks/dual-3060/README.md) compares
+single-request decode, cold prefill and prefix-hit latency against `86810f6`
+with `--max-batch-size 16 --mtp-steps 4`. It includes raw measurements and
+instructions for checking message parity. The historical tables below use
+different server settings.
+
 All measurements below were captured live against the real **105.84 GiB `Qwen/Qwen4-35B-A3B`** BF16 checkpoint packed into `/data/models/Qwen4-35B-A3B-q4pack` with **0 expert offloading, 0 routing skips, full 40L Decode/MTP CUDA Graphs ON, and deterministic Split-K MoE reduction**.
 
 ### Decode Throughput & Numerical Parity (`B=1` Single-Chat, `--max-batch-size 4`)

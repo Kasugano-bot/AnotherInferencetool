@@ -672,6 +672,22 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
                                           size_t deltanet_bytes,
                                           void* qsa_kv_buf,
                                           size_t qsa_kv_bytes) {
+  RadixSnapshot snap;
+  Status st = acquire_snapshot(snapshot_id, deltanet_states_buf ? deltanet_bytes : 0,
+                               qsa_kv_buf ? qsa_kv_bytes : 0, snap);
+  if (!st) return st;
+  if (!snap.deltanet->empty()) {
+    std::memcpy(deltanet_states_buf, snap.deltanet->data(), snap.deltanet->size());
+  }
+  if (!snap.qsa_kv->empty()) {
+    std::memcpy(qsa_kv_buf, snap.qsa_kv->data(), snap.qsa_kv->size());
+  }
+  return Status::ok();
+}
+
+Status RadixPrefixCache::acquire_snapshot(uint64_t snapshot_id, size_t deltanet_bytes,
+                                          size_t qsa_kv_bytes, RadixSnapshot& out) {
+  out = {};
   if (!impl_ || snapshot_id == 0) {
     return Status::error("RadixPrefixCache::restore_snapshot invalid snapshot_id");
   }
@@ -688,10 +704,6 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
       return Status::error("Snapshot not found: " + std::to_string(snapshot_id));
     }
     auto& e = *it->second;
-    if ((e.deltanet_bytes > 0 && !deltanet_states_buf) ||
-        (e.qsa_kv_bytes > 0 && !qsa_kv_buf)) {
-      return Status::error("Null destination buffer for non-empty radix snapshot restore");
-    }
     if (deltanet_bytes < e.deltanet_bytes || qsa_kv_bytes < e.qsa_kv_bytes) {
       return Status::error("Destination buffer too small for radix snapshot restore");
     }
@@ -700,12 +712,7 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
           (e.qsa_kv_bytes > 0 && (!e.qsa_kv_ram || e.qsa_kv_ram->size() != e.qsa_kv_bytes))) {
         return Status::error("Corrupt L1 radix snapshot payload size mismatch");
       }
-      if (e.deltanet_bytes > 0) {
-        std::memcpy(deltanet_states_buf, e.deltanet_ram->data(), static_cast<size_t>(e.deltanet_bytes));
-      }
-      if (e.qsa_kv_bytes > 0) {
-        std::memcpy(qsa_kv_buf, e.qsa_kv_ram->data(), static_cast<size_t>(e.qsa_kv_bytes));
-      }
+      out = {e.deltanet_ram, e.qsa_kv_ram};
       impl_->l1_lru.splice(impl_->l1_lru.begin(), impl_->l1_lru, e.l1_lru_it);
       if (e.on_nvme) {
         impl_->l2_lru.splice(impl_->l2_lru.begin(), impl_->l2_lru, e.l2_lru_it);
@@ -769,6 +776,10 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
     return Status::error("Radix snapshot NVMe file truncated relative to header byte sizes");
   }
 
+  auto dn_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_dn));
+  auto qsa_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_qsa));
+  auto* deltanet_states_buf = dn_copy->data();
+  auto* qsa_kv_buf = qsa_copy->data();
   st = impl_->read_aligned_section(fd, hdr.deltanet_offset, deltanet_states_buf,
                                    static_cast<size_t>(expected_dn));
   if (st) {
@@ -793,18 +804,7 @@ Status RadixPrefixCache::restore_snapshot(uint64_t snapshot_id,
 
   // Refresh L2 LRU on NVMe hit and promote back into Tier-1 L1 RAM cache if budget allows.
   {
-    std::shared_ptr<std::vector<uint8_t>> dn_copy;
-    std::shared_ptr<std::vector<uint8_t>> qsa_copy;
-    if ((expected_dn + expected_qsa) <= impl_->l1_max_bytes) {
-      dn_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_dn));
-      if (expected_dn > 0 && deltanet_states_buf) {
-        std::memcpy(dn_copy->data(), deltanet_states_buf, static_cast<size_t>(expected_dn));
-      }
-      qsa_copy = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(expected_qsa));
-      if (expected_qsa > 0 && qsa_kv_buf) {
-        std::memcpy(qsa_copy->data(), qsa_kv_buf, static_cast<size_t>(expected_qsa));
-      }
-    }
+    out = {dn_copy, qsa_copy};
     std::lock_guard<std::mutex> lock(impl_->mu);
     auto it = impl_->snapshots.find(snapshot_id);
     if (it != impl_->snapshots.end()) {
@@ -835,17 +835,22 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids,
   if (!impl_) return Status::error("RadixPrefixCache not initialized");
   if (!token_ids || len <= 0) return Status::ok();
 
-  // Single copy outside mutex + zero synchronous CRC64 on the GPU scheduler thread!
-  // Both L1 RAM and async L2 NVMe flush worker share the exact same immutable shared_ptr buffers,
-  // and CRC64 is computed lazily on the background flusher thread before writing to NVMe.
-  auto dn_buf = std::make_shared<std::vector<uint8_t>>(deltanet_bytes);
-  if (deltanet_bytes > 0 && deltanet_states_buf) {
-    std::memcpy(dn_buf->data(), deltanet_states_buf, deltanet_bytes);
-  }
-  auto qsa_buf = std::make_shared<std::vector<uint8_t>>(qsa_kv_bytes);
-  if (qsa_kv_bytes > 0 && qsa_kv_buf) {
-    std::memcpy(qsa_buf->data(), qsa_kv_buf, qsa_kv_bytes);
-  }
+  std::vector<uint8_t> dn(deltanet_bytes), qsa(qsa_kv_bytes);
+  if (deltanet_bytes && deltanet_states_buf) std::memcpy(dn.data(), deltanet_states_buf, deltanet_bytes);
+  if (qsa_kv_bytes && qsa_kv_buf) std::memcpy(qsa.data(), qsa_kv_buf, qsa_kv_bytes);
+  return insert_snapshot(token_ids, len, std::move(dn), std::move(qsa));
+}
+
+Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
+                                         std::vector<uint8_t>&& deltanet,
+                                         std::vector<uint8_t>&& qsa_kv) {
+  if (!impl_) return Status::error("RadixPrefixCache not initialized");
+  if (!token_ids || len <= 0) return Status::ok();
+
+  const size_t deltanet_bytes = deltanet.size();
+  const size_t qsa_kv_bytes = qsa_kv.size();
+  auto dn_buf = std::make_shared<std::vector<uint8_t>>(std::move(deltanet));
+  auto qsa_buf = std::make_shared<std::vector<uint8_t>>(std::move(qsa_kv));
   std::vector<int32_t> tok_vec(token_ids, token_ids + len);
 
   Impl::FlushTask task;

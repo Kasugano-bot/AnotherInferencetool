@@ -25,6 +25,23 @@ namespace {
     }                                                                                         \
   } while (0)
 
+void test_crc64_ecma() {
+  CHECK(ait::compute_crc64(nullptr, 0) == 0);
+  CHECK(ait::compute_crc64("123456789", 9) == 0x6C40DF5F0B497347ULL);
+  std::vector<uint8_t> buf(4104);
+  for (size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<uint8_t>(i * 71 + i / 13);
+  for (size_t offset = 0; offset < 8; ++offset) {
+    uint64_t reference = 0;
+    for (size_t i = 0; i < 4097; ++i) {
+      reference ^= static_cast<uint64_t>(buf[offset + i]) << 56;
+      for (int j = 0; j < 8; ++j) {
+        reference = (reference << 1) ^ ((reference >> 63) ? 0x42F0E1EBA9EA3693ULL : 0ULL);
+      }
+      if (i < 64 || i >= 4087) CHECK(ait::compute_crc64(buf.data() + offset, i + 1) == reference);
+    }
+  }
+}
+
 void test_json_roundtrip() {
   const std::string sample = R"({
     "name": "Qwen4-35B-A3B",
@@ -331,7 +348,9 @@ void test_pack_format_and_safetensors_and_uring() {
   const auto* w = st_reader.find("w");
   CHECK(w != nullptr && w->dtype == ait::DType::FP32 && w->nbytes == 16);
   auto wview = st_reader.tensor_view(*w);
-  CHECK(std::abs(wview.as<float>()[1] - (-2.25f)) < 1e-6f);
+  // The variable-length JSON header can leave the mapped payload unaligned.
+  CHECK(!wview.empty() && wview.nbytes() == sizeof(fvals));
+  CHECK(std::memcmp(wview.data, fvals, sizeof(fvals)) == 0);
   st_reader.close();
 
   std::system(("rm -rf " + dir).c_str());
@@ -446,6 +465,7 @@ void test_telemetry_json_schema() {
 }  // namespace
 
 int main() {
+  test_crc64_ecma();
   test_json_roundtrip();
   test_json_utf8_sanitization();
   test_config_cli_and_vram_budget();

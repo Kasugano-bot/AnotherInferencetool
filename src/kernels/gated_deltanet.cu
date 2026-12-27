@@ -21,6 +21,7 @@ namespace {
 // 1. Causal Depthwise Conv1D (k=4) + SiLU + In-Place conv_state Update
 //    Works for both Decode (num_steps = 1..5) and Prefill (seq_len up to 2048+).
 // ===========================================================================
+template <int kKernelSize>
 __global__ void deltanet_causal_conv1d_silu_kernel(
     const __nv_bfloat16* __restrict__ qkv_in,       // [B, T, C]
     const __nv_bfloat16* __restrict__ conv_weight,  // [C, K]
@@ -29,7 +30,8 @@ __global__ void deltanet_causal_conv1d_silu_kernel(
     int32_t batch_size,
     int32_t seq_len,
     int32_t channels,
-    int32_t kernel_size) {
+    int32_t runtime_kernel_size) {
+  const int32_t kernel_size = kKernelSize ? kKernelSize : runtime_kernel_size;
   const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   const int64_t total_bc = static_cast<int64_t>(batch_size) * channels;
   if (idx >= total_bc) return;
@@ -50,27 +52,23 @@ __global__ void deltanet_causal_conv1d_silu_kernel(
   }
 
   const int64_t b_base = static_cast<int64_t>(b) * seq_len * channels;
-  auto read_u = [&](int32_t t_rel) -> float {
-    if (t_rel < 0) {
-      int32_t si = state_len + t_rel;
-      return (si >= 0 && si < state_len) ? s_old[si] : 0.0f;
-    }
-    return bf16_to_f32(qkv_in[b_base + static_cast<int64_t>(t_rel) * channels + c]);
-  };
-
+  // The K=4 instantiation keeps the three previous samples in registers.
+  // In MTP each projected token is loaded once, including the final tail.
   for (int32_t t = 0; t < seq_len; ++t) {
+    const int64_t offset = b_base + static_cast<int64_t>(t) * channels + c;
+    const float x = bf16_to_f32(qkv_in[offset]);
     float acc = 0.0f;
-    for (int k = 0; k < kernel_size; ++k) {
-      acc += read_u(t - (kernel_size - 1 - k)) * w[k];
-    }
+    for (int k = 0; k < state_len; ++k) acc += s_old[k] * w[k];
+    acc += x * w[state_len];
     // Match HF causal_conv1d_fn: conv output in BF16, then SiLU -> BF16
     float conv_bf16 = bf16_to_f32(f32_to_bf16(acc));
-    qkv_out[b_base + static_cast<int64_t>(t) * channels + c] = f32_to_bf16(silu_f32(conv_bf16));
+    qkv_out[offset] = f32_to_bf16(silu_f32(conv_bf16));
+    for (int k = 1; k < state_len; ++k) s_old[k - 1] = s_old[k];
+    if (state_len > 0) s_old[state_len - 1] = x;
   }
 
   for (int i = 0; i < state_len; ++i) {
-    int32_t src_t = seq_len - state_len + i;
-    st_ptr[i] = f32_to_bf16(read_u(src_t));
+    st_ptr[i] = f32_to_bf16(s_old[i]);
   }
 }
 
@@ -146,7 +144,10 @@ __global__ void deltanet_update_conv_state_tail_kernel(
   const int64_t b_base = static_cast<int64_t>(b) * seq_len * channels;
   for (int i = 0; i < state_len; ++i) {
     const int32_t src_t = seq_len - state_len + i;
-    st_ptr[i] = qkv_in[b_base + static_cast<int64_t>(src_t) * channels + c];
+    // A short final pass may still need history from the previous pass.
+    // The source is always ahead of i when shifting in place.
+    st_ptr[i] = src_t < 0 ? st_ptr[state_len + src_t]
+                          : qkv_in[b_base + static_cast<int64_t>(src_t) * channels + c];
   }
 }
 
@@ -208,7 +209,11 @@ __global__ void deltanet_decode_recurrent_kernel(
 
   __shared__ float s_q[kKeyDim];
   __shared__ float s_k[kKeyDim];
-  __shared__ float s_red[4][kValTile];
+  __shared__ float2 s_norm[4];
+  // All four warps read the KV partials. Keep output partials separate so
+  // a faster warp cannot overwrite a value before a sibling has read it.
+  __shared__ float s_kv[4][kValTile];
+  __shared__ float s_out[4][kValTile];
 
   for (int32_t t = 0; t < num_steps; ++t) {
     const int64_t tok_off = (static_cast<int64_t>(b) * num_steps + t) * conv_dim;
@@ -219,8 +224,14 @@ __global__ void deltanet_decode_recurrent_kernel(
     // 1. Load Q & K into SMEM + exact FP32 L2-norm + Q /= sqrt(128)
     float qv = bf16_to_f32(q_ptr[threadIdx.x]);
     float kv = bf16_to_f32(k_ptr[threadIdx.x]);
-    float q_sq = block_reduce_sum<128>(qv * qv);
-    float k_sq = block_reduce_sum<128>(kv * kv);
+    // Publish both sets of warp sums together. Match the original XOR
+    // reduction tree for lanes 0..3 of warp 0, including its FP32 order.
+    const float q_warp = warp_reduce_sum(qv * qv);
+    const float k_warp = warp_reduce_sum(kv * kv);
+    if (lane == 0) s_norm[wid] = make_float2(q_warp, k_warp);
+    __syncthreads();
+    const float q_sq = (s_norm[0].x + s_norm[2].x) + (s_norm[1].x + s_norm[3].x);
+    const float k_sq = (s_norm[0].y + s_norm[2].y) + (s_norm[1].y + s_norm[3].y);
     s_q[threadIdx.x] = qv * rsqrtf(q_sq + 1e-6f) * q_scale;
     s_k[threadIdx.x] = kv * rsqrtf(k_sq + 1e-6f);
     __syncthreads();
@@ -239,10 +250,10 @@ __global__ void deltanet_decode_recurrent_kernel(
       s_reg[r] *= decay;
       p_kv += s_reg[r] * s_k[kd_base + r];
     }
-    s_red[wid][lane] = p_kv;
+    s_kv[wid][lane] = p_kv;
     __syncthreads();
 
-    float kv_mem = s_red[0][lane] + s_red[1][lane] + s_red[2][lane] + s_red[3][lane];
+    float kv_mem = s_kv[0][lane] + s_kv[1][lane] + s_kv[2][lane] + s_kv[3][lane];
     float v_val = (vd < val_dim) ? bf16_to_f32(v_ptr[vd]) : 0.0f;
     float delta = (v_val - kv_mem) * beta;
 
@@ -253,15 +264,15 @@ __global__ void deltanet_decode_recurrent_kernel(
       s_reg[r] += s_k[kd_base + r] * delta;
       p_o += s_reg[r] * s_q[kd_base + r];
     }
-    s_red[wid][lane] = p_o;
+    s_out[wid][lane] = p_o;
     __syncthreads();
 
     if (wid == 0 && vd < val_dim) {
-      float o_val = s_red[0][lane] + s_red[1][lane] + s_red[2][lane] + s_red[3][lane];
+      float o_val = s_out[0][lane] + s_out[1][lane] + s_out[2][lane] + s_out[3][lane];
       int64_t out_off = ((static_cast<int64_t>(b) * num_steps + t) * num_v_heads + hv) * val_dim + vd;
       core_out[out_off] = f32_to_bf16(o_val);
     }
-    __syncthreads();
+    // The next iteration synchronizes on s_norm before reusing s_out.
   }
 
   // Write updated state S back to HBM ONCE
@@ -1558,7 +1569,8 @@ __global__ void deltanet_decode_batched_fused_kernel(
   __shared__ float s_q[kDim];
   __shared__ float s_k[kDim];
   __shared__ float s_v[kDim];
-  __shared__ float s_red[4][kDim];
+  __shared__ float s_kv[4][kDim];
+  __shared__ float s_out[4][kDim];
   __shared__ float s_q_wsum[4];
   __shared__ float s_k_wsum[4];
   __shared__ int32_t s_is_last;
@@ -1660,10 +1672,10 @@ __global__ void deltanet_decode_batched_fused_kernel(
     s_reg[r] = sv;
     p_kv += sv * s_k[kd_base + r];
   }
-  s_red[grp][d] = p_kv;
+  s_kv[grp][d] = p_kv;
   __syncthreads();
 
-  const float kv_mem = s_red[0][d] + s_red[1][d] + s_red[2][d] + s_red[3][d];
+  const float kv_mem = s_kv[0][d] + s_kv[1][d] + s_kv[2][d] + s_kv[3][d];
   const float delta = (s_v[d] - kv_mem) * beta;
 
   float p_o = 0.0f;
@@ -1673,13 +1685,13 @@ __global__ void deltanet_decode_batched_fused_kernel(
     s_head[(kd_base + r) * kDim + d] = sv;
     p_o += sv * s_q[kd_base + r];
   }
-  s_red[grp][d] = p_o;
+  s_out[grp][d] = p_o;
   __syncthreads();
 
   // Step 4: Fused Standard-w Sigmoid-Gated RMSNorm (NO +1.0!) -> out_bf16[b, hv, 0..127]
   float o_bf16 = 0.0f;
   if (grp == 0) {
-    const float o_f32 = s_red[0][d] + s_red[1][d] + s_red[2][d] + s_red[3][d];
+    const float o_f32 = s_out[0][d] + s_out[1][d] + s_out[2][d] + s_out[3][d];
     o_bf16 = bf16_to_f32(f32_to_bf16(o_f32));
     float wsq = warp_reduce_sum(o_bf16 * o_bf16);
     if (lane == 0) s_q_wsum[wid] = wsq;
@@ -1726,6 +1738,9 @@ Status deltanet_decode_step(const TensorView& qkv_proj,
   if (params.key_head_dim != 128) {
     return Status::error("deltanet::deltanet_decode_step: expected key_head_dim == 128");
   }
+  if (params.conv_kernel_size < 1 || params.conv_kernel_size > 8) {
+    return Status::error("deltanet::deltanet_decode_step: unsupported conv_kernel_size");
+  }
   const int32_t batch = static_cast<int32_t>(state.ssm_state.shape[0]);
   const int32_t conv_dim = (2 * params.num_k_heads_local + params.num_v_heads_local) * params.key_head_dim;
   const int32_t num_steps = static_cast<int32_t>(qkv_proj.numel() / (static_cast<int64_t>(batch) * conv_dim));
@@ -1762,10 +1777,14 @@ Status deltanet_decode_step(const TensorView& qkv_proj,
   // 1. Causal Conv1D (k=4) + SiLU + update conv_state in-place
   {
     int64_t total_bc = static_cast<int64_t>(batch) * conv_dim;
-    deltanet_causal_conv1d_silu_kernel<<<static_cast<int>((total_bc + 255) / 256), 256, 0, stream>>>(
-        qkv_proj.as<__nv_bfloat16>(), conv_weight.as<__nv_bfloat16>(),
-        state.conv_state.as<__nv_bfloat16>(), qkv_conv_ptr,
-        batch, num_steps, conv_dim, params.conv_kernel_size);
+    auto launch = [&]<int K>() {
+      deltanet_causal_conv1d_silu_kernel<K><<<static_cast<int>((total_bc + 255) / 256), 256, 0, stream>>>(
+          qkv_proj.as<__nv_bfloat16>(), conv_weight.as<__nv_bfloat16>(),
+          state.conv_state.as<__nv_bfloat16>(), qkv_conv_ptr,
+          batch, num_steps, conv_dim, params.conv_kernel_size);
+    };
+    if (params.conv_kernel_size == 4) launch.template operator()<4>();
+    else launch.template operator()<0>();
     auto st = cuda_status(cudaGetLastError(), "deltanet_causal_conv1d_silu_kernel");
     if (!st) return st;
   }
@@ -1809,6 +1828,9 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
       norm_weight.empty() || state.ssm_state.empty() || state.conv_state.empty() ||
       out_bf16.empty()) {
     return Status::error("deltanet::deltanet_prefill_chunkwise: empty tensor");
+  }
+  if (params.conv_kernel_size < 1 || params.conv_kernel_size > 8) {
+    return Status::error("deltanet::deltanet_prefill_chunkwise: unsupported conv_kernel_size");
   }
   const int32_t batch = static_cast<int32_t>(state.ssm_state.shape[0]);
   const int32_t Hk = params.num_k_heads_local;
@@ -1890,10 +1912,12 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
     const int32_t L_pad = NC * kChunk;
     const int32_t total_chunks = BH * NC;
 
-    const bool run_mega_fuse = (can_mega_fuse && cur_len >= 4);
+    // Keep the layout used to size the workspace, including 1..3 token
+    // tails. Switching to cuBLAS here would need a second 64x64 matrix
+    // per head plus two metadata buffers beyond the fused allocation.
     const size_t vec_bytes = align256(static_cast<size_t>(BH) * L_pad * D * sizeof(__nv_bfloat16));
     const size_t conv_bytes = align256(static_cast<size_t>(batch) * cur_len * conv_dim * sizeof(__nv_bfloat16));
-    const size_t scratch_bytes = run_mega_fuse ? vec_bytes : std::max(vec_bytes, conv_bytes);
+    const size_t scratch_bytes = can_mega_fuse ? vec_bytes : std::max(vec_bytes, conv_bytes);
     const size_t mat_bytes = align256(static_cast<size_t>(total_chunks) * kChunk * kChunk * sizeof(__nv_bfloat16));
     const size_t meta_bytes = align256(static_cast<size_t>(BH) * L_pad * sizeof(float));
 
@@ -1907,7 +1931,7 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
     __nv_bfloat16* W_inv_buf = nullptr;
     float* beta_buf = nullptr;
     float* cum_decay_buf = nullptr;
-    if (!run_mega_fuse) {
+    if (!can_mega_fuse) {
       W_inv_buf = reinterpret_cast<__nv_bfloat16*>(ptr); ptr += mat_bytes;
       beta_buf = reinterpret_cast<float*>(ptr); ptr += meta_bytes;
       cum_decay_buf = reinterpret_cast<float*>(ptr); ptr += meta_bytes;
@@ -1920,7 +1944,7 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
     const __nv_bfloat16* b_slice = b_proj.as<__nv_bfloat16>() + static_cast<int64_t>(t0) * Hv;
     __nv_bfloat16* out_slice = out_bf16.as<__nv_bfloat16>() + static_cast<int64_t>(t0) * Hv * Dv;
 
-    if (run_mega_fuse) {
+    if (can_mega_fuse) {
       // MEGA-FUSED Stages 1+2+3 (ZERO cuBLAS launches, ZERO qkv_conv_buf / W_inv HBM round-trips!)
       dim3 grid(NC, BH);
       deltanet_fused_prep_ut_tc_kernel<<<grid, 256, kFusedPrepUtSmemBytes, stream>>>(
@@ -1939,7 +1963,7 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
       st = cuda_status(cudaGetLastError(), "deltanet_update_conv_state_tail_kernel");
       if (!st) return st;
     } else {
-      // Fallback for non-k=4 or tiny tail passes (< 4 tokens)
+      // Fallback for non-k=4
       if (!handle) {
         handle = get_cublas_handle(qkv_proj.device_id);
         if (!handle) return Status::error("deltanet_prefill_chunkwise: failed to get cuBLAS handle");
@@ -1966,7 +1990,7 @@ Status deltanet_prefill_chunkwise(const TensorView& qkv_proj,
           if (!st) return st;
         }
       } else {
-        deltanet_causal_conv1d_silu_kernel<<<bc_blocks, 256, 0, stream>>>(
+        deltanet_causal_conv1d_silu_kernel<0><<<bc_blocks, 256, 0, stream>>>(
             qkv_slice, conv_weight.as<__nv_bfloat16>(),
             state.conv_state.as<__nv_bfloat16>(), qkv_conv_buf,
             batch, cur_len, conv_dim, params.conv_kernel_size);

@@ -136,6 +136,7 @@ class SharedPagedBlockAllocator {
 
     auto& tbl = slot_tables_[static_cast<size_t>(slot_id)];
     if (out_freed_phys) out_freed_phys->reserve(static_cast<size_t>(count));
+    const auto first_recycled = recycled_free_.size();
     for (int32_t lb = 0; lb < count; ++lb) {
       const int32_t phys = tbl[static_cast<size_t>(lb)];
       if (phys >= 0) {
@@ -151,6 +152,9 @@ class SharedPagedBlockAllocator {
     if (allocated_total_ == 0) {
       recycled_free_.clear();
       next_fresh_block_ = 0;
+    } else {
+      // Reuse each released run in forward order to coalesce host/device copies.
+      std::reverse(recycled_free_.begin() + first_recycled, recycled_free_.end());
     }
   }
 

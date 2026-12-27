@@ -251,12 +251,14 @@ struct DeviceSamplingCtrl {
   uint64_t seed = 42;
 };
 
-// Device-resident penalty control block (CUDA-Graph capturable; early-exits when num_unique <= 0).
+// Device-resident penalty control block. The last num_prompt_only entries have
+// repetition history but no generated occurrences before this draft round.
 struct DevicePenaltyCtrl {
   int32_t num_unique = 0;
   float repetition_penalty = 1.0f;
   float frequency_penalty = 0.0f;
   float presence_penalty = 0.0f;
+  int32_t num_prompt_only = 0;
 };
 
 // Resolve UVA-mapped device pointer for a pinned host buffer on `device_id`.
@@ -282,13 +284,16 @@ Status apply_sampling_penalties(TensorView& logits,
                                 float presence_penalty,
                                 void* cuda_stream);
 
-// Fixed-grid CUDA-Graph-capturable penalty kernel reading count/coefficients from device `d_ctrl`.
+// CUDA Graph replay reads history and coefficients from device memory. For MTP,
+// d_prior_drafts contains the already sampled draft prefix, excluding the seed.
 Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             const int32_t* d_seen_ids,
                                             const int32_t* d_seen_counts,
                                             const DevicePenaltyCtrl* d_ctrl,
                                             int32_t max_unique,
-                                            void* cuda_stream);
+                                            void* cuda_stream,
+                                            const int32_t* d_prior_drafts = nullptr,
+                                            int32_t num_prior_drafts = 0);
 
 // 28-SM 2-stage parallel Top-K / Top-P / Argmax sampling from BF16/FP16/FP32 logits [batch, vocab].
 Status sample_tokens(const TensorView& logits,

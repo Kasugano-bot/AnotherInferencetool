@@ -2520,6 +2520,7 @@ struct ServerContext {
           JsonValue metrics = JsonValue::object();
           metrics["profile"] = profile_name(runner->runtime_config().profile);
           metrics["ttft_ms"] = last_metrics.ttft_ms;
+          metrics["prefill_tps"] = last_metrics.prefill_tps;
           metrics["decode_tps"] = last_metrics.decode_tps;
           metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
           metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;
@@ -3045,6 +3046,7 @@ struct ServerContext {
         JsonValue metrics = JsonValue::object();
         metrics["profile"] = profile_name(runner->runtime_config().profile);
         metrics["ttft_ms"] = last_metrics.ttft_ms;
+        metrics["prefill_tps"] = last_metrics.prefill_tps;
         metrics["decode_tps"] = last_metrics.decode_tps;
         metrics["raw_tps_no_mtp"] = last_metrics.raw_tps_no_mtp;
         metrics["mtp_accept_rate"] = last_metrics.mtp_accept_rate;

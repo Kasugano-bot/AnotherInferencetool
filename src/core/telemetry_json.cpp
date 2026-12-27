@@ -145,6 +145,8 @@ JsonValue benchmark_result_to_json(const BenchmarkResult& res) {
   j["progress_pct"] = res.progress_pct;
   j["prompt_len"] = res.prompt_len;
   j["gen_len"] = res.gen_len;
+  j["prefix_cache_hit_tokens"] = res.prefix_cache_hit_tokens;
+  j["mtp_steps"] = res.mtp_steps;
   j["ttft_ms"] = res.ttft_ms;
   j["prefill_tps"] = res.prefill_tps;
   j["decode_tps"] = res.decode_tps;

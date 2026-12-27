@@ -2956,62 +2956,12 @@ __global__ void moe_router_softmax_topk_from_logits_kernel(
 // ===========================================================================
 // 8. MoE Router GEMV/GEMM + FP32 Softmax + Top-K + Renormalization
 // ===========================================================================
-__global__ void moe_router_topk_bf16_kernel(
-    const __nv_bfloat16* __restrict__ hidden,
-    const __nv_bfloat16* __restrict__ router_weight,
-    int32_t* __restrict__ topk_ids,
-    void* __restrict__ topk_weights,
-    bool weights_bf16,
-    int32_t num_experts,
-    int32_t hidden_size,
-    int32_t top_k,
-    bool norm_topk_prob) {
-  extern __shared__ float smem[];
-  __nv_bfloat16* s_hidden = reinterpret_cast<__nv_bfloat16*>(smem);
-  float* s_logits = reinterpret_cast<float*>(s_hidden + ((hidden_size + 7) & ~7));
-
-  const int32_t t = blockIdx.x;
-  const __nv_bfloat16* h_row = hidden + static_cast<int64_t>(t) * hidden_size;
-
-  const int32_t vec_h = hidden_size >> 3;
-  const uint4* hv = reinterpret_cast<const uint4*>(h_row);
-  uint4* shv = reinterpret_cast<uint4*>(s_hidden);
-  for (int32_t i = threadIdx.x; i < vec_h; i += blockDim.x) {
-    shv[i] = hv[i];
-  }
-  for (int32_t i = (vec_h << 3) + threadIdx.x; i < hidden_size; i += blockDim.x) {
-    s_hidden[i] = h_row[i];
-  }
-  __syncthreads();
-
+__device__ __forceinline__ void router_topk_from_shared(
+    float* s_logits, int32_t t, int32_t num_experts, int32_t top_k,
+    bool norm_topk_prob, int32_t* topk_ids, void* topk_weights, bool weights_bf16) {
   const int32_t wid = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
   const int32_t num_warps = blockDim.x >> 5;
-
-  for (int32_t e = wid; e < num_experts; e += num_warps) {
-    const __nv_bfloat16* w_row = router_weight + static_cast<int64_t>(e) * hidden_size;
-    float acc = 0.0f;
-    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-    for (int32_t i = lane; i < vec_h; i += 32) {
-      uint4 a = shv[i];
-      uint4 b = wv[i];
-      const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
-      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
-      #pragma unroll
-      for (int k = 0; k < 4; ++k) {
-        float2 fa = __bfloat1622float2(a2[k]);
-        float2 fb = __bfloat1622float2(b2[k]);
-        acc += fa.x * fb.x + fa.y * fb.y;
-      }
-    }
-    for (int32_t i = (vec_h << 3) + lane; i < hidden_size; i += 32) {
-      acc += bf16_to_f32(s_hidden[i]) * bf16_to_f32(w_row[i]);
-    }
-    acc = warp_reduce_sum(acc);
-    if (lane == 0) s_logits[e] = acc;
-  }
-  __syncthreads();
-
   float local_max = -INFINITY;
   for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
     local_max = fmaxf(local_max, s_logits[e]);
@@ -3093,6 +3043,126 @@ __global__ void moe_router_topk_bf16_kernel(
     } else {
       reinterpret_cast<float*>(topk_weights)[out_off] = w;
     }
+  }
+}
+
+__global__ void moe_router_topk_bf16_kernel(
+    const __nv_bfloat16* __restrict__ hidden,
+    const __nv_bfloat16* __restrict__ router_weight,
+    int32_t* __restrict__ topk_ids,
+    void* __restrict__ topk_weights,
+    bool weights_bf16,
+    int32_t num_experts,
+    int32_t hidden_size,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  extern __shared__ float smem[];
+  __nv_bfloat16* s_hidden = reinterpret_cast<__nv_bfloat16*>(smem);
+  float* s_logits = reinterpret_cast<float*>(s_hidden + ((hidden_size + 7) & ~7));
+
+  const int32_t t = blockIdx.x;
+  const __nv_bfloat16* h_row = hidden + static_cast<int64_t>(t) * hidden_size;
+
+  const int32_t vec_h = hidden_size >> 3;
+  const uint4* hv = reinterpret_cast<const uint4*>(h_row);
+  uint4* shv = reinterpret_cast<uint4*>(s_hidden);
+  for (int32_t i = threadIdx.x; i < vec_h; i += blockDim.x) {
+    shv[i] = hv[i];
+  }
+  for (int32_t i = (vec_h << 3) + threadIdx.x; i < hidden_size; i += blockDim.x) {
+    s_hidden[i] = h_row[i];
+  }
+  __syncthreads();
+
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  const int32_t num_warps = blockDim.x >> 5;
+
+  for (int32_t e = wid; e < num_experts; e += num_warps) {
+    const __nv_bfloat16* w_row = router_weight + static_cast<int64_t>(e) * hidden_size;
+    float acc = 0.0f;
+    const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+    for (int32_t i = lane; i < vec_h; i += 32) {
+      uint4 a = shv[i];
+      uint4 b = wv[i];
+      const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+      #pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        float2 fa = __bfloat1622float2(a2[k]);
+        float2 fb = __bfloat1622float2(b2[k]);
+        acc += fa.x * fb.x + fa.y * fb.y;
+      }
+    }
+    for (int32_t i = (vec_h << 3) + lane; i < hidden_size; i += 32) {
+      acc += bf16_to_f32(s_hidden[i]) * bf16_to_f32(w_row[i]);
+    }
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) s_logits[e] = acc;
+  }
+  __syncthreads();
+
+  router_topk_from_shared(s_logits, t, num_experts, top_k, norm_topk_prob,
+                          topk_ids, topk_weights, weights_bf16);
+}
+
+// Qwen4 prefill. Share each 16-byte weight load across four tokens while
+// keeping the same FP32 dot product order and top-k tie breaks as one row.
+template <int kRows>
+__global__ void moe_router_prefill_kernel(
+    const uint4* __restrict__ hidden,
+    const uint4* __restrict__ router_weight,
+    int32_t* __restrict__ topk_ids,
+    void* __restrict__ topk_weights,
+    bool weights_bf16,
+    int32_t T,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  constexpr int kVectors = 2048 / 8;
+  constexpr int kExperts = 256;
+  const int32_t first = blockIdx.x * kRows;
+  const int32_t rows = min(kRows, T - first);
+  const int32_t wid = threadIdx.x >> 5;
+  const int32_t lane = threadIdx.x & 31;
+  __shared__ uint4 s_hidden[kRows][kVectors];
+  __shared__ float s_logits[kRows][kExperts];
+  #pragma unroll
+  for (int r = 0; r < kRows; ++r) {
+    s_hidden[r][threadIdx.x] = r < rows ? hidden[(first + r) * kVectors + threadIdx.x]
+                                         : make_uint4(0, 0, 0, 0);
+  }
+  __syncthreads();
+
+  for (int e = wid; e < kExperts; e += 8) {
+    float acc[kRows] = {};
+    #pragma unroll 2
+    for (int i = lane; i < kVectors; i += 32) {
+      const uint4 b = __ldg(router_weight + e * kVectors + i);
+      const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+      #pragma unroll
+      for (int r = 0; r < kRows; ++r) {
+        const uint4 a = s_hidden[r][i];
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          const float2 fa = __bfloat1622float2(a2[k]);
+          const float2 fb = __bfloat1622float2(b2[k]);
+          acc[r] += fa.x * fb.x + fa.y * fb.y;
+        }
+      }
+    }
+    #pragma unroll
+    for (int r = 0; r < kRows; ++r) {
+      const float sum = warp_reduce_sum(acc[r]);
+      if (lane == 0) s_logits[r][e] = sum;
+    }
+  }
+  __syncthreads();
+
+  for (int r = 0; r < rows; ++r) {
+    router_topk_from_shared(s_logits[r], first + r, kExperts, top_k, norm_topk_prob,
+                            topk_ids, topk_weights, weights_bf16);
+    __syncthreads();
   }
 }
 
@@ -3301,6 +3371,9 @@ __device__ __forceinline__ void push_cand_and_compact(
     thresh_val = s_val[eff_k - 1];
     thresh_idx = s_idx[eff_k - 1];
   }
+  // Consecutive vector lanes call this helper without an intervening barrier.
+  // Finish reading the count before any warp appends the next candidates.
+  __syncthreads();
 }
 
 // Stage 1: Multi-CTA (G CTAs per row across all 28 SMs) 1-Pass Vectorized Slice Argmax / Top-K!
@@ -3751,6 +3824,14 @@ __global__ void sample_stage2_kernel(
 }
 
 // Fast 28-SM 2-Stage Full-Vocab Softmax Sampling (when top_k <= 0 && top_p >= 0.9999f):
+__device__ __forceinline__ float full_vocab_weight(float x, float peak) {
+  // A fully masked tile contributes no mass. Positive infinities share
+  // the mass equally, avoiding both forms of infinity minus infinity.
+  if (peak == -INFINITY) return 0.0f;
+  if (peak == INFINITY) return x == INFINITY ? 1.0f : 0.0f;
+  return expf(x - peak);
+}
+
 __global__ void sample_fullvocab_stage1_kernel(
     const void* __restrict__ logits,
     DType logit_dtype,
@@ -3777,7 +3858,7 @@ __global__ void sample_fullvocab_stage1_kernel(
   float lsum = 0.0f;
   for (int32_t v = vs + tid; v < ve; v += 256) {
     float x = sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype)) * inv_temp;
-    lsum += expf(x - gmax);
+    lsum += full_vocab_weight(x, gmax);
   }
   float gsum = block_reduce_sum<256>(lsum);
   if (tid == 0) {
@@ -3802,9 +3883,13 @@ __global__ void sample_fullvocab_stage2_kernel(
 
   float gmax = -INFINITY;
   for (int32_t g = 0; g < G; ++g) gmax = fmaxf(gmax, blk_max[b * G + g]);
+  if (gmax == -INFINITY) {
+    out_token_ids[b] = 0;  // No valid token. Match the greedy fallback.
+    return;
+  }
   float gsum = 0.0f;
   for (int32_t g = 0; g < G; ++g) {
-    gsum += blk_sum[b * G + g] * expf(blk_max[b * G + g] - gmax);
+    gsum += blk_sum[b * G + g] * full_vocab_weight(blk_max[b * G + g], gmax);
   }
   const uint64_t row_seed = host_seed + static_cast<uint64_t>(seed_row_offset + b) * kSamplingGoldenRatio;
   float u = splitmix64_uniform01(row_seed) * gsum;
@@ -3812,8 +3897,8 @@ __global__ void sample_fullvocab_stage2_kernel(
   float pref = 0.0f;
   int32_t target_g = G - 1;
   for (int32_t g = 0; g < G; ++g) {
-    float bs = blk_sum[b * G + g] * expf(blk_max[b * G + g] - gmax);
-    if (pref + bs >= u) {
+    float bs = blk_sum[b * G + g] * full_vocab_weight(blk_max[b * G + g], gmax);
+    if (bs > 0.0f && pref + bs >= u) {
       target_g = g;
       break;
     }
@@ -3826,16 +3911,36 @@ __global__ void sample_fullvocab_stage2_kernel(
   const int64_t row_off = static_cast<int64_t>(b) * vocab_size;
   float rem = u - pref;
   float cdf = 0.0f;
-  int32_t chosen = max(0, ve - 1);
+  int32_t chosen = 0;
   for (int32_t v = vs; v < ve; ++v) {
-    float p = expf(sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype)) * inv_temp - gmax);
+    float p = full_vocab_weight(sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype)) * inv_temp,
+                                gmax);
+    if (p <= 0.0f) continue;
+    chosen = v;  // If the two reductions round differently, keep the last positive weight.
     cdf += p;
-    if (cdf >= rem) {
-      chosen = v;
-      break;
-    }
+    if (cdf >= rem) break;
   }
   out_token_ids[b] = chosen;
+}
+
+// Both the host-staged verifier and the GPU draft path round each changed
+// logit once, after applying penalties in the same order.
+__device__ __forceinline__ void apply_one_logit_penalty(
+    void* logits, DType logit_dtype, int64_t pos, int32_t cnt,
+    float rep_pen, float freq_pen, float pres_pen) {
+  float val = load_logit_f32(logits, pos, logit_dtype);
+  if (rep_pen != 1.0f && rep_pen > 0.0f) {
+    val = (val > 0.0f) ? (val / rep_pen) : (val * rep_pen);
+  }
+  if (freq_pen != 0.0f) val -= freq_pen * static_cast<float>(cnt);
+  if (pres_pen != 0.0f) val -= pres_pen;
+  if (logit_dtype == DType::BF16) {
+    static_cast<__nv_bfloat16*>(logits)[pos] = __float2bfloat16(val);
+  } else if (logit_dtype == DType::FP16) {
+    static_cast<__half*>(logits)[pos] = __float2half(val);
+  } else {
+    static_cast<float*>(logits)[pos] = val;
+  }
 }
 
 __global__ void apply_sampling_penalties_kernel(
@@ -3856,19 +3961,7 @@ __global__ void apply_sampling_penalties_kernel(
   const int32_t cnt = seen_counts[idx];
   if (cnt <= 0) return;
   const int64_t pos = static_cast<int64_t>(b) * vocab_size + tid;
-  float val = load_logit_f32(logits, pos, logit_dtype);
-  if (rep_pen != 1.0f && rep_pen > 0.0f) {
-    val = (val > 0.0f) ? (val / rep_pen) : (val * rep_pen);
-  }
-  if (freq_pen != 0.0f) val -= freq_pen * static_cast<float>(cnt);
-  if (pres_pen != 0.0f) val -= pres_pen;
-  if (logit_dtype == DType::BF16) {
-    static_cast<__nv_bfloat16*>(logits)[pos] = __float2bfloat16(val);
-  } else if (logit_dtype == DType::FP16) {
-    static_cast<__half*>(logits)[pos] = __float2half(val);
-  } else {
-    static_cast<float*>(logits)[pos] = val;
-  }
+  apply_one_logit_penalty(logits, logit_dtype, pos, cnt, rep_pen, freq_pen, pres_pen);
 }
 
 // Fixed-grid CUDA-Graph-capturable penalty kernel reading count/coefficients from device `d_ctrl`.
@@ -3878,35 +3971,48 @@ __global__ void apply_sampling_penalties_device_ctrl_kernel(
     int32_t vocab_size,
     const int32_t* __restrict__ seen_ids,
     const int32_t* __restrict__ seen_counts,
-    const DevicePenaltyCtrl* __restrict__ d_ctrl) {
+    const DevicePenaltyCtrl* __restrict__ d_ctrl,
+    const int32_t* __restrict__ prior_drafts,
+    int32_t num_prior_drafts) {
   const int32_t num_unique = d_ctrl->num_unique;
-  if (num_unique <= 0) return;
+  if (num_unique <= 0 && num_prior_drafts == 0) return;
   const float rep_pen = d_ctrl->repetition_penalty;
   const float freq_pen = d_ctrl->frequency_penalty;
   const float pres_pen = d_ctrl->presence_penalty;
   if (rep_pen == 1.0f && freq_pen == 0.0f && pres_pen == 0.0f) return;
 
-  const int32_t b = blockIdx.y;
-  const int32_t stride = gridDim.x * blockDim.x;
+  const int64_t row = static_cast<int64_t>(blockIdx.y) * vocab_size;
+  const int32_t base_blocks = static_cast<int32_t>(gridDim.x) - num_prior_drafts;
+  const int32_t draft = static_cast<int32_t>(blockIdx.x) - base_blocks;
+  if (draft >= 0) {
+    // One CTA per prior draft. Only the first occurrence of a new token owns
+    // its logit. The immutable base list owns all previously seen tokens.
+    const int32_t tid = prior_drafts[draft];
+    if (tid < 0 || tid >= vocab_size) return;
+    for (int32_t i = 0; i < draft; ++i) {
+      if (prior_drafts[i] == tid) return;
+    }
+    int found = 0;
+    for (int32_t i = threadIdx.x; i < num_unique; i += blockDim.x) {
+      found |= (seen_ids[i] == tid);
+    }
+    if (__syncthreads_or(found) || threadIdx.x != 0) return;
+    int32_t cnt = 1;
+    for (int32_t i = draft + 1; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == tid);
+    apply_one_logit_penalty(logits, logit_dtype, row + tid, cnt, rep_pen, freq_pen, pres_pen);
+    return;
+  }
+
+  const int32_t stride = base_blocks * blockDim.x;
+  const int32_t num_generated = num_unique - d_ctrl->num_prompt_only;
   for (int32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_unique; idx += stride) {
     const int32_t tid = seen_ids[idx];
     if (tid < 0 || tid >= vocab_size) continue;
-    const int32_t cnt = seen_counts[idx];
-    if (cnt <= 0) continue;
-    const int64_t pos = static_cast<int64_t>(b) * vocab_size + tid;
-    float val = load_logit_f32(logits, pos, logit_dtype);
-    if (rep_pen != 1.0f && rep_pen > 0.0f) {
-      val = (val > 0.0f) ? (val / rep_pen) : (val * rep_pen);
-    }
-    if (freq_pen != 0.0f) val -= freq_pen * static_cast<float>(cnt);
-    if (pres_pen != 0.0f) val -= pres_pen;
-    if (logit_dtype == DType::BF16) {
-      static_cast<__nv_bfloat16*>(logits)[pos] = __float2bfloat16(val);
-    } else if (logit_dtype == DType::FP16) {
-      static_cast<__half*>(logits)[pos] = __float2half(val);
-    } else {
-      static_cast<float*>(logits)[pos] = val;
-    }
+    int32_t cnt = idx < num_generated ? seen_counts[idx] : 0;
+    for (int32_t i = 0; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == tid);
+    if (idx < num_generated && cnt <= 0) continue;
+    apply_one_logit_penalty(logits, logit_dtype, row + tid, cnt, rep_pen,
+                            cnt > 0 ? freq_pen : 0.0f, cnt > 0 ? pres_pen : 0.0f);
   }
 }
 
@@ -3914,19 +4020,14 @@ __global__ void mtp_accept_compare_kernel(
     const int32_t* __restrict__ target_sampled,
     const int32_t* __restrict__ draft_tokens,
     int32_t K,
-    int32_t* __restrict__ accepted_tokens,
     int32_t* __restrict__ num_accepted_out) {
-  int32_t accepted = 0;
+  // The target samples already occupy the output buffer.
   for (int32_t i = 0; i < K; ++i) {
-    int32_t tgt = target_sampled[i];
-    accepted_tokens[i] = tgt;
-    accepted = i + 1;
-    if (tgt != draft_tokens[i]) {
-      *num_accepted_out = accepted;
+    if (target_sampled[i] != draft_tokens[i]) {
+      *num_accepted_out = i + 1;
       return;
     }
   }
-  accepted_tokens[K] = target_sampled[K];
   *num_accepted_out = K + 1;
 }
 
@@ -3997,7 +4098,7 @@ __global__ void mtp_leviathan_reject_kernel(
           }
         }
         float u_i = splitmix64_uniform01(row_seed);
-        if (p_i > 0.0f && (u_i * p_i <= q_i)) {
+        if (p_i > 0.0f && q_i > 0.0f && (u_i * p_i <= q_i)) {
           accepted_tokens[i] = d_tok;
           s_rejected = 0;
         } else {
@@ -4062,6 +4163,8 @@ __global__ void mtp_leviathan_reject_kernel(
       }
       return;
     }
+    // All warps must consume the accept decision before lane 0 overwrites it.
+    __syncthreads();
   }
 
   // All K drafts accepted -> sample bonus (K+1)-th token directly from q_target[K]!
@@ -4129,6 +4232,10 @@ __global__ void gather_embed_from_uva_bf16_kernel(
       }
     }
   }
+}
+
+inline bool uses_full_vocab(const SamplingParams& params) {
+  return params.temperature > 1e-6f && params.top_k <= 0 && params.top_p >= 0.9999f;
 }
 
 inline int32_t choose_sample_grid_g(int32_t batch, int32_t vocab_size) {
@@ -5019,6 +5126,15 @@ Status moe_router_topk_bf16(const TensorView& hidden,
       return cuda_status(cudaGetLastError(), "moe_router_softmax_topk_from_logits_kernel");
     }
   }
+  // Keep the single-row kernel on small chunks where a four-row grid
+  // cannot fill both resident waves on SM86.
+  if (T >= 512 && E == 256 && H == 2048 && aligned16) {
+    constexpr int kRows = 4;
+    moe_router_prefill_kernel<kRows><<<(T + kRows - 1) / kRows, 256, 0, stream>>>(
+        hidden.as<uint4>(), router_weight.as<uint4>(), topk_ids.as<int32_t>(),
+        topk_weights.data, weights_bf16, T, top_k, norm_topk_prob);
+    return cuda_status(cudaGetLastError(), "moe_router_prefill_kernel");
+  }
   const size_t smem_bytes = ((H + 7) & ~7) * sizeof(__nv_bfloat16) + E * sizeof(float);
   moe_router_topk_bf16_kernel<<<T, 256, smem_bytes, stream>>>(
       hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(),
@@ -5198,7 +5314,7 @@ Status sample_tokens(const TensorView& logits,
 
   cudaStream_t stream = as_stream(cuda_stream);
   const size_t elem_bytes = (logits.dtype == DType::FP32) ? 4ULL : 2ULL;
-  const bool full_vocab = (params.temperature > 1e-6f && params.top_k <= 0 && params.top_p >= 0.9999f);
+  const bool full_vocab = uses_full_vocab(params);
 
   float* d_s1_val = nullptr;
   int32_t* d_s1_idx = nullptr;
@@ -5304,16 +5420,23 @@ Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             const int32_t* d_seen_counts,
                                             const DevicePenaltyCtrl* d_ctrl,
                                             int32_t max_unique,
-                                            void* cuda_stream) {
+                                            void* cuda_stream,
+                                            const int32_t* d_prior_drafts,
+                                            int32_t num_prior_drafts) {
+  if (num_prior_drafts < 0 || num_prior_drafts >= kMaxMtpVerifyRows ||
+      (num_prior_drafts > 0 && !d_prior_drafts)) {
+    return Status::error("ops::apply_sampling_penalties_device_ctrl: invalid draft prefix");
+  }
   if (logits.empty() || !d_seen_ids || !d_seen_counts || !d_ctrl || max_unique <= 0) {
     return Status::ok();
   }
   const int32_t batch = static_cast<int32_t>(tensor_rows(logits));
   const int32_t vocab = static_cast<int32_t>(tensor_last_dim(logits));
   const int32_t blocks_x = std::min<int32_t>(16, std::max<int32_t>(1, (max_unique + 255) / 256));
-  dim3 grid(blocks_x, batch);
+  dim3 grid(blocks_x + num_prior_drafts, batch);
   apply_sampling_penalties_device_ctrl_kernel<<<grid, 256, 0, as_stream(cuda_stream)>>>(
-      logits.data, logits.dtype, vocab, d_seen_ids, d_seen_counts, d_ctrl);
+      logits.data, logits.dtype, vocab, d_seen_ids, d_seen_counts, d_ctrl,
+      d_prior_drafts, num_prior_drafts);
   return cuda_status(cudaGetLastError(), "apply_sampling_penalties_device_ctrl_kernel");
 }
 
@@ -5329,16 +5452,16 @@ Status mtp_verify_tokens(const TensorView& target_logits,
   }
   const int32_t K = static_cast<int32_t>(draft_tokens.numel());
   const int32_t rows = static_cast<int32_t>(tensor_rows(target_logits));
-  if (rows < K + 1) {
-    return Status::error("ops::mtp_verify_tokens: target_logits must have at least K+1 rows");
+  if (rows < K + 1 || accepted_tokens.numel() < K + 1) {
+    return Status::error("ops::mtp_verify_tokens: need K+1 target rows and output tokens");
   }
-  auto st = sample_tokens(target_logits, params, accepted_tokens, cuda_stream);
+  // A caller may pass a larger workspace. Only K+1 rows belong to this slot.
+  auto st = sample_tokens(target_logits.slice_dim0(0, K + 1), params, accepted_tokens, cuda_stream);
   if (!st) return st;
   mtp_accept_compare_kernel<<<1, 1, 0, as_stream(cuda_stream)>>>(
       accepted_tokens.as<int32_t>(),
       draft_tokens.as<int32_t>(),
       K,
-      accepted_tokens.as<int32_t>(),
       num_accepted_out.as<int32_t>());
   return cuda_status(cudaGetLastError(), "mtp_accept_compare_kernel");
 }
@@ -5359,12 +5482,14 @@ Status mtp_verify_tokens_rejection(const TensorView& target_logits,
   const int32_t K = static_cast<int32_t>(draft_tokens.numel());
   const int32_t rows = static_cast<int32_t>(tensor_rows(target_logits));
   const int32_t vocab = static_cast<int32_t>(tensor_last_dim(target_logits));
-  if (rows < K + 1 || K <= 0 || K + 1 > kMaxMtpVerifyRows) {
+  if (rows < K + 1 || K <= 0 || K + 1 > kMaxMtpVerifyRows || accepted_tokens.numel() < K + 1) {
     return Status::error("ops::mtp_verify_tokens_rejection: invalid K or target_logits rows");
   }
 
-  // Greedy path (temperature <= 1e-6 || top_k == 1): zero-overhead exact argmax comparison!
-  if (params.temperature <= 1e-6f || params.top_k == 1 ||
+  // Sparse rejection can represent at most 128 target tokens. For full-vocabulary
+  // requests, sample the target directly and keep rows up to the first mismatch.
+  // This preserves the target distribution even with a truncated proposal.
+  if (params.temperature <= 1e-6f || params.top_k == 1 || uses_full_vocab(params) ||
       !d_draft_dist_ids || !d_draft_dist_probs || !d_draft_dist_lens) {
     return mtp_verify_tokens(target_logits, draft_tokens, params, accepted_tokens,
                              num_accepted_out, cuda_stream);
