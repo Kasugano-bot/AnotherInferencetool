@@ -1,0 +1,4 @@
+{"case": "A", "prompt": 9653, "cached": 0, "sha256": "dc6fb09b85034a125b8a26555d520f0e15bc9dac25a65177d279c8adce06dc88", "ttft_ms": 1932.932737}
+{"case": "A", "prompt": 9653, "cached": 9653, "sha256": "dc6fb09b85034a125b8a26555d520f0e15bc9dac25a65177d279c8adce06dc88", "ttft_ms": 0.128583}
+{"case": "B", "prompt": 2216, "cached": 0, "sha256": "26473b0c7157afcdfc7fa6fe2c19ba329016bf4e10a8473a836e89a6c9e9ec16", "ttft_ms": 462.505031}
+{"case": "A", "prompt": 9653, "cached": 9648, "sha256": "dc6fb09b85034a125b8a26555d520f0e15bc9dac25a65177d279c8adce06dc88", "ttft_ms": 26.033928}

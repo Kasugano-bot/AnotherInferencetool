@@ -8,9 +8,11 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 ## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
-The [latest dual-GPU results](docs/benchmarks/dual-3060/round2/README.md)
-cover single-stream generation, concurrent requests, prompt cache recovery
-and long-context QSA. They include output comparisons and observed limits.
+The [latest dual-GPU results](docs/benchmarks/dual-3060/round3/README.md)
+cover decode with MTP disabled, time to first visible content, simultaneous
+requests compared with solo runs, and full-model tests at 128K and 256K.
+The [second round](docs/benchmarks/dual-3060/round2/README.md) provides
+the preceding baseline and its known concurrency differences.
 
 The [initial 2026-12-27 A/B report](docs/benchmarks/dual-3060/README.md) compares
 single-request decode, cold prefill and prefix-hit latency against `86810f6`
