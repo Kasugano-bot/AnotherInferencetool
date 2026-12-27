@@ -13,6 +13,7 @@
 #include <string>
 
 #include "ait/tensor.h"
+#include "fp8_encode.cuh"
 
 namespace ait::kernels::detail {
 
@@ -133,13 +134,6 @@ __device__ __forceinline__ float gelu_tanh_f32(float x) {
 // ---------------------------------------------------------------------------
 // FP8 E4M3FN & FP4 E2M1 Exact Device Codecs
 // ---------------------------------------------------------------------------
-__device__ __forceinline__ uint8_t f32_to_fp8_e4m3_u8(float x) {
-  // Clamp to E4M3FN finite range [-448, 448]
-  x = fminf(fmaxf(x, -448.0f), 448.0f);
-  __nv_fp8_e4m3 v(x);
-  return v.__x;
-}
-
 __device__ __forceinline__ float fp8_e4m3_u8_to_f32(uint8_t bits) {
   __nv_fp8_e4m3 v;
   v.__x = bits;

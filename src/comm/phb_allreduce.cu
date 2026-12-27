@@ -1,5 +1,6 @@
 #include "ait/comm.h"
 #include "ait/kernels.h"
+#include "../kernels/fp8_encode.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -39,7 +40,7 @@ constexpr size_t kTaggedRowBytes = 1024 * sizeof(uint64_t);
 constexpr size_t kTaggedBytes = kTaggedRows * kTaggedRowBytes;
 constexpr size_t kSmallEpochBytes = (1 + kTaggedRows) * sizeof(uint32_t);
 constexpr int kLargeBlocks = 28;          // Matches RTX 3060 28 SMs for multi-MB Prefill AllReduce
-constexpr int kPrefillWindow = 4;          // 4 KiB of FP8 payload per tile, per CTA
+constexpr int kPrefillWindow = 3;         // 3 x 4 KiB of FP8 payload per CTA
 constexpr int kFlagStrideU32 = 32;        // 128 bytes per flag -> zero false sharing on PCIe cache lines
 
 inline Status cuda_err(cudaError_t err, const char* op) {
@@ -75,9 +76,7 @@ __device__ __forceinline__ uint16_t ld_cv_u16(const uint16_t* addr) {
 }
 
 __device__ __forceinline__ uint8_t f32_to_fp8_e4m3_u8_comm(float x) {
-  x = fminf(fmaxf(x, -448.0f), 448.0f);
-  __nv_fp8_e4m3 v(x);
-  return v.__x;
+  return kernels::detail::f32_to_fp8_e4m3_u8(x);
 }
 
 __device__ __forceinline__ float fp8_e4m3_u8_to_f32_comm(uint8_t bits) {
@@ -2920,7 +2919,7 @@ struct DualGpuComm::Impl {
   uint64_t max_spin_cycles[2] = {18000000000ULL, 18000000000ULL};
 
   // Device-resident monotonic epoch counters (enables 100% CUDA Graph capture!)
-  uint32_t* d_epoch_small[2] = {};  // per rank [ordinary, tagged row 0, ..., tagged row 7]
+  uint32_t* d_epoch_small[2] = {};  // per rank [ordinary, tagged row 0, ..., tagged row 15]
   uint32_t* d_epoch_large[2] = {};
 
   // Scratch device buffer per GPU for large all_reduce_rmsnorm_bf16
@@ -3626,7 +3625,7 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
 
   // For 2..5 rows on the dedicated pair, the tagged exchange with
   // separate projections is faster than stopping the grid at each phase.
-  // Continuous batches of 6..8 rows also need solo-order GEMV. Preserve
+  // Continuous batches of 6..16 rows also need solo-order GEMV. Preserve
   // the existing cooperative tensor-core path for other large batches.
   const bool tagged = impl_->enable_tagged_hc && impl_->use_small_mb_wb && impl_->skip_sys_fence;
   const auto scheme = next_hc.input_mix_down.scheme;

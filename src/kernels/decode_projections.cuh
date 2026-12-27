@@ -21,6 +21,16 @@ inline Status dispatch_decode_rows(int rows, F&& run) {
   }
 }
 
+// Split a wide projection into balanced tiles without splitting the entire
+// graph. This keeps one cross-GPU exchange and one routing pass per layer.
+template <class F>
+inline Status split_decode_rows(int rows, F&& run) {
+  const int first = rows / 2;
+  auto st = run(0, first);
+  if (!st) return st;
+  return run(first, rows - first);
+}
+
 // Pass just the device pointers in kernel parameters. The projections keep
 // their original packed storage and write directly to the caller's views.
 struct DecodeMatrix {

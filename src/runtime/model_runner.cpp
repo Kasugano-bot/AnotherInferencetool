@@ -625,7 +625,7 @@ struct ModelRunner::Impl {
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
 
   static constexpr bool is_batched_graph_size(int32_t b) {
-    return (b >= 2 && b <= kernels::kMaxSoloOrderRows) || b == 12 || b == 16;
+    return (b >= 2 && b <= kernels::kDecodeTileRows) || b == 12 || b == 16;
   }
 
   ModelConfig model_cfg;
@@ -3893,13 +3893,8 @@ struct ModelRunner::Impl {
                                               model_cfg.norm_topk_prob, cs, ws, ws_bytes,
                                               lw.moe.shared_gate_up.qweight);
       if (!st) return st;
-      if (B <= 8) {
-        st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
-                                                   ws, ws_bytes, cs, /*match_solo=*/true);
-      } else {
-        st = kernels::moe::marlin_moe_prefill_grouped(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
-                                                      /*use_fp16_acc=*/false, ws, ws_bytes, cs);
-      }
+      st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
+                                                 ws, ws_bytes, cs, /*match_solo=*/true);
       if (!st) return st;
 
       // 5. Fused Batched PHB AllReduce + HC-4 Post-Inject + Next Layer Attn Pre-Mix / Final Mixer
@@ -9315,7 +9310,6 @@ struct ModelRunner::Impl {
     // on their own RNG schedule, including the lengths of rejection draws.
     std::vector<int32_t> pending;
     pending.reserve(decoding_slots.size());
-    bool stable_rows = false;
     for (int32_t sid : decoding_slots) {
       auto& sl = slots[static_cast<size_t>(sid)];
       if (!sl.req) continue;
@@ -9329,25 +9323,13 @@ struct ModelRunner::Impl {
         auto st = step_single_slot_decode(sl);
         if (!st) complete_and_free_slot(sl, std::move(st));
       } else {
-        stable_rows |= greedy || req.explicit_seed;
         pending.push_back(sid);
       }
     }
     if (pending.empty()) return Status::ok();
-    // The batched attention, HC, and expert kernels use solo-order
-    // reductions through eight rows for greedy and seeded requests.
-    constexpr size_t exact_rows = kernels::kMaxSoloOrderRows;
-    if (!stable_rows || pending.size() <= exact_rows) return step_decode_group(pending);
-
-    // Balance the groups so no singleton needs a separate graph.
-    const size_t groups = (pending.size() + exact_rows - 1) / exact_rows;
-    for (size_t i = 0; i < groups; ++i) {
-      const auto first = pending.begin() + (pending.size() * i / groups);
-      const auto last = pending.begin() + (pending.size() * (i + 1) / groups);
-      auto st = step_decode_group(std::vector<int32_t>(first, last));
-      if (!st) return st;
-    }
-    return Status::ok();
+    // The projections tile internally, keeping all active rows together for
+    // attention, PHB exchange and the row-independent MoE kernels.
+    return step_decode_group(pending);
   }
 
   Status step_decode_group(const std::vector<int32_t>& decoding_slots) {

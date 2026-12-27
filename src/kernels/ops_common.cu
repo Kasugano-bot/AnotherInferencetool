@@ -1769,7 +1769,7 @@ Status w8a16_linear(const TensorView& input,
     const bool vec16_ok = ((K & 15) == 0) && (per_channel || (gsize & 15) == 0) &&
                           ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 15u) == 0);
-    if ((M <= 5 || (match_solo && M <= kMaxSoloOrderRows)) &&
+    if ((M <= 5 || (match_solo && M <= kDecodeTileRows)) &&
         vec16_ok && K == 2048 && (N & 3) == 0 && gsize == 128 &&
         weight.qweight.dtype == DType::INT8 && weight.scales.dtype == DType::FP16 && !bias) {
       auto project = [&]<int kM, int kWarps, int kCols = 1>() {
@@ -1789,7 +1789,7 @@ Status w8a16_linear(const TensorView& input,
     // sm_86 BF16 Tensor Core MMA (m16n8k16 with FP32 acc) to saturate GDDR6 bandwidth.
     // Keep M = 1..5 (Decode K=0 & MTP K=1..4 verify M=2..5) on lossless FP32 w8a16_gemv_smem_kernel
     // for 100% bit-exact K=0..K=4 parity!
-    const bool tc_ok = (M >= 6) && !(match_solo && M <= kMaxSoloOrderRows) &&
+    const bool tc_ok = (M >= 6) && !(match_solo && M <= kDecodeTileRows) &&
                        vec16_ok && ((K & 127) == 0) &&
                        (per_channel || (gsize >= 64 && (gsize & 63) == 0));
     if (tc_ok) {
@@ -1871,7 +1871,7 @@ Status w8a16_linear(const TensorView& input,
           }
           return cuda_status(cudaGetLastError(), "w8a16_gemv_halfwarp_kernel");
         }
-        if constexpr (kCapM <= kMaxSoloOrderRows) {
+        if constexpr (kCapM <= kDecodeTileRows) {
           if (N <= 512 && K >= 1024) {
             // 4 warps/row = 2 rows/CTA (e.g. hc_down [256, 8192], qsa_k/v [256, 2048], shared_gate_up [512, 2048])
             const int blocks = (N + 1) / 2;
@@ -1895,7 +1895,7 @@ Status w8a16_linear(const TensorView& input,
             w8a16_gemv_smem_kernel<false, kCapM, 2, 1><<<blocks, 256, 0, stream>>>(
                 A, W, weight.scales.data, weight.scales.dtype, bias, C, M, N, K, gsize);
           }
-        } else if constexpr (kCapM <= kMaxSoloOrderRows) {
+        } else if constexpr (kCapM <= kDecodeTileRows) {
           if (N >= 2048) {
             // 1 warp / 2 rows = 16 rows/CTA: 2x MLP + 16x SMEM reuse of A (optimal for lm_head/qkv/q_proj!)
             const int blocks = (N + 15) / 16;
@@ -4804,7 +4804,14 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
                                   void* cuda_stream,
                                   bool match_solo) {
   const int32_t total_T = static_cast<int32_t>(tensor_rows(h_norm));
-  const bool small = total_T <= 5 || (match_solo && total_T <= kMaxSoloOrderRows);
+  if (match_solo && total_T > kDecodeTileRows && total_T <= kMaxSoloOrderRows) {
+    return split_decode_rows(total_T, [&](int start, int n) {
+      auto out = block_input_out.slice_dim0(start, n);
+      return hc_pre_mix_from_hnorm_bf16(h_norm.slice_dim0(start, n), hc, out,
+                                         workspace, workspace_bytes, cuda_stream, true);
+    });
+  }
+  const bool small = total_T <= 5 || (match_solo && total_T <= kDecodeTileRows);
   if (total_T == 0) return Status::ok();
   const int32_t hc_count = hc.hc_count;
   const int32_t H = hc.hidden_size;
@@ -5604,6 +5611,32 @@ Status quant_linear_bf16(const TensorView& input,
     return Status::error("ops::quant_linear_bf16: empty tensor");
   }
   const int32_t M_rows = static_cast<int32_t>(tensor_rows(input));
+  if (match_solo && M_rows > kDecodeTileRows && M_rows <= kMaxSoloOrderRows &&
+      input.ndim == 2 && output.ndim == 2) {
+    // The large W8 projections can reuse each weight across all rows at the
+    // graph sizes 12 and 16. Each warp keeps the same per-row reduction.
+    const int n = weight.out_features;
+    if ((M_rows == 12 || M_rows == 16) && weight.scheme == QuantScheme::W8A16_G128 &&
+        weight.group_size == 128 && weight.in_features == 2048 && n >= 2048 && (n & 7) == 0 &&
+        weight.qweight.dtype == DType::INT8 && weight.scales.dtype == DType::FP16 &&
+        !weight.scales.empty() && weight.bias.empty() &&
+        ((reinterpret_cast<uintptr_t>(input.data) |
+          reinterpret_cast<uintptr_t>(weight.qweight.data)) & 15u) == 0) {
+      auto project = [&]<int M>() {
+        w8a16_g128_kernel<2048, 1, M, false, 2><<<n / 8, 128, 0, as_stream(cuda_stream)>>>(
+            input.as<uint4>(), weight.qweight.as<uint4>(), weight.scales.as<__half>(),
+            output.as<__nv_bfloat16>(), n);
+      };
+      if (M_rows == 12) project.template operator()<12>();
+      else project.template operator()<16>();
+      return cuda_status(cudaGetLastError(), "w8a16_g128_kernel wide batch");
+    }
+    return split_decode_rows(M_rows, [&](int start, int count) {
+      auto out = output.slice_dim0(start, count);
+      return quant_linear_bf16(input.slice_dim0(start, count), weight, out, use_fp16_acc,
+                               workspace, workspace_bytes, cuda_stream, true);
+    });
+  }
   switch (weight.scheme) {
     case QuantScheme::MarlinW4A16_G128:
     case QuantScheme::MarlinW4A16_G64:

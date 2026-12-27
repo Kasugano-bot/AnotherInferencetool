@@ -2,9 +2,11 @@
 #include "ait/kernels.h"
 #include "ait/pack_format.h"
 #include "ait/tensor.h"
+#include "fp8_encode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -235,6 +237,20 @@ void assert_cos(const char* name, const std::vector<float>& got, const std::vect
 // TEST 1: Dual-GPU PHB Spin-Wait AllReduce + CUDA Graph Capture + Latency Bench
 // ===========================================================================
 // Exercise consecutive mailbox epochs with dissimilar window sizes.
+__global__ void compare_e4m3_codes(unsigned long long* mismatches) {
+  // Cover every binary32 representation, including midpoints, signed zero,
+  // nonfinite inputs and subnormals, with no large input/output allocation.
+  const uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
+  uint32_t count = 0;
+  #pragma unroll 2
+  for (uint32_t i = 0; i < 4096; ++i) {
+    const float x = __uint_as_float((i << 20) | id);
+    const __nv_fp8_e4m3 reference(fminf(fmaxf(x, -448.0f), 448.0f));
+    count += reference.__x != kernels::detail::f32_to_fp8_e4m3_u8(x);
+  }
+  if (count) atomicAdd(mismatches, static_cast<unsigned long long>(count));
+}
+
 void test_prefill_comm() {
   int devices = 0;
   CHECK_CUDA(cudaGetDeviceCount(&devices));
@@ -242,6 +258,20 @@ void test_prefill_comm() {
     std::printf("  [SKIP] prefill all-reduce requires two GPUs\n");
     return;
   }
+  for (int rank = 0; rank < 2; ++rank) {
+    CHECK_CUDA(cudaSetDevice(rank));
+    DevBuf<unsigned long long> bad(1, rank);
+    CHECK_CUDA(cudaMemset(bad.ptr, 0, sizeof(unsigned long long)));
+    compare_e4m3_codes<<<4096, 256>>>(bad.ptr);
+    CHECK_CUDA(cudaGetLastError());
+    const auto errors = bad.copy_to()[0];
+    if (errors) {
+      std::fprintf(stderr, "FAIL: E4M3 encoding GPU %d, %llu mismatches\n", rank, errors);
+      std::exit(1);
+    }
+    std::printf("  [PARITY] E4M3 encoding GPU %d, all 2^32 binary32 patterns PASS\n", rank);
+  }
+  CHECK_CUDA(cudaSetDevice(0));
   comm::DualGpuComm comm;
   CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
   CudaStream streams[2];
@@ -2900,7 +2930,7 @@ void test_continuous_batching_b1_b4() {
             TensorView::make_contiguous(d_sh_dn_s8.ptr, {H, I_sh / 128}, DType::FP16), {}, {}, {}};
       }
 
-      for (int32_t M : {2, 3, 4, 5, 6, 7, 8}) {
+      for (int32_t M = 2; M <= kernels::kMaxSoloOrderRows; ++M) {
         auto x16 = to_bf16_vec(rand_vec(M * H, 8750 + M * 10 + sh_mode, 0.3f));
         // Deliberately heavy overlap across tokens: expert 2 hit by ALL M tokens (tests multi-hit
         // chunking for M=5..8!), experts 14/15 hit by M/2 tokens, plus unique local + remote!
@@ -2927,8 +2957,8 @@ void test_continuous_batching_b1_b4() {
         auto vwts = TensorView::make_contiguous(dwts.ptr, {M, top_k}, DType::FP32);
         auto vo1 = TensorView::make_contiguous(dout_bat.ptr, {M, H}, DType::BF16);
         auto vo2 = TensorView::make_contiguous(dout_bat2.ptr, {M, H}, DType::BF16);
-        CHECK_OK(kernels::moe::marlin_moe_decode_fused(vx, mw, vids, vwts, vo1, ws.ptr, ws.count, cs));
-        CHECK_OK(kernels::moe::marlin_moe_decode_fused(vx, mw, vids, vwts, vo2, ws.ptr, ws.count, cs));
+        CHECK_OK(kernels::moe::marlin_moe_decode_fused(vx, mw, vids, vwts, vo1, ws.ptr, ws.count, cs, true));
+        CHECK_OK(kernels::moe::marlin_moe_decode_fused(vx, mw, vids, vwts, vo2, ws.ptr, ws.count, cs, true));
 
         // Compare against M separate M=1 runs!
         for (int m = 0; m < M; ++m) {
@@ -4256,7 +4286,7 @@ void test_decode_row_projections() {
       }
     }
   }
-  std::printf("  [PARITY] W8/W4 decode projection rows 1..8 match generic kernels exactly PASS\n");
+  std::printf("  [PARITY] W8/W4 decode projection rows 1..16 match generic kernels exactly PASS\n");
 }
 
 void test_grouped_decode_projections() {
@@ -4641,8 +4671,7 @@ void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
     auto fmx0 = (mode == 0) ? make_hc_w8(0, false) : make_hc_w4(0, false);
     auto fmx1 = (mode == 0) ? make_hc_w8(1, false) : make_hc_w4(1, false);
 
-    for (int32_t T : {1, 2, 3, 4, 5, 6, 7, 8, 12, 16}) {
-      if (hc_only && T > kernels::kMaxSoloOrderRows) continue;
+    for (int32_t T = 1; T <= kernels::kMaxSoloOrderRows; ++T) {
       auto p0_16 = to_bf16_vec(rand_vec(T * H, 12000 + mode * 100 + T, 0.3f));
       auto p1_16 = to_bf16_vec(rand_vec(T * H, 12100 + mode * 100 + T, 0.3f));
       auto hc_init = to_bf16_vec(rand_vec(T * HCD, 12200 + mode * 100 + T, 0.4f));

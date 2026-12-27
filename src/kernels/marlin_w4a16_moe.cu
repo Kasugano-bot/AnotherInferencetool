@@ -4188,7 +4188,7 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
 
     float* sk_buf = (split_k > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
 
-    if (M <= kMaxSoloOrderRows && K == 2048 && group_size == 64 && b_marlin.scales.dtype == DType::FP16 &&
+    if (M <= kDecodeTileRows && K == 2048 && group_size == 64 && b_marlin.scales.dtype == DType::FP16 &&
         ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(Bq) |
           reinterpret_cast<uintptr_t>(b_marlin.scales.data)) & 15u) == 0) {
       const void* scales = b_marlin.scales.data;
@@ -4333,7 +4333,8 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
   // Unified Deduplicated Fused Decode & MTP Verify Path (M = 1..8):
   //   - Matched reduction trees and canonical ascending expert order across M=1..8.
   //   - Interleave small rows for cache reuse, deduplicate larger grids explicitly.
-  if (use_batched) {
+  const bool wide = match_solo && M > kDecodeTileRows && M <= kMaxSoloOrderRows;
+  if (use_batched || wide) {
     const __nv_bfloat16* sgw =
         weights.shared_gate_weight.empty() ? nullptr : weights.shared_gate_weight.as<__nv_bfloat16>();
 
@@ -4378,6 +4379,17 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
         return cuda_status(cudaGetLastError(), "marlin_moe_down_small_kernel");
       };
       return w4 ? run_small.template operator()<true>() : run_small.template operator()<false>();
+    }
+
+    // The generic route below has a fixed eight-row staging area.
+    if (wide) {
+      return split_decode_rows(M, [&](int start, int count) {
+        auto dst = out_partial_bf16.slice_dim0(start, count);
+        return marlin_moe_decode_fused(hidden_bf16.slice_dim0(start, count), weights,
+                                        topk_ids.slice_dim0(start, count),
+                                        topk_weights.slice_dim0(start, count), dst,
+                                        workspace, workspace_bytes, cuda_stream, true);
+      });
     }
 
     // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul

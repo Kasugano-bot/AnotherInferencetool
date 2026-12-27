@@ -9,9 +9,12 @@
 namespace ait::kernels {
 
 // For continuous batching, match_solo requests the same reduction order as
-// an independent one-token decode. The 3060 kernels support up to eight rows.
-// Prefill and speculative verification use their own dispatch thresholds.
-inline constexpr int kMaxSoloOrderRows = 8;
+// an independent one-token decode. A single graph can carry all 16 slots,
+// while register-heavy projections use smaller tiles on the 3060.
+inline constexpr int kMaxSoloOrderRows = 16;
+inline constexpr int kDecodeTileRows = 8;
+static_assert(kMaxSoloOrderRows == 2 * kDecodeTileRows);
+static_assert(RuntimeConfig::kMaxSupportedBatchSize <= kMaxSoloOrderRows);
 
 // ===========================================================================
 // 1. Common Elementwise, Norm, RoPE, Quantized Dense & Sampling Ops
