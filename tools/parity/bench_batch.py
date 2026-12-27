@@ -36,15 +36,15 @@ def engine_info(port):
     return engine
 
 
-def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0):
+def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0, temperature=0, seed=12345):
     name, prompt = job
     data = json.dumps(dict(model=model, messages=[dict(role="user", content=prompt)],
                            stream=True, stream_options=dict(include_usage=True),
-                           max_tokens=tokens, temperature=0, mtp_steps=steps, seed=12345,
+                           max_tokens=tokens, temperature=temperature, mtp_steps=steps, seed=seed,
                            reasoning_effort="off", enable_thinking=False)).encode()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     content = []
-    first = None
+    first = second = None
     usage = metrics = finish = None
     barrier.wait(timeout=10)
     if delay_ms:
@@ -74,6 +74,8 @@ def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0):
                 if delta.get("content"):
                     if first is None:
                         first = time.perf_counter()
+                    elif second is None:
+                        second = time.perf_counter()
                     content.append(delta["content"])
                 finish = choice.get("finish_reason") or finish
         else:
@@ -88,6 +90,7 @@ def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0):
                   generated=usage["completion_tokens"], finish=finish, bytes=len(message),
                   sha256=hashlib.sha256(message).hexdigest(), ttft_ms=metrics["ttft_ms"],
                   first_content_ms=1000 * (first - start), wall_ms=1000 * (end - start),
+                  second_content_ms=1000 * (second - start) if second else None,
                   decode_tps=metrics["decode_tps"], acceptance=metrics["mtp_accept_rate"])
     return start, end, result, message.decode("utf-8")
 

@@ -12,7 +12,7 @@ from statistics import median
 DECODE_CASES = {"greedy", "greedy_mtp", "penalty_mtp", "sample_mtp", "chinese_mtp", "numbers_mtp"}
 
 
-def compare(before, after):
+def compare(before, after, allow_full_hits=False):
     def read(path):
         records = [json.loads(line) for line in path.read_text().splitlines()]
         engine = records[0]["engine"]
@@ -32,11 +32,18 @@ def compare(before, after):
     other, b = read(after)
     if config != other or not a or a.keys() != b.keys():
         raise ValueError("different engine settings or incomplete A/B runs")
+    full_hits = 0
     for key, row in a.items():
         for field in ("prompt", "generated", "cached", "mtp", "sha256"):
+            if (allow_full_hits and field == "cached" and key[0] != "cold" and
+                    row[field] < b[key][field] == row["prompt"]):
+                full_hits += 1
+                continue
             if row[field] != b[key][field]:
                 raise ValueError(f"{key}: {field} differs")
     print(f'{config["profile"]} matched {len(a)} messages including warm-up')
+    if full_hits:
+        print(f"{full_hits} requests changed from partial/miss to full-prompt hits")
     for name in sorted({name for name, i in a if i >= 0}):
         field = {"cold": "prefill_tps", "warm": "ttft_ms"}.get(name, "decode_tps")
         keys = [key for key in a if key[0] == name and key[1] >= 0]
@@ -53,9 +60,11 @@ def main():
     parser.add_argument("--check-benchmark", action="store_true")
     parser.add_argument("--compare", nargs=2, type=Path, metavar=("BASE", "OPT"),
                         help="compare two saved JSONL files offline")
+    parser.add_argument("--allow-full-hits", action="store_true",
+                        help="compare with a full-prompt cache, still require exact responses and cold misses")
     args = parser.parse_args()
     if args.compare:
-        compare(*args.compare)
+        compare(*args.compare, allow_full_hits=args.allow_full_hits)
         return
     if args.repeats < 1 or args.tokens < 2 or args.lines < 10:
         parser.error("need positive repeats, at least 2 output tokens and 10 input lines")
