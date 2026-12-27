@@ -1734,6 +1734,13 @@ void test_telemetry_and_http_server() {
   CHECK(mtp.choose_adaptive_solo_k(1, 10, 0.99, false, 1.0, 10.0) == 1);
   CHECK(mtp.choose_adaptive_solo_k(4, 10, 0.80, true, 7.0, 8.0) == 5);
 
+  CHECK(mtp.choose_batched_k(0, 2, true) == 0);
+  CHECK(mtp.choose_batched_k(4, 2, true) == 1);
+  CHECK(mtp.choose_batched_k(4, 3, true) == 0);
+  CHECK(mtp.choose_batched_k(4, 4, true) == 0);
+  CHECK(mtp.choose_batched_k(4, 2, false) == 3);
+  CHECK(mtp.choose_batched_k(4, 4, false) == 2);
+
   // Spin up HTTP/SSE server in background thread
   std::thread srv_thread([&]() { ait::server::run_http_server(cfg, runner, telemetry); });
 

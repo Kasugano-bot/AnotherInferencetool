@@ -47,6 +47,8 @@ struct GenerationRequest {
   // polled every ~50ms on the caller thread inside ModelRunner::generate() (e.g. TCP poll).
   std::shared_ptr<std::atomic<bool>> cancel_flag;
   std::function<bool()> cancel_check;
+  // Explicit seeds make stochastic MTP's draft/rejection RNG sequence observable.
+  bool explicit_seed = false;
 };
 
 struct ActiveSlotInfo {
@@ -144,7 +146,8 @@ class MtpScheduler {
                                          bool allow_boost_k5,
                                          double draft_ms = 0.0,
                                          double verify_ms = 0.0);
-  static uint32_t choose_batched_k(uint32_t min_slot_k, int32_t batch_size);
+  static uint32_t choose_batched_k(uint32_t min_slot_k, int32_t batch_size,
+                                   bool contains_greedy = false);
 
  private:
   struct Impl;

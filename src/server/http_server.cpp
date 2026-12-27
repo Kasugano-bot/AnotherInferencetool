@@ -2341,6 +2341,7 @@ struct ServerContext {
       }
     }
     if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
+      greq.explicit_seed = true;
       greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
     } else {
       greq.sampling.seed = make_random_seed(seq);
@@ -3544,6 +3545,7 @@ struct ServerContext {
       }
     }
     if (const auto* sv = body.find("seed"); sv && sv->is_number()) {
+      greq.explicit_seed = true;
       greq.sampling.seed = static_cast<uint64_t>(sv->as_int(42));
     } else {
       greq.sampling.seed = make_random_seed(seq);

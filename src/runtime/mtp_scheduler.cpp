@@ -107,8 +107,12 @@ uint32_t MtpScheduler::choose_adaptive_solo_k(uint32_t base_k,
   return k;
 }
 
-uint32_t MtpScheduler::choose_batched_k(uint32_t min_slot_k, int32_t batch_size) {
+uint32_t MtpScheduler::choose_batched_k(uint32_t min_slot_k, int32_t batch_size,
+                                        bool contains_greedy) {
   if (min_slot_k == 0U || batch_size < 2 || batch_size > 4) return 0U;
+  // Six or more verification rows switch the HC and W8 projections to
+  // tensor cores. Keep greedy streams on the same path as solo verification.
+  if (contains_greedy) return batch_size == 2 ? 1U : 0U;
   if (batch_size == 2) return std::min<uint32_t>(min_slot_k, 3U);  // M <= 8
   return std::min<uint32_t>(min_slot_k, 2U);                       // B=3 -> M<=9, B=4 -> M<=12
 }
