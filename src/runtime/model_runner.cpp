@@ -9559,12 +9559,18 @@ struct ModelRunner::Impl {
         }
       }
 
-      // A long first tile can occupy both GPUs for hundreds of ms. Give
-      // arriving short requests one bounded admission window, measured from
-      // the original enqueue time. No delay for hits or ongoing streams.
+      // Apply the same threshold when admitting a burst and selecting its
+      // first tile. Otherwise a long prompt just under 1K can monopolize both
+      // GPUs before a concurrent short prompt reaches the scheduler.
+      constexpr int32_t kLongTileTokens = 512;
+      auto long_first_tile = [&](const SlotState& sl) {
+        return rt_cfg.prefill_chunk_size > kLongTileTokens &&
+               sl.prompt_len - sl.prefill_pos > kLongTileTokens;
+      };
+      // One bounded window from enqueue. Hits and ongoing streams never wait.
       if (max_slots > 1 && cur_active_now == 1 && newly_admitted.size() == 1) {
         const auto& first = slots[static_cast<size_t>(newly_admitted.front())];
-        if (first.req && first.prompt_len - first.prefill_pos >= 1024) {
+        if (first.req && long_first_tile(first)) {
           const auto deadline = first.req->enqueue_time + std::chrono::milliseconds(12);
           std::unique_lock<std::mutex> lock(sched_mu);
           if (sched_cv.wait_until(lock, deadline, [&]() {
@@ -9604,13 +9610,10 @@ struct ModelRunner::Impl {
         // prompt. Only reorder once, then round robin protects the long one.
         if (decoding_slots.empty() && prefilling_slots.size() > 1 &&
             (joined_burst || newly_admitted.size() == prefilling_slots.size())) {
-          auto remaining = [&](int32_t sid) {
-            const auto& slot = slots[static_cast<size_t>(sid)];
-            return slot.prompt_len - slot.prefill_pos;
-          };
-          if (remaining(chosen_pf) > 512) {
+          if (long_first_tile(slots[static_cast<size_t>(chosen_pf)])) {
             for (int32_t id : prefilling_slots) {
-              if (remaining(id) <= 128) {
+              const auto& candidate = slots[static_cast<size_t>(id)];
+              if (candidate.prompt_len - candidate.prefill_pos <= 128) {
                 chosen_pf = id;
                 next_prefill_rr = (id + 1) % max_slots;
                 break;
