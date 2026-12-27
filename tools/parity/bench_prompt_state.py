@@ -47,7 +47,7 @@ def main():
             raise ValueError("use a fresh cache or change --tag")
         same(cold, measure("repeat"))
         # A different seed must be applied to raw logits. Check both against
-        # a separately restored request after another prompt replaces the image.
+        # a separately restored request after an intervening prompt.
         sampled = measure("resample", seed=8765)
         measure("displace", other=True)
         same(sampled, measure("restored_sample", seed=8765), full=False)

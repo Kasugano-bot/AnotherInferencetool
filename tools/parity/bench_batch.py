@@ -36,12 +36,13 @@ def engine_info(port):
     return engine
 
 
-def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0, temperature=0, seed=12345):
+def chat(port, model, tokens, barrier, job, steps=4, delay_ms=0, temperature=0, seed=12345,
+         **sampling):
     name, prompt = job
     data = json.dumps(dict(model=model, messages=[dict(role="user", content=prompt)],
                            stream=True, stream_options=dict(include_usage=True),
                            max_tokens=tokens, temperature=temperature, mtp_steps=steps, seed=seed,
-                           reasoning_effort="off", enable_thinking=False)).encode()
+                           reasoning_effort="off", enable_thinking=False, **sampling)).encode()
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
     content = []
     first = second = None
