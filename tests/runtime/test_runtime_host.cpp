@@ -1061,6 +1061,86 @@ void test_idle_prompt() {
   CHECK(!entry.can_repair(1, 4));
 }
 
+void test_radix_retirement() {
+  ait::RuntimeConfig rt;
+  rt.radix_ram_target_pct = 0;
+  rt.radix_ram_bytes = 16;
+  rt.radix_nvme_max_bytes = 0;
+  rt.radix_nvme_dir.clear();
+  ait::host::RadixPrefixCache cache;
+  CHECK(cache.init(ait::ModelConfig{}, rt));
+  const std::vector<int32_t> a{1, 2}, b{1, 2, 3, 4}, c{1, 2, 3, 5}, d{9};
+  auto put = [&](const std::vector<int32_t>& key, uint8_t value) {
+    uint64_t id = 0;
+    CHECK(cache.insert_snapshot(key.data(), static_cast<int32_t>(key.size()),
+                                std::vector<uint8_t>(4, value), std::vector<uint8_t>(4, value), &id));
+    CHECK(id != 0);
+    return id;
+  };
+  auto get = [&](const std::vector<int32_t>& key) {
+    return cache.lookup(key.data(), static_cast<int32_t>(key.size())).snapshot_id;
+  };
+  const auto root_id = put(a, 11);
+  ait::host::RadixSnapshot retained;
+  CHECK(cache.acquire_snapshot(root_id, 4, 4, retained));
+  const auto b_id = put(b, 22);
+  CHECK(get(c) == root_id && get(b) == b_id);
+  const auto c_id = put(c, 33);
+  CHECK(!get(a) && get(b) == b_id && get(c) == c_id);
+  CHECK(cache.stats().snapshot_count == 2 && cache.stats().trie_nodes == 3);
+  const auto d_id = put(d, 44);
+  CHECK(!get(b) && get(c) == c_id && get(d) == d_id);
+  CHECK(cache.stats().trie_nodes == 2);
+  CHECK(retained.deltanet->front() == 11 && retained.qsa_kv->back() == 11);
+  ait::host::RadixSnapshot gone;
+  CHECK(!cache.acquire_snapshot(root_id, 4, 4, gone));
+  for (int i = 0; i < 512; ++i) {
+    const auto replacement = put(c, static_cast<uint8_t>(i));
+    CHECK(get(c) == replacement);
+    CHECK(cache.stats().snapshot_count == 2);
+  }
+  CHECK(cache.stats().trie_nodes == 1);
+  const auto good = get(c);
+  uint64_t rejected = good;
+  CHECK(!cache.insert_snapshot(c.data(), 4, std::vector<uint8_t>(17), {}, &rejected));
+  CHECK(!rejected && get(c) == good);
+  for (int i = 0; i < 512; ++i) {
+    const std::vector<int32_t> key{1, 2, 3, i + 100};
+    const auto current = put(key, 55);
+    CHECK(get(key) == current);
+    CHECK(cache.stats().snapshot_count == 2 && cache.stats().trie_nodes == 3);
+  }
+  cache.shutdown();
+
+  // Force disk-only inserts. One file fits. The second evicts the first,
+  // including its branch in the trie. A failed write must retire its entry.
+  rt.radix_nvme_dir = "/tmp/ait_test_retirement_" + std::to_string(::getpid());
+  std::filesystem::remove_all(rt.radix_nvme_dir);
+  rt.radix_ram_bytes = 0;
+  rt.radix_nvme_max_bytes = 4 * 4096;
+  CHECK(cache.init(ait::ModelConfig{}, rt));
+  auto wait_until = [](auto predicate) {
+    for (int i = 0; i < 500 && !predicate(); ++i)
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(predicate());
+  };
+  put(b, 66);
+  const auto disk_id = put(c, 77);
+  wait_until([&] { return get(c) == disk_id; });
+  CHECK(!get(b) && cache.stats().snapshot_count == 1 && cache.stats().trie_nodes == 1);
+  CHECK(cache.stats().l2_nvme_bytes == rt.radix_nvme_max_bytes);
+  CHECK(!cache.insert_snapshot(c.data(), 4, std::vector<uint8_t>(4097), {1}, &rejected));
+  CHECK(!rejected && get(c) == disk_id);
+  CHECK(cache.acquire_snapshot(disk_id, 4, 4, retained));
+  CHECK(retained.deltanet->front() == 77 && retained.qsa_kv->back() == 77);
+  std::filesystem::remove_all(rt.radix_nvme_dir);
+  put(d, 88);
+  wait_until([&] { return cache.stats().snapshot_count == 1; });
+  CHECK(!get(d) && cache.stats().trie_nodes == 1);
+  cache.shutdown();
+  std::cout << "[PASS] Radix snapshot retirement, replacement, failed writes and trie pruning\n";
+}
+
 void test_radix_prefix_cache() {
   const std::string dir = "/tmp/ait_test_radix_" + std::to_string(::getpid());
   std::filesystem::remove_all(dir);
@@ -2516,6 +2596,7 @@ int main() {
   test_prefill_checkpoints();
   test_idle_prompt();
   test_radix_prefix_cache();
+  test_radix_retirement();
   test_vision_preproc_and_mrope();
   test_vision_formats_tiling_and_safety();
   test_tokenizer_and_stream_parser();

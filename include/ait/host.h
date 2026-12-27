@@ -191,6 +191,8 @@ struct RadixCacheStats {
   uint64_t l1_ram_bytes = 0;
   uint64_t l2_nvme_bytes = 0;
   double hit_rate = 0.0;
+  uint64_t snapshot_count = 0;  // Includes pending writes.
+  uint64_t trie_nodes = 0;      // Excludes the permanent root.
 };
 
 // Keep both buffers alive through the last GPU upload, even after LRU eviction.

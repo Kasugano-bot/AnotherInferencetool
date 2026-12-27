@@ -129,6 +129,7 @@ struct SnapshotEntry {
   std::shared_ptr<std::vector<uint8_t>> qsa_kv_ram;
 
   // Tier-2 NVMe file metadata
+  bool flush_pending = false;
   bool on_nvme = false;
   std::string nvme_path;
   uint64_t nvme_file_bytes = 0;
@@ -171,6 +172,7 @@ struct RadixPrefixCache::Impl {
 
   mutable std::mutex mu;
   std::unique_ptr<RadixNode> root = std::make_unique<RadixNode>();
+  uint64_t trie_nodes = 0;
   std::unordered_map<uint64_t, std::unique_ptr<SnapshotEntry>> snapshots;
   std::list<uint64_t> l1_lru;  // front = MRU, back = LRU
   std::list<uint64_t> l2_lru;  // front = MRU, back = LRU
@@ -225,6 +227,7 @@ struct RadixPrefixCache::Impl {
         leaf->edge_tokens.assign(tokens + pos, tokens + len);
         leaf->snapshot_id = snap_id;
         cur->children[key] = std::move(leaf);
+        ++trie_nodes;
         return;
       }
       RadixNode* child = it->second.get();
@@ -256,12 +259,58 @@ struct RadixPrefixCache::Impl {
           branch->edge_tokens.assign(tokens + pos, tokens + len);
           branch->snapshot_id = snap_id;
           split->children[tokens[pos]] = std::move(branch);
+          ++trie_nodes;
         }
         it->second = std::move(split);
+        ++trie_nodes;
         return;
       }
     }
     cur->snapshot_id = snap_id;
+  }
+
+  // Called with mu held. The LRU can still contain older snapshots of the
+  // same key. Only unlink a node if it still names this particular version.
+  void trie_erase_locked(const SnapshotEntry& entry) {
+    std::vector<RadixNode*> parents;
+    auto* cur = root.get();
+    const auto& tokens = entry.tokens;
+    size_t pos = 0;
+    while (pos < tokens.size()) {
+      auto it = cur->children.find(tokens[pos]);
+      if (it == cur->children.end()) return;
+      parents.push_back(cur);
+      cur = it->second.get();
+      const auto& edge = cur->edge_tokens;
+      if (edge.size() > tokens.size() - pos ||
+          !std::equal(edge.begin(), edge.end(), tokens.data() + pos)) return;
+      pos += edge.size();
+    }
+    if (cur->snapshot_id != entry.id) return;
+    cur->snapshot_id = 0;
+    while (!parents.empty() && !cur->snapshot_id && cur->children.size() <= 1) {
+      if (!cur->children.empty()) {
+        auto child = std::move(cur->children.begin()->second);
+        cur->edge_tokens.insert(cur->edge_tokens.end(), child->edge_tokens.begin(),
+                                child->edge_tokens.end());
+        cur->snapshot_id = child->snapshot_id;
+        cur->children = std::move(child->children);
+        --trie_nodes;
+        break;
+      }
+      const int32_t key = cur->edge_tokens.front();
+      cur = parents.back();
+      parents.pop_back();
+      cur->children.erase(key);
+      --trie_nodes;
+    }
+  }
+
+  void drop_if_unused_locked(SnapshotEntry& entry) {
+    if (entry.in_l1_ram || entry.on_nvme || entry.flush_pending) return;
+    const uint64_t id = entry.id;
+    trie_erase_locked(entry);
+    snapshots.erase(id);
   }
 
   void evict_l1_if_needed_locked() {
@@ -292,6 +341,7 @@ struct RadixPrefixCache::Impl {
         freed_bytes += sz;
       }
       l1_lru.pop_back();
+      drop_if_unused_locked(entry);
     }
   }
 
@@ -310,9 +360,7 @@ struct RadixPrefixCache::Impl {
         entry.on_nvme = false;
         entry.nvme_file_bytes = 0;
       }
-      if (!entry.in_l1_ram) {
-        snapshots.erase(it);
-      }
+      drop_if_unused_locked(entry);
     }
   }
 
@@ -394,13 +442,17 @@ struct RadixPrefixCache::Impl {
         flush_queue.pop_front();
       }
       uint64_t file_bytes = 0;
-      if (write_snapshot_file(task, file_bytes)) {
+      const bool written = write_snapshot_file(task, file_bytes);
+      {
         std::lock_guard<std::mutex> lock(mu);
         auto it = snapshots.find(task.snapshot_id);
         if (it != snapshots.end()) {
           auto& e = *it->second;
-          if (task.payload_crc64 != 0) e.payload_crc64 = task.payload_crc64;
-          if (!e.on_nvme) {
+          e.flush_pending = false;
+          if (!written) {
+            drop_if_unused_locked(e);
+          } else if (!e.on_nvme) {
+            e.payload_crc64 = task.payload_crc64;
             e.on_nvme = true;
             e.nvme_path = task.final_path;
             e.nvme_file_bytes = file_bytes;
@@ -508,6 +560,7 @@ struct RadixPrefixCache::Impl {
                               ? (l2_nvme_bytes - prev.nvme_file_bytes)
                               : 0;
         }
+        trie_erase_locked(prev);
         snapshots.erase(existing);
       }
 
@@ -870,31 +923,38 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
 
   const size_t deltanet_bytes = deltanet.size();
   const size_t qsa_kv_bytes = qsa_kv.size();
+  const uint64_t total_sz = deltanet_bytes + qsa_kv_bytes;
+  const uint64_t disk_sz = kPageAlign + align_up_page(sizeof(int32_t) * static_cast<size_t>(len)) +
+                           align_up_page(deltanet_bytes) + align_up_page(qsa_kv_bytes);
+  const bool persist = !impl_->nvme_dir.empty() && disk_sz <= impl_->l2_max_bytes;
+  if (!persist && total_sz > impl_->l1_max_bytes) {
+    return Status::error("Radix snapshot exceeds both RAM and NVMe budgets");
+  }
   auto dn_buf = std::make_shared<std::vector<uint8_t>>(std::move(deltanet));
   auto qsa_buf = std::make_shared<std::vector<uint8_t>>(std::move(qsa_kv));
-  std::vector<int32_t> tok_vec(token_ids, token_ids + len);
 
   Impl::FlushTask task;
+  auto entry = std::make_unique<SnapshotEntry>();
+  entry->tokens.assign(token_ids, token_ids + len);
+  if (persist) task.tokens = entry->tokens;
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
     const uint64_t snap_id = impl_->next_snapshot_id++;
-    auto entry = std::make_unique<SnapshotEntry>();
     entry->id = snap_id;
-    entry->tokens = tok_vec;
     entry->deltanet_bytes = deltanet_bytes;
     entry->qsa_kv_bytes = qsa_kv_bytes;
     entry->payload_crc64 = 0;  // Computed off-thread by background NVMe flusher
 
-    if (!impl_->nvme_dir.empty() && impl_->l2_max_bytes > 0) {
+    if (persist) {
+      // L1 eviction may run before the writer even obtains a queue slot.
+      entry->flush_pending = true;
       task.snapshot_id = snap_id;
       task.final_path = impl_->nvme_dir + "/snap_" + std::to_string(snap_id) + ".aitrad";
-      task.tokens = std::move(tok_vec);
       task.deltanet = dn_buf;
       task.qsa_kv = qsa_buf;
       task.payload_crc64 = 0;
     }
 
-    const uint64_t total_sz = deltanet_bytes + qsa_kv_bytes;
     if (total_sz <= impl_->l1_max_bytes) {
       entry->deltanet_ram = std::move(dn_buf);
       entry->qsa_kv_ram = std::move(qsa_buf);
@@ -909,6 +969,9 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
     impl_->trie_insert_locked(token_ids, len, snap_id);
     impl_->snapshots[snap_id] = std::move(entry);
     impl_->evict_l1_if_needed_locked();
+    if (!persist && !impl_->snapshots.count(snap_id)) {
+      return Status::error("Insufficient free RAM for radix snapshot");
+    }
     if (inserted_id) *inserted_id = snap_id;
   }
 
@@ -924,7 +987,17 @@ Status RadixPrefixCache::insert_snapshot(const int32_t* token_ids, int32_t len,
         return writer.stop_flusher || writer.flush_bytes == 0 ||
                (bytes <= Impl::kFlushBudget && writer.flush_bytes <= Impl::kFlushBudget - bytes);
       });
-      if (writer.stop_flusher) return Status::error("Radix NVMe writer stopped");
+      if (writer.stop_flusher) {
+        flock.unlock();
+        std::lock_guard<std::mutex> lock(writer.mu);
+        auto it = writer.snapshots.find(task.snapshot_id);
+        if (it != writer.snapshots.end()) {
+          it->second->flush_pending = false;
+          writer.drop_if_unused_locked(*it->second);
+        }
+        if (inserted_id) *inserted_id = 0;
+        return Status::error("Radix NVMe writer stopped");
+      }
       writer.flush_queue.push_back(std::move(task));
       writer.flush_bytes += bytes;
     }
@@ -941,6 +1014,8 @@ RadixCacheStats RadixPrefixCache::stats() const {
   st.hits = impl_->hits;
   st.l1_ram_bytes = impl_->l1_ram_bytes;
   st.l2_nvme_bytes = impl_->l2_nvme_bytes;
+  st.snapshot_count = impl_->snapshots.size();
+  st.trie_nodes = impl_->trie_nodes;
   if (impl_->lookups > 0) {
     st.hit_rate = static_cast<double>(impl_->hits) / static_cast<double>(impl_->lookups);
   }
