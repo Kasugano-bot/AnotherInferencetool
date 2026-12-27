@@ -1,4 +1,5 @@
 import { normalizeTelemetry } from './normalize';
+import { postChat } from './chatTransport';
 import type {
   BenchmarkRequest,
   BenchmarkResult,
@@ -493,12 +494,11 @@ export async function streamChatCompletion(
     body.enable_search = true;
   }
 
-  const res = await fetch('/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  });
+  const res = await postChat(
+    JSON.stringify(body),
+    history.some((turn) => !!turn.attachments?.length),
+    signal
+  );
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

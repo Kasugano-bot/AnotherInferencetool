@@ -8,6 +8,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test": "node --test scripts/test-chat-transport.mjs",
     "preview": "vite preview",
     "mock": "node scripts/mock-server.mjs"
   },

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = path.resolve(__dirname, '../dist');
@@ -228,14 +229,12 @@ setInterval(() => {
   }
 }, 250);
 
-function readBody(req) {
-  return new Promise((resolve) => {
-    let data = '';
-    req.on('data', (chunk) => {
-      data += chunk;
-    });
-    req.on('end', () => resolve(data));
-  });
+async function readBody(req, encoding = 'identity') {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const data = Buffer.concat(chunks);
+  const raw = encoding === 'gzip' ? gunzipSync(data, { maxOutputLength: 128 * 1024 * 1024 }) : data;
+  return raw.toString('utf8');
 }
 
 function sendJson(res, status, obj) {
@@ -525,8 +524,19 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/v1/chat/completions' && req.method === 'POST') {
-    const raw = await readBody(req);
-    return handleChatStream(JSON.parse(raw || '{}'), res);
+    const encoding = req.headers['content-encoding'] || 'identity';
+    if (encoding !== 'identity' && encoding !== 'gzip') {
+      req.resume();
+      return sendJson(res, 415, { error: 'Unsupported Content-Encoding' });
+    }
+    let body;
+    try {
+      const data = await readBody(req, encoding);
+      body = JSON.parse(data || '{}');
+    } catch {
+      return sendJson(res, 400, { error: 'Malformed chat request' });
+    }
+    return handleChatStream(body, res);
   }
 
   const safePath = path.normalize(pathname === '/' ? '/index.html' : pathname).replace(/^(\.\.[/\\])+/, '');

@@ -1701,7 +1701,18 @@ progress.meter::-moz-progress-bar {
 .msg-user-text {
   margin: 0;
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
   color: var(--text-primary);
+}
+
+.msg-long-input > summary {
+  color: var(--accent-cyan);
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.msg-long-input[open] > summary {
+  margin-bottom: 0.5rem;
 }
 
 .msg-media-grid {

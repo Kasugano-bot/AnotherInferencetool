@@ -87,6 +87,12 @@ class ConsoleApp {
       this.selectTab('tab-playground', false);
     }
 
+    // A page in the back/forward cache can hold its HTTP/1.1 event stream.
+    // Release the connection on navigation and reopen it when restored.
+    window.addEventListener('pagehide', () => this.streamClient.stop());
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) this.streamClient.start();
+    });
     this.streamClient.start();
 
     // 供自动化测试检查视图状态（仅真实交互，不含任何假数据模式）

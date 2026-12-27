@@ -334,6 +334,7 @@ export interface WebCitation {
 export interface ChatResponseMetrics {
   profile?: string;
   ttftMs: number;
+  firstContentMs?: number;
   prefillTps: number | null;
   decodeTps: number;
   rawTpsNoMtp: number | null;

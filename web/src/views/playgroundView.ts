@@ -16,6 +16,12 @@ export interface PlaygroundHostContext {
 }
 
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MiB client upload guard
+const COLLAPSE_INPUT_CHARS = 64 * 1024;
+
+function formatLatency(ms: number): string {
+  if (ms >= 1000) return `${(ms / 1000).toFixed(2)} s`;
+  return `${ms.toFixed(ms < 1 ? 2 : 1)} ms`;
+}
 
 const REASONING_OPTIONS: Array<{ value: ReasoningEffort; label: string; desc: string }> = [
   { value: 'off', label: '关闭 (off)', desc: '直接输出回答，不开启思考链' },
@@ -563,6 +569,8 @@ export class PlaygroundView {
 
   private async handleSend(): Promise<void> {
     if (this.isStreaming) return;
+    const submittedAt = performance.now();
+    let firstContentMs: number | undefined;
     const text = this.textareaEl.value.trim();
     if (!text && this.attachments.length === 0) return;
 
@@ -642,6 +650,9 @@ export class PlaygroundView {
         this.settings,
         {
           onDelta: ({ text: nextText, reasoning, toolCalls, webSearchStatus, citations }) => {
+            if (firstContentMs === undefined && nextText.trimStart()) {
+              firstContentMs = performance.now() - submittedAt;
+            }
             assistantMsg.text = nextText;
             assistantMsg.reasoning = reasoning;
             assistantMsg.toolCalls = toolCalls;
@@ -655,7 +666,10 @@ export class PlaygroundView {
             assistantMsg.toolCalls = toolCalls;
             assistantMsg.webSearchStatus = webSearchStatus;
             assistantMsg.citations = citations;
-            assistantMsg.metrics = metrics;
+            assistantMsg.metrics = {
+              ...metrics,
+              firstContentMs: firstContentMs ?? (finalText.trimStart() ? performance.now() - submittedAt : undefined),
+            };
             assistantMsg.streaming = false;
             this.updateAssistantElement(assistantEl, assistantMsg);
           },
@@ -728,7 +742,19 @@ export class PlaygroundView {
         const body = document.createElement('p');
         body.className = 'msg-user-text';
         body.textContent = msg.text;
-        article.appendChild(body);
+        if (msg.text.length >= COLLAPSE_INPUT_CHARS) {
+          // Defer layout of thousands of lines. Keep the complete text available
+          // to expand and pass the original string to the model.
+          const details = document.createElement('details');
+          details.className = 'msg-long-input';
+          const summary = document.createElement('summary');
+          const ending = msg.text.slice(-120).replace(/^[\uDC00-\uDFFF]/, '').trimStart();
+          summary.textContent = `完整输入 · …${ending}`;
+          details.append(summary, body);
+          article.appendChild(details);
+        } else {
+          article.appendChild(body);
+        }
       }
     } else {
       article.innerHTML = `
@@ -756,7 +782,8 @@ export class PlaygroundView {
     }
 
     this.streamEl.appendChild(article);
-    this.scrollStreamToBottom();
+    // handleSend appends both messages synchronously. Force layout once.
+    if (msg.role === 'assistant') this.scrollStreamToBottom();
     return article;
   }
 
@@ -834,7 +861,12 @@ export class PlaygroundView {
         this.renderQueue.delete(mdBody);
       }
       renderMdNow();
-    } else if (!this.renderQueue.has(mdBody)) {
+    } else if (!mdBody.dataset.started && msg.text.trimStart()) {
+      // Only batch subsequent changes. Reasoning and tool events can arrive
+      // before the first visible piece of the answer.
+      mdBody.dataset.started = '1';
+      renderMdNow();
+    } else if (mdBody.dataset.started && !this.renderQueue.has(mdBody)) {
       const timer = window.setTimeout(() => {
         this.renderQueue.delete(mdBody);
         renderMdNow();
@@ -922,11 +954,15 @@ export class PlaygroundView {
     if (msg.metrics) {
       const m = msg.metrics;
       metricsBar.hidden = false;
-      const ttftLabel =
-        m.ttftMs >= 1000 ? `${(m.ttftMs / 1000).toFixed(2)} s` : `${m.ttftMs.toFixed(0)} ms`;
-      const pills: string[] = [
-        `<span class="metric-chip chip-cyan">首字延迟 ${ttftLabel}</span>`,
-      ];
+      const pills: string[] = [];
+      if (m.firstContentMs !== undefined) {
+        pills.push(
+          `<span class="metric-chip chip-cyan" title="从提交到浏览器收到第一段非空正文，含网络和思考时间">正文到达 ${formatLatency(m.firstContentMs)}</span>`
+        );
+      }
+      pills.push(
+        `<span class="metric-chip" title="首个 token 可能是思考内容">首 token ${formatLatency(m.ttftMs)}</span>`
+      );
       if (m.prefillTps !== null && m.prefillTps > 0) {
         pills.push(
           `<span class="metric-chip">预填充 ${Math.round(m.prefillTps).toLocaleString('zh-CN')} tok/s</span>`
