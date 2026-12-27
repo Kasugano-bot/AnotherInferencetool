@@ -234,6 +234,80 @@ void assert_cos(const char* name, const std::vector<float>& got, const std::vect
 // ===========================================================================
 // TEST 1: Dual-GPU PHB Spin-Wait AllReduce + CUDA Graph Capture + Latency Bench
 // ===========================================================================
+// Exercise consecutive mailbox epochs with dissimilar window sizes.
+void test_prefill_comm() {
+  int devices = 0;
+  CHECK_CUDA(cudaGetDeviceCount(&devices));
+  if (devices < 2) {
+    std::printf("  [SKIP] prefill all-reduce requires two GPUs\n");
+    return;
+  }
+  comm::DualGpuComm comm;
+  CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
+  CudaStream streams[2];
+  CHECK_OK(streams[0].create(0));
+  CHECK_OK(streams[1].create(1));
+  constexpr int H = 2048, HC = 4;
+  for (const int tokens : {32, 33, 127, 256, 511, 1024, 2048, 2047}) {
+    DevBuf<uint16_t> a(tokens * H, 0), b(tokens * H, 1);
+    DevBuf<uint16_t> y0(tokens * H * HC, 0), y1(tokens * H * HC, 1);
+    DevBuf<float> inj0(tokens * HC, 0), inj1(tokens * HC, 1);
+    a.copy_from(to_bf16_vec(rand_vec(a.count, 3191 + tokens, 0.3f)));
+    b.copy_from(to_bf16_vec(rand_vec(b.count, 7793 + tokens, 0.3f)));
+    const auto inj = rand_vec(tokens * HC, 512, 0.2f);
+    inj0.copy_from(inj);
+    inj1.copy_from(inj);
+    y0.copy_from_zero();
+    y1.copy_from_zero();
+    CudaGraph graphs[2];
+    constexpr int calls = 10;
+    for (int g = 0; g < 2; ++g) {
+      CHECK_CUDA(cudaSetDevice(g));
+      CHECK_OK(graphs[g].begin_capture(streams[g]));
+      for (int i = 0; i < calls; ++i) {
+        CHECK_OK(comm.all_reduce_hc_inject_bf16(g, g ? b.ptr : a.ptr, g ? inj1.ptr : inj0.ptr,
+                                                g ? y1.ptr : y0.ptr, tokens, H, HC,
+                                                streams[g].native_handle()));
+      }
+      CHECK_OK(graphs[g].end_capture(streams[g]));
+    }
+    auto replay = [&]() {
+      for (int g = 0; g < 2; ++g) {
+        CHECK_CUDA(cudaSetDevice(g));
+        CHECK_OK(graphs[g].launch(streams[g]));
+      }
+      CHECK_OK(streams[0].synchronize());
+      CHECK_OK(streams[1].synchronize());
+    };
+    replay();
+    const auto ref = y0.copy_to();
+    if (ref != y1.copy_to() || std::all_of(ref.begin(), ref.end(), [](uint16_t x) { return x == 0; })) {
+      std::fprintf(stderr, "FAIL: prefill all-reduce rank mismatch at T=%d\n", tokens);
+      std::exit(1);
+    }
+    uint64_t digest = 1469598103934665603ULL;
+    for (auto x : ref) digest = (digest ^ x) * 1099511628211ULL;
+    y0.copy_from_zero();
+    y1.copy_from_zero();
+    replay();
+    if (ref != y0.copy_to() || ref != y1.copy_to()) {
+      std::fprintf(stderr, "FAIL: prefill all-reduce replay mismatch at T=%d\n", tokens);
+      std::exit(1);
+    }
+    constexpr int repeats = 7;
+    double times[repeats];
+    for (double& time : times) {
+      const auto start = std::chrono::steady_clock::now();
+      replay();
+      time = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start)
+                 .count() / calls;
+    }
+    std::sort(times, times + repeats);
+    std::printf("  [BENCH] prefill all-reduce T=%d %.2f us digest=%016llx\n", tokens,
+                times[repeats / 2], static_cast<unsigned long long>(digest));
+  }
+}
+
 void test_dual_gpu_comm() {
   std::printf("\n=== TEST 1: Dual-GPU PHB Spin-Wait AllReduce & CUDA Graph ===\n");
   int dev_count = 0;
@@ -1805,6 +1879,19 @@ void test_perf_and_graph_regressions() {
       for (int i = 0; i < 100; ++i) CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count, cs));
       CHECK_OK(ev1.record(strm)); CHECK_OK(ev1.synchronize());
       double us = CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / 100.0;
+      if (M == 4) {
+        const auto batch = dc.copy_to();
+        for (int row = 0; row < M; ++row) {
+          auto single = vc.slice_dim0(row, 1);
+          CHECK_OK(kernels::ops::quant_linear_bf16(va.slice_dim0(row, 1), desc, single,
+                                                     false, ws.ptr, ws.count, cs));
+        }
+        CHECK_OK(strm.synchronize());
+        if (batch != dc.copy_to()) {
+          std::fprintf(stderr, "FAIL: W8 single-token GEMV differs from batched output\n");
+          std::exit(1);
+        }
+      }
       double gbps = (double(N) * K / 1e9) / (us / 1e6);
       std::printf("  [BENCH]  Batched W8A16 GEMV (M=%d, 4096x2048): %.2f us  (%.1f GB/s)\n", M, us, gbps);
     }
@@ -2243,6 +2330,10 @@ void test_continuous_batching_b1_b4() {
         CHECK_OK(kernels::deltanet::deltanet_decode_step(q1, z1, vcw, a1, b1, valog, vdtb, vnw, st1, o1, p, cs));
       }
       CHECK_OK(strm.synchronize());
+      if (dout_bat.copy_to() != dout_ref.copy_to() || d_ssm_bat.copy_to() != d_ssm_ref.copy_to()) {
+        std::fprintf(stderr, "FAIL: DeltaNet B=4 output or SSM differs from solo at step %d\n", step);
+        std::exit(1);
+      }
       min_cos = std::min(min_cos, cosine_sim(from_bf16_vec(dout_bat.copy_to()),
                                              from_bf16_vec(dout_ref.copy_to())));
     }
@@ -2544,6 +2635,10 @@ void test_continuous_batching_b1_b4() {
             vq1, vg1, refs[sl]->cache, vs1, vo1, qsa_scale, ws.ptr, ws.count, cs));
       }
       CHECK_OK(strm.synchronize());
+      if (dout_b.copy_to() != dout_r.copy_to()) {
+        std::fprintf(stderr, "FAIL: QSA B=4 (%s) differs from solo\n", kv_mode_name(mode));
+        std::exit(1);
+      }
       min_step_cos = std::min(min_step_cos, cosine_sim(from_bf16_vec(dout_b.copy_to()),
                                                        from_bf16_vec(dout_r.copy_to())));
       for (int s = 0; s < 4; ++s) cur_sp[s] = cur_sl[s];
@@ -3898,13 +3993,72 @@ void test_decode_turbo_kernels() {
 // TEST 10: Track B — Fused AllReduce + HC-4 Inject + HC-PreMix (W8A16, W4A16, BF16)
 //          + Turbocharged M=6..16 W8A16 TC Decode Parity, Bit-Exactness & Perf!
 // ===========================================================================
-void test_v2_comm_and_w8a16_tc() {
+void test_single_row_projections() {
+  constexpr int K = 2048;
+  CudaStream stream;
+  CHECK_OK(stream.create(0));
+  DevBuf<uint8_t> ws(4ULL << 20);
+  DevBuf<uint16_t> a(2 * K);
+  auto row = to_bf16_vec(rand_vec(2 * K, 401));
+  std::copy_n(row.begin(), K, row.begin() + K);
+  a.copy_from(row);
+  std::mt19937 rng(1785);
+  for (const int N : {256, 640, 2048, 4096}) {
+    DevBuf<uint16_t> result(N * 2), bias(N);
+    bias.copy_from(to_bf16_vec(rand_vec(N, 905, 0.2f)));
+    for (bool w4 : {false, true}) {
+      const int g = w4 ? 64 : 128;
+      DevBuf<uint32_t> q(N * K / (w4 ? 8 : 4));
+      DevBuf<uint16_t> sc(N * K / g);
+      std::vector<uint32_t> words(q.count);
+      for (auto& word : words) word = rng();
+      q.copy_from(words);
+      std::vector<uint16_t> scales(sc.count);
+      for (auto& scale : scales) scale = f32_to_f16_bits((1 + rng() % 77) * (w4 ? 0.0009f : 0.00004f));
+      sc.copy_from(scales);
+      QuantLinearDesc desc{w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128,
+                           K,
+                           N,
+                           g,
+                           w4 ? TensorView::make_contiguous(q.ptr, {K / 16, N * 2}, DType::UINT32)
+                              : TensorView::make_contiguous(q.ptr, {N, K}, DType::INT8),
+                           w4 ? TensorView::make_contiguous(sc.ptr, {K / g, N}, DType::FP16)
+                              : TensorView::make_contiguous(sc.ptr, {N, K / g}, DType::FP16),
+                           {},
+                           {},
+                           {}};
+      auto run = [&](int m) {
+        auto va = TensorView::make_contiguous(a.ptr, {m, K}, DType::BF16);
+        auto vc = TensorView::make_contiguous(result.ptr, {m, N}, DType::BF16);
+        result.copy_from_zero();
+        CHECK_OK(kernels::ops::quant_linear_bf16(va, desc, vc, false, ws.ptr, ws.count,
+                                                 stream.native_handle()));
+        CHECK_OK(stream.synchronize());
+        return result.copy_to();
+      };
+      for (int pass = 0; pass < 2; ++pass) {
+        if (pass) desc.bias = TensorView::make_contiguous(bias.ptr, {N}, DType::BF16);
+        const auto single = run(1), both = run(2);
+        for (int i = 0; i < N; ++i) {
+          if (single[i] != both[i] || single[i] != both[i + N]) {
+            std::fprintf(stderr, "W%d single-row projection mismatch N=%d bias=%d i=%d\n", w4 ? 4 : 8, N,
+                         pass, i);
+            std::exit(1);
+          }
+        }
+      }
+    }
+  }
+  std::printf("  [PARITY] W8/W4 single-row projections match both batched rows exactly PASS\n");
+}
+
+void test_v2_comm_and_w8a16_tc(bool hc_only = false) {
   std::printf("\n=== TEST 10: Fused AllReduce+HC-PreMix (T=1..16) & M=6..16 W8A16 TC ===\n");
 
   // -------------------------------------------------------------------------
   // 10a. Turbocharged M=6..16 W8A16 TC Parity (ALL Qwen4 shapes, INT8 & FP8, bias & no-bias)
   // -------------------------------------------------------------------------
-  {
+  if (!hc_only) {
     CHECK_CUDA(cudaSetDevice(0));
     CudaStream strm;
     CHECK_OK(strm.create(0));
@@ -4168,6 +4322,7 @@ void test_v2_comm_and_w8a16_tc() {
     auto fmx1 = (mode == 0) ? make_hc_w8(1, false) : make_hc_w4(1, false);
 
     for (int32_t T : {1, 5, 8, 12, 16}) {
+      if (hc_only && T > 5) continue;
       auto p0_16 = to_bf16_vec(rand_vec(T * H, 12000 + mode * 100 + T, 0.3f));
       auto p1_16 = to_bf16_vec(rand_vec(T * H, 12100 + mode * 100 + T, 0.3f));
       auto hc_init = to_bf16_vec(rand_vec(T * HCD, 12200 + mode * 100 + T, 0.4f));
@@ -4236,6 +4391,68 @@ void test_v2_comm_and_w8a16_tc() {
       if (c_hc < 0.99999 || c_x < 0.99995 || c_inj < 0.99999) {
         std::fprintf(stderr, "FATAL: Fused AR+HC-PreMix parity failed!\n");
         std::exit(1);
+      }
+
+
+      if (T == 1 && mode == 0) {
+        // Each epoch carries new data. Alternate the late device, interleave
+        // ordinary mailbox traffic, then abort one unpaired call and reset.
+        auto launch = [&](int rank) {
+          CHECK_CUDA(cudaSetDevice(rank));
+          if (rank == 0) {
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                0, fp0.ptr, finj0.ptr, fhc0.ptr, hc0, eps, vfx0, vfinj0, 1,
+                ws0.ptr, ws0.count, s0.native_handle()));
+          } else {
+            CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+                1, fp1.ptr, finj1.ptr, fhc1.ptr, hc1, eps, vfx1, vfinj1, 1,
+                ws1.ptr, ws1.count, s1.native_handle()));
+          }
+        };
+        for (int turn = 0; turn < 128; ++turn) {
+          if (turn == 64) {
+            comm.signal_abort();
+            launch(0);
+            CHECK_OK(s0.synchronize());
+            if (!comm.is_aborted_or_timed_out()) std::exit(1);
+            CHECK_OK(comm.reset_state());
+          } else if (turn % 9 == 0) {
+            CHECK_OK(comm.barrier(0, s0.native_handle()));
+            CHECK_OK(comm.barrier(1, s1.native_handle()));
+            CHECK_OK(s0.synchronize());
+            CHECK_OK(s1.synchronize());
+          }
+          auto a = to_bf16_vec(rand_vec(H, 7800 + turn));
+          auto b = to_bf16_vec(rand_vec(H, 8100 + turn));
+          fp0.copy_from(a);
+          fp1.copy_from(b);
+          fhc0.copy_from_zero();
+          fhc1.copy_from_zero();
+          finj0.copy_from(std::vector<float>(HC, 1.0f));
+          finj1.copy_from(std::vector<float>(HC, 1.0f));
+          launch(turn & 1);
+          if (turn % 5 == 0) std::this_thread::sleep_for(std::chrono::microseconds(80));
+          launch(1 - (turn & 1));
+          CHECK_OK(s0.synchronize());
+          CHECK_OK(s1.synchronize());
+          const auto x = fhc0.copy_to(), y = fhc1.copy_to();
+          if (comm.is_aborted_or_timed_out() || x != y) {
+            std::fprintf(stderr, "HC mailbox rank mismatch at turn %d\n", turn);
+            std::exit(1);
+          }
+          for (int i = 0; i < H; ++i) {
+            const float sum = bf16_bits_to_f32(a[i]) + bf16_bits_to_f32(b[i]);
+            for (int j = 0; j < HC; ++j) {
+              if (x[j * H + i] != f32_to_bf16_bits(sum)) {
+                std::fprintf(stderr, "Stale HC word at turn %d, index %d\n", turn, i);
+                std::exit(1);
+              }
+            }
+          }
+        }
+        fp0.copy_from(p0_16);
+        fp1.copy_from(p1_16);
+        std::printf("  [PARITY] HC changing payloads, skew, abort and reset exact PASS\n");
       }
 
       // Verify T=5 is 100% BIT-EXACT with 5x T=1 across wide-range multi-seed inputs + final_hc_mixer!
@@ -4339,6 +4556,7 @@ void test_v2_comm_and_w8a16_tc() {
 
     // CUDA Graph 80x Capture + Replay Benchmark: Fused vs Unfused across T = {1, 5, 8, 12, 16}!
     for (int32_t T : {1, 5, 8, 12, 16}) {
+      if (hc_only && T != 1) continue;
       DevBuf<uint16_t> bp0(T * H, 0), bp1(T * H, 1), bhc0(T * HCD, 0), bhc1(T * HCD, 1);
       DevBuf<uint16_t> bx0(T * H, 0), bx1(T * H, 1);
       DevBuf<float> binj0(T * HC, 0), binj1(T * HC, 1);
@@ -4517,6 +4735,19 @@ void benchmark_long_indexer() {
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--prefill-comm-only") == 0) {
+    test_prefill_comm();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--hc-only") == 0) {
+    test_single_row_projections();
+    test_v2_comm_and_w8a16_tc(true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--batch-only") == 0) {
+    test_continuous_batching_b1_b4();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--indexer-only") == 0) {
     benchmark_long_indexer();
     return 0;
@@ -4531,7 +4762,9 @@ int main(int argc, char** argv) {
   }
   if (argc != 1) return 2;
   test_dual_gpu_comm();
+  test_prefill_comm();
   test_ops_common();
+  test_single_row_projections();
   test_marlin_and_moe();
   test_gated_deltanet();
   test_qsa_sparse_attn();

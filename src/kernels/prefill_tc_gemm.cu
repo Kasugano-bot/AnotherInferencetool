@@ -1053,6 +1053,133 @@ __global__ void __launch_bounds__(kWarpsM * kWarpsN * 32, kMinBlocks) prefill_ma
   }
 }
 
+// Fixed geometry HC-4 projection. Stage a full quantization group at
+// once to amortize synchronization along the long, serial MMA chain.
+template <bool kW4, int kBM>
+__global__ void hc_down_grouped_kernel(const uint16_t* __restrict__ a, const void* __restrict__ weights,
+                                       const __half* __restrict__ scales,
+                                       const __nv_bfloat16* __restrict__ bias, __half* __restrict__ out,
+                                       int M, float factor) {
+  constexpr int K = 8192, N = 256, kBK = 128;
+  // Narrow CTAs keep all SMs busy for a few dozen rows. With more
+  // tokens, widen N on W8 to reduce reads of the normalized stream.
+  constexpr int kThreads = (!kW4 && kBM == 32) ? 256 : 128;
+  constexpr int BN = kW4 ? 64 : kThreads / 4;
+  constexpr int kPipe = (!kW4 && kBM == 16) ? 4 : 2;
+  constexpr int kRows = kBM / 16, kBlks = kW4 ? 2 : 1, kSteps = K / kBK;
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int r = lane >> 2, c = lane & 3;
+  const int m0 = blockIdx.x / (N / BN) * kBM;
+  const int n0 = blockIdx.x % (N / BN) * BN;
+  __shared__ __align__(16) uint16_t sa[kPipe][kBK / 32][kBM][32];
+  __shared__ __align__(16) uint32_t sb[kPipe][kBK / 16][kW4 ? 128 : BN * 4];
+  // Each stage covers eight MMA operations in the same order as the
+  // general GEMM. Duplicate the final valid row into unused lanes.
+  auto issue = [&](int tile, int buf) {
+#pragma unroll
+    for (int i = tid; i < kBM * kBK / 8; i += kThreads) {
+      const int row = i / (kBK / 8), s = (i / 4) % (kBK / 32);
+      const int sc = pf_swz_c8_bk32(row, i % 4);
+      const int gm = m0 + row;
+      pf_cp_async_cg_16(&sa[buf][s][row][sc * 8],
+                        a + min(gm, M - 1) * K + tile * kBK + (i % (kBK / 8)) * 8, 16);
+    }
+#pragma unroll
+    for (int i = tid; i < kBK * BN / (kW4 ? 32 : 16); i += kThreads) {
+      if constexpr (kW4) {
+        const int row = tile * (kBK / 16) + i / 32;
+        pf_cp_async_cg_16(&sb[buf][i / 32][(i % 32) * 4],
+                          static_cast<const uint32_t*>(weights) + row * N * 2 + n0 * 2 + (i % 32) * 4,
+                          16);
+      } else {
+        const int row = i / (kBK / 16), col = i % (kBK / 16);
+        pf_cp_async_cg_16(&sb[buf][col][row * 4],
+                          static_cast<const int8_t*>(weights) + (n0 + row) * K + tile * kBK + col * 16,
+                          16);
+      }
+    }
+    pf_cp_async_commit();
+  };
+  // Two G64 Marlin scale rows, or one row of G128 INT8 scales.
+  constexpr int kScaleRows = kW4 ? 2 : 1;
+  auto load_scales = [&](int tile, __half2(&sc)[kScaleRows][kBlks]) {
+#pragma unroll
+    for (int g = 0; g < kScaleRows; ++g) {
+      if constexpr (kW4) {
+        const auto packed = __ldg(reinterpret_cast<const __half2*>(
+            scales + (tile * kScaleRows + g) * N + n0 + r * 8 + 2 * warp));
+        sc[g][0] = __half2half2(packed.x);
+        sc[g][1] = __half2half2(packed.y);
+      } else {
+        sc[g][0] = __half2half2(__ldg(scales + (n0 + warp * 8 + r) * (K / 128) + tile));
+      }
+    }
+  };
+#pragma unroll
+  for (int i = 0; i < kPipe - 1; i++) issue(i, i);
+  __half2 sc[kScaleRows][kBlks];
+  load_scales(0, sc);
+  uint32_t acc[kRows][kBlks][2] = {};
+  // The block barrier also protects the previous tile before its
+  // buffer is reused. Drain outstanding async groups at the tail.
+  for (int tile = 0; tile < kSteps; ++tile) {
+    const int buf = tile % kPipe;
+    if (tile + kPipe - 2 < kSteps)
+      pf_cp_async_wait<kPipe - 2>();
+    else
+      pf_cp_async_wait<0>();
+    __syncthreads();
+    if (tile + kPipe - 1 < kSteps) issue(tile + kPipe - 1, (tile + kPipe - 1) % kPipe);
+    __half2 next[kScaleRows][kBlks];
+    load_scales((tile + 1) % kSteps, next);
+#pragma unroll
+    for (int kt = 0; kt < kBK / 16; ++kt) {
+      uint32_t fb[kBlks][2];
+      if constexpr (kW4) {
+        uint32_t w = sb[buf][kt][lane * 4 + warp];
+#pragma unroll
+        for (int j = 0; j < kBlks; ++j) {
+          const __half2 b0 = pf_dequant_u4x2_to_f16x2(w >> (8 * j), sc[kt / 4][j]);
+          const __half2 b1 = pf_dequant_u4x2_to_f16x2(w >> (8 * j + 4), sc[kt / 4][j]);
+          fb[j][0] = *reinterpret_cast<const uint32_t*>(&b0);
+          fb[j][1] = *reinterpret_cast<const uint32_t*>(&b1);
+        }
+      } else {
+        const uint16_t* b = reinterpret_cast<const uint16_t*>(&sb[buf][kt][(warp * 8 + r) * 4]) + c;
+        pf_dequant_i8x4_to_f16x2_pair(b[0], b[4], sc[0][0], fb[0][0], fb[0][1]);
+      }
+#pragma unroll
+      for (int i = 0; i < kRows; ++i) {
+        const int row = i * 16 + (lane & 15);
+        const int sc8 = pf_swz_c8_bk32(row, 2 * (kt % 2) + (lane >> 4));
+        uint32_t fa[4];
+        pf_ldmatrix_x4(fa, &sa[buf][kt / 2][row][sc8 * 8]);
+#pragma unroll
+        for (int j = 0; j < kBlks; ++j) pf_mma_m16n8k16_f16_f16(acc[i][j], fa, fb[j]);
+      }
+    }
+#pragma unroll
+    for (int g = 0; g < kScaleRows; ++g)
+#pragma unroll
+      for (int j = 0; j < kBlks; ++j) sc[g][j] = next[g][j];
+  }
+#pragma unroll
+  for (int j = 0; j < kBlks; ++j) {
+    const int n = n0 + (warp * kBlks + j) * 8 + 2 * c;
+    const float2 b =
+        bias ? __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(bias + n)) : make_float2(0, 0);
+#pragma unroll
+    for (int i = 0; i < kRows * 2; ++i) {
+      const int m = m0 + r + i * 8;
+      if (m < M) {
+        const auto v = __half22float2(*reinterpret_cast<const __half2*>(&acc[i / 2][j][i % 2]));
+        *reinterpret_cast<__half2*>(out + m * N + n) =
+            __floats2half2_rn(silu_f32((v.x + b.x) * factor), silu_f32((v.y + b.y) * factor));
+      }
+    }
+  }
+}
+
 // ===========================================================================
 // 3. Fallback Dequantization Kernels (for FP8-E4M3 / odd non-multiple-of-32 shapes)
 // ===========================================================================
@@ -2869,9 +2996,30 @@ Status hc_pre_mix_prefill_fast(const TensorView& hc_stream_in,
       auto st = cuda_status(cudaGetLastError(), "hc_prefill_norm_and_inject_fused_f16");
       if (!st) return st;
 
-      // Launch 2: Register-Fused W8/W4 Down TC GEMM + (1/4)*SiLU (BN=128 reads 33.5 MB h_norm only 2x!)
+      // Keep the wide GEMM on long chunks to minimize reads of h_norm.
       {
-        if (dn_is_w8_i8 && (lowrank % 128) == 0) {
+        const auto& down = hc.input_mix_down;
+        const bool grouped = T <= 768 && hc_dim == 8192 && lowrank == 256 &&
+                             down.scales.dtype == DType::FP16 &&
+                             ((dn_is_w8_i8 && dn_gsize == 128) || (dn_is_w4 && dn_gsize == 64));
+        if (grouped) {
+          const auto* a = static_cast<const uint16_t*>(h_norm_ptr);
+          const auto* scales = down.scales.as<__half>();
+          auto* out = static_cast<__half*>(down_ptr);
+          if (dn_is_w4 && T <= 384) {
+            hc_down_grouped_kernel<true, 16><<<((T + 15) / 16) * 4, 128, 0, stream>>>(
+                a, down.qweight.data, scales, dn_bias, out, T, inv_hc);
+          } else if (dn_is_w4) {
+            hc_down_grouped_kernel<true, 32><<<((T + 31) / 32) * 4, 128, 0, stream>>>(
+                a, down.qweight.data, scales, dn_bias, out, T, inv_hc);
+          } else if (T <= 96) {
+            hc_down_grouped_kernel<false, 16><<<((T + 15) / 16) * 8, 128, 0, stream>>>(
+                a, down.qweight.data, scales, dn_bias, out, T, inv_hc);
+          } else {
+            hc_down_grouped_kernel<false, 32><<<((T + 31) / 32) * 4, 256, 0, stream>>>(
+                a, down.qweight.data, scales, dn_bias, out, T, inv_hc);
+          }
+        } else if (dn_is_w8_i8 && (lowrank % 128) == 0) {
           const int32_t grid_sz = ((T + 63) / 64) * (lowrank / 128);
           prefill_w8a16_tc_gemm_kernel<64, 128, 1, 4, 2, true, true, 4><<<grid_sz, 128, 0, stream>>>(
               h_norm_ptr, hc.input_mix_down.qweight.as<int8_t>(),

@@ -1632,10 +1632,10 @@ __global__ void deltanet_decode_batched_fused_kernel(
     }
   }
   if (grp == 0) {
-    const float q_sq = s_q_wsum[0] + s_q_wsum[1] + s_q_wsum[2] + s_q_wsum[3];
+    const float q_sq = (s_q_wsum[0] + s_q_wsum[2]) + (s_q_wsum[1] + s_q_wsum[3]);
     s_q[d] = s_q[d] * rsqrtf(q_sq + 1e-6f) * rsqrtf(static_cast<float>(kDim));
   } else if (grp == 1) {
-    const float k_sq = s_k_wsum[0] + s_k_wsum[1] + s_k_wsum[2] + s_k_wsum[3];
+    const float k_sq = (s_k_wsum[0] + s_k_wsum[2]) + (s_k_wsum[1] + s_k_wsum[3]);
     s_k[d] = s_k[d] * rsqrtf(k_sq + 1e-6f);
   }
   __syncthreads();
@@ -1681,26 +1681,30 @@ __global__ void deltanet_decode_batched_fused_kernel(
   s_out[grp][d] = p_o;
   __syncthreads();
 
-  // Step 4: Fused Standard-w Sigmoid-Gated RMSNorm (NO +1.0!) -> out_bf16[b, hv, 0..127]
-  float o_bf16 = 0.0f;
-  if (grp == 0) {
-    const float o_f32 = s_out[0][d] + s_out[1][d] + s_out[2][d] + s_out[3][d];
-    o_bf16 = bf16_to_f32(f32_to_bf16(o_f32));
-    float wsq = warp_reduce_sum(o_bf16 * o_bf16);
-    if (lane == 0) s_q_wsum[wid] = wsq;
-  }
-  __syncthreads();
-
-  if (grp == 0) {
-    const float tot_sq = s_q_wsum[0] + s_q_wsum[1] + s_q_wsum[2] + s_q_wsum[3];
-    const float inv_rms = rsqrtf(tot_sq / static_cast<float>(kDim) + eps);
-    const float v_norm = bf16_to_f32(f32_to_bf16(o_bf16 * inv_rms));
-    const float w = kWeightFp32
-                        ? reinterpret_cast<const float*>(norm_weight)[d]
-                        : bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(norm_weight)[d]);
-    const int64_t out_off = (static_cast<int64_t>(b) * num_v_heads + hv) * kDim + d;
-    const float g_z = sigmoid_f32(bf16_to_f32(z_proj[out_off]));
-    out_bf16[out_off] = f32_to_bf16(v_norm * w * g_z);
+  // Use the exact lane grouping and BF16 boundaries of the one-slot
+  // rmsnorm_gated_sigmoid_warp_kernel. Even a single rounded gate can
+  // eventually change a greedy token after the recurrent state is reused.
+  if (wid == 0) {
+    float values[4];
+    float sum_sq = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = lane + 32 * i;
+      const float y = s_out[0][c] + s_out[1][c] + s_out[2][c] + s_out[3][c];
+      values[i] = bf16_to_f32(f32_to_bf16(y));
+      sum_sq += values[i] * values[i];
+    }
+    const float inv_rms = rsqrtf(warp_reduce_sum(sum_sq) / static_cast<float>(kDim) + eps);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int c = lane + 32 * i;
+      const int64_t off = (static_cast<int64_t>(b) * num_v_heads + hv) * kDim + c;
+      const float w = kWeightFp32
+                          ? reinterpret_cast<const float*>(norm_weight)[c]
+                          : bf16_to_f32(reinterpret_cast<const __nv_bfloat16*>(norm_weight)[c]);
+      const float norm = bf16_to_f32(f32_to_bf16(values[i] * inv_rms));
+      out_bf16[off] = f32_to_bf16(norm * w * sigmoid_f32(bf16_to_f32(z_proj[off])));
+    }
   }
 }
 

@@ -175,6 +175,22 @@ __device__ __forceinline__ uint8_t f32_to_fp4_e2m1(float x) {
 // ---------------------------------------------------------------------------
 // Warp & Block Reduction Primitives
 // ---------------------------------------------------------------------------
+// One group of 16 signed W8 weights. HC and shared experts apply a
+// single group scale after this dot product. Keep the FP32 reduction order.
+__device__ __forceinline__ float dot_bf16_i8x16(uint4 lo, uint4 hi, uint4 weight) {
+  const auto* a = reinterpret_cast<const __nv_bfloat162*>(&lo);
+  const auto* b = reinterpret_cast<const __nv_bfloat162*>(&hi);
+  const auto* w = reinterpret_cast<const int8_t*>(&weight);
+  float sum = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float2 x = __bfloat1622float2(a[i]), y = __bfloat1622float2(b[i]);
+    sum += x.x * float(w[2 * i]) + x.y * float(w[2 * i + 1]) +
+           y.x * float(w[2 * i + 8]) + y.y * float(w[2 * i + 9]);
+  }
+  return sum;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float val) {
   #pragma unroll
   for (int offset = 16; offset > 0; offset >>= 1) {

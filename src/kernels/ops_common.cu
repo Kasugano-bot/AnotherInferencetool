@@ -629,6 +629,54 @@ __device__ __forceinline__ float dot_bf16x4_f32(uint2 aq, float w0, float w1, fl
   return fmaf(f0.x, w0, fmaf(f0.y, w1, fmaf(f1.x, w2, f1.y * w3)));
 }
 
+// Exact one-token W8A16-g128 projections. Four warps stream 16 contiguous
+// weights per lane. The input fits in L1, so these fixed widths need no
+// activation tiling or CTA barriers between stripes of the dot product.
+template <int kWidth, int kWarpsPerRow, bool kSilu = false>
+__global__ void w8a16_g128_m1_kernel(
+    const uint4* __restrict__ activations, const uint4* __restrict__ weights,
+    const __half* __restrict__ scales, __nv_bfloat16* __restrict__ out,
+    float inv_hc = 1.0f) {
+  constexpr int kVectors = kWidth / 16;
+  constexpr int kRows = 4 / kWarpsPerRow;
+  const int lane = threadIdx.x & 31;
+  const int local_row = (threadIdx.x >> 5) / kWarpsPerRow;
+  const int warp = (threadIdx.x >> 5) % kWarpsPerRow;
+  const int row = blockIdx.x * kRows + local_row;
+  float sum = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < kVectors; i += 32 * kWarpsPerRow) {
+    const int v = i + warp * 32 + lane;
+    const uint4 lo = __ldg(activations + v * 2);
+    const uint4 hi = __ldg(activations + v * 2 + 1);
+    const uint2 a[4] = {make_uint2(lo.x, lo.y), make_uint2(lo.z, lo.w),
+                        make_uint2(hi.x, hi.y), make_uint2(hi.z, hi.w)};
+    const uint4 w = __ldg(weights + row * kVectors + v);
+    const float scale = __half2float(__ldg(scales + row * (kWidth / 128) + (v >> 3)));
+    const uint32_t qw[4] = {w.x, w.y, w.z, w.w};
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+      float w0, w1, w2, w3;
+      unpack_w8x4_scaled<false>(qw[q], nullptr, scale, w0, w1, w2, w3);
+      sum += dot_bf16x4_f32(a[q], w0, w1, w2, w3);
+    }
+  }
+  sum = warp_reduce_sum(sum);
+  if constexpr (kWarpsPerRow > 1) {
+    __shared__ float partial[kRows][kWarpsPerRow];
+    if (lane == 0) partial[local_row][warp] = sum;
+    __syncthreads();
+    if (warp != 0 || lane != 0) return;
+    sum = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < kWarpsPerRow; ++w) sum += partial[local_row][w];
+  }
+  if (lane == 0) {
+    if constexpr (kSilu) sum = silu_f32(bf16_to_f32(f32_to_bf16(sum)) * inv_hc);
+    out[row] = f32_to_bf16(sum);
+  }
+}
+
 // High-Bandwidth Batched W8A16 GEMV with Conflict-Free SMEM-Cached A (M = 1..16):
 //   - Reads weight matrix W ONCE across all actual_M <= kCapM tokens via coalesced uint4 __ldg!
 //   - Caches A tile [kCapM, 512 * kWarpsPerRow] in conflict-free uint2 SMEM (0 bank conflicts on LDS.64!),
@@ -1583,6 +1631,18 @@ Status w8a16_linear(const TensorView& input,
     const bool vec16_ok = ((K & 15) == 0) && (per_channel || (gsize & 15) == 0) &&
                           ((reinterpret_cast<uintptr_t>(A) & 15u) == 0) &&
                           ((reinterpret_cast<uintptr_t>(W) & 15u) == 0);
+    if (M == 1 && vec16_ok && K == 2048 && (N & 3) == 0 && gsize == 128 &&
+        weight.qweight.dtype == DType::INT8 && weight.scales.dtype == DType::FP16 && !bias) {
+      auto project = [&]<int kWarps>() {
+        w8a16_g128_m1_kernel<2048, kWarps><<<N / (4 / kWarps), 128, 0, stream>>>(
+            reinterpret_cast<const uint4*>(A), reinterpret_cast<const uint4*>(W),
+            weight.scales.as<__half>(), C);
+      };
+      if (N <= 512) project.template operator()<4>();
+      else if (N <= 1024) project.template operator()<2>();
+      else project.template operator()<1>();
+      return cuda_status(cudaGetLastError(), "w8a16_g128_m1_kernel");
+    }
     // For M = 6..16 (Batched MTP M=8..12 & Batched Decode B=6..16), use 2-stage cp.async pipelined
     // sm_86 BF16 Tensor Core MMA (m16n8k16 with FP32 acc) to saturate GDDR6 bandwidth.
     // Keep M = 1..5 (Decode K=0 & MTP K=1..4 verify M=2..5) on lossless FP32 w8a16_gemv_smem_kernel
@@ -1951,6 +2011,28 @@ __global__ void hc_norm_and_inject_fused_kernel(
       }
     }
   }
+}
+
+// One vector per lane. Keep the single activation row in registers
+// across all four streams while preserving the 16-lane reduction tree.
+__global__ void hc_up_g128_m1_kernel(const uint4* __restrict__ down, const uint4* __restrict__ q,
+                                     const __half* __restrict__ scales,
+                                     const __nv_bfloat16* __restrict__ norm,
+                                     __nv_bfloat16* __restrict__ out) {
+  const int i = threadIdx.x & 15, d = (blockIdx.x * 128 + threadIdx.x) / 16;
+  const uint4 av0 = __ldg(down + 2 * i), av1 = __ldg(down + 2 * i + 1);
+  float acc = 0.0f;
+#pragma unroll 2
+  for (int s = 0; s < 4; s++) {
+    const int n = d + s * 2048;
+    const uint4 weight = __ldg(q + 16 * n + i);
+    float k = dot_bf16_i8x16(av0, av1, weight);
+    k *= __half2float(__ldg(scales + 2 * n + i / 8));
+#pragma unroll
+    for (int off = 8; off > 0; off >>= 1) k += __shfl_xor_sync(0xffffffffu, k, off);
+    if (i == 0) acc += sigmoid_f32(bf16_to_f32(f32_to_bf16(k))) * bf16_to_f32(norm[n]);
+  }
+  if (i == 0) out[d] = f32_to_bf16(acc * 0.25f);
 }
 
 // Fused W8A16 HC-4 Up Projection + Sigmoid*H_norm + Stream Mean (M = 1..4, ZERO HBM up[8192] buf!)
@@ -2784,9 +2866,6 @@ __global__ void ple_dilated_conv1d_combine_batched_kernel(
   }
 }
 
-// Per-device static scratch for high-bandwidth M=1..16 batched MoE router logits (zero cudaMalloc!).
-__device__ float g_router_logits_buf[16 * 512];
-
 template <int kCapM, int kWarpsPerRow>
 __global__ void moe_router_gemv_f32_batched_kernel(
     const __nv_bfloat16* __restrict__ hidden,         // [actual_M, H]
@@ -2852,26 +2931,18 @@ __global__ void moe_router_gemv_f32_batched_kernel(
   }
 }
 
-__global__ void moe_router_softmax_topk_from_logits_kernel(
-    const float* __restrict__ logits_in,  // [T, E]
-    int32_t* __restrict__ topk_ids,
-    void* __restrict__ topk_weights,
-    bool weights_bf16,
-    int32_t num_experts,
-    int32_t top_k,
-    bool norm_topk_prob) {
-  extern __shared__ float s_logits[];
-  const int32_t t = blockIdx.x;
+// ===========================================================================
+// 8. MoE Router GEMV/GEMM + FP32 Softmax + Top-K + Renormalization
+// ===========================================================================
+__device__ __forceinline__ void router_topk_from_shared(
+    float* s_logits, int32_t t, int32_t num_experts, int32_t top_k,
+    bool norm_topk_prob, int32_t* topk_ids, void* topk_weights, bool weights_bf16) {
   const int32_t wid = threadIdx.x >> 5;
   const int32_t lane = threadIdx.x & 31;
   const int32_t num_warps = blockDim.x >> 5;
-
-  const float* row = logits_in + static_cast<int64_t>(t) * num_experts;
   float local_max = -INFINITY;
   for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
-    float v = row[e];
-    s_logits[e] = v;
-    local_max = fmaxf(local_max, v);
+    local_max = fmaxf(local_max, s_logits[e]);
   }
   float max_val = block_reduce_max<256>(local_max);
 
@@ -2887,6 +2958,53 @@ __global__ void moe_router_softmax_topk_from_logits_kernel(
     s_logits[e] *= inv_sum;
   }
   __syncthreads();
+
+#if __CUDA_ARCH__ >= 800
+  if (num_experts == 256 && top_k == 8) {
+    // Non-negative FP32 probabilities sort in unsigned bit order. Reserve
+    // zero for removed candidates so underflowed probabilities still tie
+    // by the lowest expert id. Keep the original FP32 normalization order.
+    if (wid == 0) {
+      unsigned keys[8];
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) keys[i] = __float_as_uint(s_logits[i * 32 + lane]) + 1u;
+      int selected = 0;
+      float weight = 0.0f;
+      float sum = 0.0f;
+      #pragma unroll
+      for (int k = 0; k < 8; ++k) {
+        unsigned best = keys[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) best = max(best, keys[i]);
+        best = __reduce_max_sync(0xffffffffu, best);
+        int id = 256;
+        #pragma unroll
+        for (int i = 7; i >= 0; --i) {
+          if (keys[i] == best) id = i * 32 + lane;
+        }
+        id = __reduce_min_sync(0xffffffffu, id);
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (id == i * 32 + lane) keys[i] = 0;
+        }
+        const float value = __uint_as_float(best - 1u);
+        sum += value;
+        if (k == lane) {
+          selected = id;
+          weight = value;
+        }
+      }
+      if (lane < 8) {
+        const int64_t off = static_cast<int64_t>(t) * 8 + lane;
+        topk_ids[off] = selected;
+        if (norm_topk_prob && sum > 0.0f) weight *= 1.0f / sum;
+        if (weights_bf16) reinterpret_cast<__nv_bfloat16*>(topk_weights)[off] = f32_to_bf16(weight);
+        else reinterpret_cast<float*>(topk_weights)[off] = weight;
+      }
+    }
+    return;
+  }
+#endif
 
   __shared__ float s_best_val[32];
   __shared__ int32_t s_best_idx[32];
@@ -2953,97 +3071,21 @@ __global__ void moe_router_softmax_topk_from_logits_kernel(
   }
 }
 
-// ===========================================================================
-// 8. MoE Router GEMV/GEMM + FP32 Softmax + Top-K + Renormalization
-// ===========================================================================
-__device__ __forceinline__ void router_topk_from_shared(
-    float* s_logits, int32_t t, int32_t num_experts, int32_t top_k,
-    bool norm_topk_prob, int32_t* topk_ids, void* topk_weights, bool weights_bf16) {
-  const int32_t wid = threadIdx.x >> 5;
-  const int32_t lane = threadIdx.x & 31;
-  const int32_t num_warps = blockDim.x >> 5;
-  float local_max = -INFINITY;
-  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
-    local_max = fmaxf(local_max, s_logits[e]);
-  }
-  float max_val = block_reduce_max<256>(local_max);
-
-  float local_sum = 0.0f;
-  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
-    float p = __expf(s_logits[e] - max_val);
-    s_logits[e] = p;
-    local_sum += p;
-  }
-  float sum_exp = block_reduce_sum<256>(local_sum);
-  float inv_sum = 1.0f / sum_exp;
-  for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
-    s_logits[e] *= inv_sum;
-  }
+__global__ void moe_router_softmax_topk_from_logits_kernel(
+    const float* __restrict__ logits_in,  // [T, E]
+    int32_t* __restrict__ topk_ids,
+    void* __restrict__ topk_weights,
+    bool weights_bf16,
+    int32_t num_experts,
+    int32_t top_k,
+    bool norm_topk_prob) {
+  extern __shared__ float s_logits[];
+  const int32_t t = blockIdx.x;
+  const float* row = logits_in + static_cast<int64_t>(t) * num_experts;
+  for (int e = threadIdx.x; e < num_experts; e += blockDim.x) s_logits[e] = row[e];
   __syncthreads();
-
-  __shared__ float s_best_val[32];
-  __shared__ int32_t s_best_idx[32];
-  __shared__ float s_topk_vals[32];
-  __shared__ int32_t s_topk_ids[32];
-
-  for (int32_t k = 0; k < top_k; ++k) {
-    float bv = -1.0f;
-    int32_t bi = -1;
-    for (int32_t e = threadIdx.x; e < num_experts; e += blockDim.x) {
-      float v = s_logits[e];
-      if (v > bv || (v == bv && (bi < 0 || e < bi))) {
-        bv = v;
-        bi = e;
-      }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-      float ov = __shfl_xor_sync(0xffffffffu, bv, off);
-      int32_t oi = __shfl_xor_sync(0xffffffffu, bi, off);
-      if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) {
-        bv = ov;
-        bi = oi;
-      }
-    }
-    if (lane == 0) { s_best_val[wid] = bv; s_best_idx[wid] = bi; }
-    __syncthreads();
-    if (wid == 0) {
-      float wv = (lane < num_warps) ? s_best_val[lane] : -1.0f;
-      int32_t wi = (lane < num_warps) ? s_best_idx[lane] : -1;
-      #pragma unroll
-      for (int off = 16; off > 0; off >>= 1) {
-        float ov = __shfl_xor_sync(0xffffffffu, wv, off);
-        int32_t oi = __shfl_xor_sync(0xffffffffu, wi, off);
-        if (ov > wv || (ov == wv && oi >= 0 && (wi < 0 || oi < wi))) {
-          wv = ov;
-          wi = oi;
-        }
-      }
-      if (lane == 0) {
-        s_topk_vals[k] = wv;
-        s_topk_ids[k] = wi;
-        if (wi >= 0) s_logits[wi] = -2.0f;
-      }
-    }
-    __syncthreads();
-  }
-
-  if (threadIdx.x < top_k) {
-    float norm_denom = 1.0f;
-    if (norm_topk_prob) {
-      float s = 0.0f;
-      for (int32_t k = 0; k < top_k; ++k) s += s_topk_vals[k];
-      norm_denom = (s > 0.0f) ? (1.0f / s) : 1.0f;
-    }
-    int64_t out_off = static_cast<int64_t>(t) * top_k + threadIdx.x;
-    topk_ids[out_off] = s_topk_ids[threadIdx.x];
-    float w = s_topk_vals[threadIdx.x] * norm_denom;
-    if (weights_bf16) {
-      reinterpret_cast<__nv_bfloat16*>(topk_weights)[out_off] = f32_to_bf16(w);
-    } else {
-      reinterpret_cast<float*>(topk_weights)[out_off] = w;
-    }
-  }
+  router_topk_from_shared(s_logits, t, num_experts, top_k, norm_topk_prob,
+                          topk_ids, topk_weights, weights_bf16);
 }
 
 __global__ void moe_router_topk_bf16_kernel(
@@ -3104,6 +3146,46 @@ __global__ void moe_router_topk_bf16_kernel(
 
   router_topk_from_shared(s_logits, t, num_experts, top_k, norm_topk_prob,
                           topk_ids, topk_weights, weights_bf16);
+}
+
+// The prefill FP32 dot product keeps the one-row kernel's exact lane order.
+// Reuse each vector for R tokens and E experts before the next iteration.
+__global__ void router_prefill_logits_kernel(const uint4* __restrict__ x, const uint4* __restrict__ w,
+                                             float* __restrict__ logits, int T) {
+  constexpr int R = 8, E = 4, kWarps = 4;
+  const int t0 = blockIdx.y * R;
+  const int expert0 = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * E;
+  const int lane = threadIdx.x & 31;
+  float acc[R][E] = {};
+#pragma unroll 1
+  for (int i = lane; i < 256; i += 32) {
+    uint4 row[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) row[r] = __ldg(x + min(t0 + r, T - 1) * 256 + i);
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const uint4 b = __ldg(w + (expert0 + e) * 256 + i);
+      const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+#pragma unroll
+      for (int r = 0; r < R; ++r) {
+        const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&row[r]);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 fa = __bfloat1622float2(a2[j]);
+          const float2 fb = __bfloat1622float2(b2[j]);
+          acc[r][e] += fa.x * fb.x + fa.y * fb.y;
+        }
+      }
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < R; ++r) {
+#pragma unroll
+    for (int e = 0; e < E; ++e) {
+      const float sum = warp_reduce_sum(acc[r][e]);
+      if (!lane && t0 + r < T) logits[(t0 + r) * 256 + expert0 + e] = sum;
+    }
+  }
 }
 
 // Qwen4 prefill. Share each 16-byte weight load across four tokens while
@@ -4546,7 +4628,16 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
                           (per_ch || (gsize >= 64 && (gsize & 63) == 0)) &&
                           ((reinterpret_cast<uintptr_t>(h_norm.data) & 15u) == 0) &&
                           ((reinterpret_cast<uintptr_t>(hc.input_mix_down.qweight.data) & 15u) == 0);
-    if (tc_dn_ok) {
+    if (total_T == 1 && hc_dim == 8192 && gsize == 128 && !is_fp8 &&
+        hc.input_mix_down.scales.dtype == DType::FP16 && hc.input_mix_down.bias.empty() &&
+        (reinterpret_cast<uintptr_t>(h_norm.data) & 15u) == 0 &&
+        (reinterpret_cast<uintptr_t>(hc.input_mix_down.qweight.data) & 15u) == 0) {
+      w8a16_g128_m1_kernel<8192, 4, true><<<lowrank, 128, 0, stream>>>(
+          h_norm.as<uint4>(), hc.input_mix_down.qweight.as<uint4>(),
+          hc.input_mix_down.scales.as<__half>(), down.as<__nv_bfloat16>(), inv_hc);
+      st = cuda_status(cudaGetLastError(), "w8a16_g128_m1_kernel HC down");
+      if (!st) return st;
+    } else if (tc_dn_ok) {
       // High-occupancy 4-warp (2,2,1) Grid Split-K Tensor Core + fused (1/4)*SiLU finalize!
       const int n_blocks = (lowrank + 15) / 16;  // 16 for lowrank=256
       const int32_t total_k_tiles = (hc_dim + 127) / 128;
@@ -4659,6 +4750,15 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
             total_T, hc_count, H, lowrank, gsize);
       }
       return cuda_status(cudaGetLastError(), "w8a16_hc_up_mix_reduce_tc_m16_kernel");
+    }
+    if (total_T == 1 && hc_count == 4 && H == 2048 && lowrank == 256 && gsize == 128 &&
+        !is_fp8 && hc.input_mix_up.scales.dtype == DType::FP16 &&
+        ((reinterpret_cast<uintptr_t>(hc.input_mix_up.qweight.data) |
+          reinterpret_cast<uintptr_t>(down.data)) & 15u) == 0) {
+      hc_up_g128_m1_kernel<<<256, 128, 0, stream>>>(
+          down.as<uint4>(), hc.input_mix_up.qweight.as<uint4>(), hc.input_mix_up.scales.as<__half>(),
+          h_norm.as<__nv_bfloat16>(), block_input_out.as<__nv_bfloat16>());
+      return cuda_status(cudaGetLastError(), "hc_up_g128_m1_kernel");
     }
     if (!is_fp8 && total_T <= 8) {
       const int blocks = (H + 15) / 16;  // 128 CTAs for H=2048 (bit-exact M=1..5!)
@@ -5076,7 +5176,9 @@ Status moe_router_topk_bf16(const TensorView& hidden,
                             TensorView& topk_weights,
                             int32_t top_k,
                             bool norm_topk_prob,
-                            void* cuda_stream) {
+                            void* cuda_stream,
+                            void* workspace,
+                            size_t workspace_bytes) {
   if (hidden.empty() || router_weight.empty() || topk_ids.empty() || topk_weights.empty()) {
     return Status::error("ops::moe_router_topk_bf16: empty tensor");
   }
@@ -5091,40 +5193,62 @@ Status moe_router_topk_bf16(const TensorView& hidden,
   const bool aligned16 = ((H & 7) == 0) &&
                          ((reinterpret_cast<uintptr_t>(hidden.data) & 15u) == 0) &&
                          ((reinterpret_cast<uintptr_t>(router_weight.data) & 15u) == 0);
+  const size_t logits_bytes = static_cast<size_t>(T) * E * sizeof(float);
+  float* d_logits = workspace_bytes >= logits_bytes &&
+                            (reinterpret_cast<uintptr_t>(workspace) % alignof(float)) == 0
+                        ? static_cast<float*>(workspace)
+                        : nullptr;
+  // Device-global logits can be overwritten by another inference stream
+  // between GEMV and selection. Keep them local to the caller's stream.
   if (T >= 1 && T <= 16 && E <= 512 && H >= 512 && aligned16) {
-    float* d_logits = nullptr;
-    auto st_sym = cuda_status(cudaGetSymbolAddress(reinterpret_cast<void**>(&d_logits), g_router_logits_buf),
-                              "cudaGetSymbolAddress(g_router_logits_buf)");
-    if (st_sym) {
-      const int blocks = (E + 3) / 4;  // 2 warps/row = 4 rows/CTA -> 64 CTAs for E=256!
-      if (T == 1) {
-        moe_router_gemv_f32_batched_kernel<1, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else if (T == 2) {
-        moe_router_gemv_f32_batched_kernel<2, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else if (T == 3) {
-        moe_router_gemv_f32_batched_kernel<3, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else if (T == 4) {
-        moe_router_gemv_f32_batched_kernel<4, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else if (T == 5) {
-        moe_router_gemv_f32_batched_kernel<5, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else if (T <= 8) {
-        moe_router_gemv_f32_batched_kernel<8, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      } else {
-        moe_router_gemv_f32_batched_kernel<16, 2><<<blocks, 256, 0, stream>>>(
-            hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
-      }
-      auto st = cuda_status(cudaGetLastError(), "moe_router_gemv_f32_batched_kernel");
+    const bool temporary = !d_logits;
+    if (temporary) {
+      auto st = cuda_status(cudaMallocAsync(&d_logits, logits_bytes, stream), "router scratch");
       if (!st) return st;
+    }
+    const int blocks = (E + 3) / 4;  // 2 warps/row = 4 rows/CTA -> 64 CTAs for E=256!
+    if (T == 1) {
+      moe_router_gemv_f32_batched_kernel<1, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else if (T == 2) {
+      moe_router_gemv_f32_batched_kernel<2, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else if (T == 3) {
+      moe_router_gemv_f32_batched_kernel<3, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else if (T == 4) {
+      moe_router_gemv_f32_batched_kernel<4, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else if (T == 5) {
+      moe_router_gemv_f32_batched_kernel<5, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else if (T <= 8) {
+      moe_router_gemv_f32_batched_kernel<8, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    } else {
+      moe_router_gemv_f32_batched_kernel<16, 2><<<blocks, 256, 0, stream>>>(
+          hidden.as<__nv_bfloat16>(), router_weight.as<__nv_bfloat16>(), d_logits, T, E, H);
+    }
+    auto st = cuda_status(cudaGetLastError(), "moe_router_gemv_f32_batched_kernel");
+    if (st) {
       moe_router_softmax_topk_from_logits_kernel<<<T, 256, static_cast<size_t>(E) * sizeof(float), stream>>>(
           d_logits, topk_ids.as<int32_t>(), topk_weights.data, weights_bf16, E, top_k, norm_topk_prob);
-      return cuda_status(cudaGetLastError(), "moe_router_softmax_topk_from_logits_kernel");
+      st = cuda_status(cudaGetLastError(), "moe_router_softmax_topk_from_logits_kernel");
     }
+    if (temporary) {
+      auto freed = cuda_status(cudaFreeAsync(d_logits, stream), "release router scratch");
+      if (st && !freed) return freed;
+    }
+    return st;
+  }
+  if (T > 16 && T <= 65535 * 8 && E == 256 && H == 2048 && aligned16 && d_logits) {
+    router_prefill_logits_kernel<<<dim3(16, (T + 7) / 8), 128, 0, stream>>>(
+        hidden.as<uint4>(), router_weight.as<uint4>(), d_logits, T);
+    auto st = cuda_status(cudaGetLastError(), "router_prefill_logits_kernel");
+    if (!st) return st;
+    moe_router_softmax_topk_from_logits_kernel<<<T, 256, E * sizeof(float), stream>>>(
+        d_logits, topk_ids.as<int32_t>(), topk_weights.data, weights_bf16, E, top_k, norm_topk_prob);
+    return cuda_status(cudaGetLastError(), "moe_router_softmax_topk_from_logits_kernel");
   }
   // Keep the single-row kernel on small chunks where a four-row grid
   // cannot fill both resident waves on SM86.

@@ -582,6 +582,97 @@ void test_hc4_prefill(DevBuf<uint8_t>& ws, CudaStream& strm) {
   }
 }
 
+// Compare short HC projections against the wide tile implementation with
+// identical scale values represented as FP32. The whole input mix (including
+// nonzero bias, SiLU, and the up projection) must be bit-identical.
+void test_short_hc(CudaStream& strm) {
+  constexpr int T = 769, H = 2048, C = 4 * H, R = 256;
+  DevBuf<uint8_t> ws(16ULL * 1024 * 1024);
+  DevBuf<uint16_t> x(T * C), norm(C), inj_weight(4 * C), bias(R), out(T * H);
+  DevBuf<float> inject(T * 4);
+  DevBuf<int8_t> up(C * R);
+  DevBuf<uint16_t> up_scale(C * R / 128);
+  x.copy_from(to_bf16_vec(rand_vec(T * C, 1801)));
+  norm.copy_from(to_bf16_vec(rand_vec(C, 1802)));
+  inj_weight.copy_from(to_bf16_vec(rand_vec(4 * C, 1803)));
+  bias.copy_from(to_bf16_vec(rand_vec(R, 1804, 0.05f)));
+  std::mt19937 rng(1805);
+  std::vector<int8_t> bytes(C * R);
+  for (auto& b : bytes) b = static_cast<int8_t>(rng());
+  up.copy_from(bytes);
+  up_scale.copy_from(std::vector<uint16_t>(C * R / 128, f32_to_f16_bits(0.0008f)));
+  HyperConnectionDesc hc;
+  hc.hc_count = 4;
+  hc.hidden_size = H;
+  hc.hc_lowrank = R;
+  hc.hc_norm = TensorView::make_contiguous(norm.ptr, {C}, DType::BF16);
+  hc.block_inject_weight = TensorView::make_contiguous(inj_weight.ptr, {4, C}, DType::BF16);
+  hc.input_mix_up = QuantLinearDesc{QuantScheme::W8A16_G128,
+                                    R,
+                                    C,
+                                    128,
+                                    TensorView::make_contiguous(up.ptr, {C, R}, DType::INT8),
+                                    TensorView::make_contiguous(up_scale.ptr, {C, R / 128}, DType::FP16),
+                                    {},
+                                    {},
+                                    {}};
+  for (bool w4 : {false, true}) {
+    const int g = w4 ? 64 : 128;
+    DevBuf<int8_t> q(C * R);
+    DevBuf<uint16_t> scales(C * R / g);
+    DevBuf<float> ref(C * R / g);
+    for (auto& b : bytes) b = static_cast<int8_t>(rng());
+    q.copy_from(bytes);
+    std::vector<uint16_t> sc(scales.count);
+    std::vector<float> fp(scales.count);
+    for (size_t i = 0; i < sc.size(); ++i) {
+      sc[i] = f32_to_f16_bits((1 + rng() % 100) * (w4 ? 0.00005f : 0.000003f));
+      fp[i] = f16_bits_to_f32(sc[i]);
+    }
+    scales.copy_from(sc);
+    ref.copy_from(fp);
+    auto& dn = hc.input_mix_down;
+    dn = QuantLinearDesc{w4 ? QuantScheme::MarlinW4A16_G64 : QuantScheme::W8A16_G128,
+                         C,
+                         R,
+                         g,
+                         w4 ? TensorView::make_contiguous(q.ptr, {C / 16, R * 2}, DType::UINT32)
+                            : TensorView::make_contiguous(q.ptr, {R, C}, DType::INT8),
+                         {},
+                         {},
+                         {},
+                         {}};
+    dn.bias = TensorView::make_contiguous(bias.ptr, {R}, DType::BF16);
+    auto run = [&](int n, bool reference) {
+      auto vx = TensorView::make_contiguous(x.ptr, {n, C}, DType::BF16);
+      auto vo = TensorView::make_contiguous(out.ptr, {n, H}, DType::BF16);
+      auto vi = TensorView::make_contiguous(inject.ptr, {n, 4}, DType::FP32);
+      void* data = reference ? static_cast<void*>(ref.ptr) : static_cast<void*>(scales.ptr);
+      DType type = reference ? DType::FP32 : DType::FP16;
+      dn.scales = w4 ? TensorView::make_contiguous(data, {C / g, R}, type)
+                     : TensorView::make_contiguous(data, {R, C / g}, type);
+      CHECK_CUDA(cudaMemsetAsync(out.ptr, reference ? 0 : 0xff, n * H * 2,
+                                 static_cast<cudaStream_t>(strm.native_handle())));
+      CHECK_OK(
+          kernels::ops::hc_pre_mix_bf16(vx, hc, vo, vi, 1e-6f, ws.ptr, ws.count, strm.native_handle()));
+      CHECK_OK(strm.synchronize());
+      auto result = out.copy_to();
+      result.resize(n * H);
+      return result;
+    };
+    auto expected = run(T, true);
+    for (int n : {17, 37, 96, 97, 193, 384, 385, 767, 768, 769}) {
+      const auto actual = run(n, false);
+      if (!std::equal(actual.begin(), actual.end(), expected.begin())) {
+        std::fprintf(stderr, "[FAIL] HC W%d prefill T=%d differs from full-tile projection\n", w4 ? 4 : 8,
+                     n);
+        std::exit(1);
+      }
+    }
+    std::printf("  [DET]    HC W%d prefill T=17..769 bit-exact PASS\n", w4 ? 4 : 8);
+  }
+}
+
 void test_router_prefill(CudaStream& strm) {
   std::printf("\n=== MoE Router Prefill ===\n");
   constexpr int T = 2048, H = 2048, E = 256, K = 8;
@@ -592,7 +683,7 @@ void test_router_prefill(CudaStream& strm) {
   x.copy_from(rows);
   w.copy_from(to_bf16_vec(rand_vec(E * H, 512, 0.05f)));
   DevBuf<int32_t> ids(T * K), ref_ids(T * K);
-  DevBuf<float> weights(T * K), ref_weights(T * K);
+  DevBuf<float> weights(T * K), ref_weights(T * K), logits(T * E);
   ids.copy_from_zero();
   ref_ids.copy_from_zero();
   weights.copy_from_zero();
@@ -604,7 +695,8 @@ void test_router_prefill(CudaStream& strm) {
                                           {count, K}, DType::INT32);
     auto vp = TensorView::make_contiguous((reference ? ref_weights.ptr : weights.ptr) + start * K,
                                           {count, K}, DType::FP32);
-    CHECK_OK(kernels::ops::moe_router_topk_bf16(vx, vw, vi, vp, K, normalize, strm.native_handle()));
+    CHECK_OK(kernels::ops::moe_router_topk_bf16(vx, vw, vi, vp, K, normalize, strm.native_handle(),
+                                              reference ? nullptr : logits.ptr, logits.count * sizeof(float)));
   };
   for (bool normalize : {false, true}) {
     // Each 64..65-row slice uses the original one-token-per-CTA prefill kernel.
@@ -621,7 +713,7 @@ void test_router_prefill(CudaStream& strm) {
     }
     std::printf("  [DET]    MoE router prefill T=513, norm=%d bit-exact PASS\n", int(normalize));
   }
-  for (int count : {128, 512, T}) {
+  for (int count : {37, 128, 512, T}) {
     CudaEvent e0, e1;
     CHECK_OK(e0.create(0));
     CHECK_OK(e1.create(0));
@@ -1358,6 +1450,11 @@ int main(int argc, char** argv) {
   }
   CudaStream strm;
   CHECK_OK(strm.create(0));
+  if (argc == 2 && std::strcmp(argv[1], "--short-only") == 0) {
+    test_short_hc(strm);
+    test_router_prefill(strm);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--router-only") == 0) {
     test_router_prefill(strm);
     return 0;
@@ -1367,6 +1464,7 @@ int main(int argc, char** argv) {
 
   test_prefill_tc_linear(ws, strm);
   test_hc4_prefill(ws, strm);
+  test_short_hc(strm);
   test_router_prefill(strm);
   test_moe_prefill_bm64(ws, strm);
   test_deltanet_prefill_scan(ws, strm);

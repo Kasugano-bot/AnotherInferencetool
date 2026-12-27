@@ -58,7 +58,7 @@ Status qsa_split_q_gate_bf16(const TensorView&, TensorView&, TensorView&, void*)
   return Status::error("CUDA disabled");
 }
 Status moe_router_topk_bf16(const TensorView&, const TensorView&, TensorView&, TensorView&,
-                            int32_t, bool, void*) {
+                            int32_t, bool, void*, void*, size_t) {
   return Status::error("CUDA disabled");
 }
 Status quant_linear_bf16(const TensorView&, const QuantLinearDesc&, TensorView&, bool,

@@ -188,13 +188,17 @@ Status qsa_split_q_gate_bf16(const TensorView& q_and_gate_interleaved,
 // router_weight: [num_experts, hidden_size] BF16
 // topk_ids: int32 [num_tokens, top_k]
 // topk_weights: fp32 [num_tokens, top_k]
+// Optional per-stream workspace for T * num_experts FP32 logits. The
+// model runner supplies its existing scratch buffer, including in CUDA graphs.
 Status moe_router_topk_bf16(const TensorView& hidden,
                             const TensorView& router_weight,
                             TensorView& topk_ids,
                             TensorView& topk_weights,
                             int32_t top_k,
                             bool norm_topk_prob,
-                            void* cuda_stream);
+                            void* cuda_stream,
+                            void* workspace = nullptr,
+                            size_t workspace_bytes = 0);
 
 // Quantized Dense Linear (Attention, Shared Expert, lm_head, MTP):
 // Dispatches automatically based on desc.scheme:

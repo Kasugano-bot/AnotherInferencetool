@@ -4979,7 +4979,8 @@ Status qsa_sparse_decode_attn_batched(const TensorView& q_bf16,
   // (100% CUDA Graph capturable across B=1..16 while keeping workspace < 1.5 MiB!)
   int32_t num_splits = 1;
   if (workspace != nullptr) {
-    const int32_t target = (B == 1) ? 56 : ((B <= 3) ? 28 : ((B == 4) ? 21 : ((B <= 8) ? 12 : 6)));
+    // Preserve the attention reduction tree when other slots enter or leave.
+    constexpr int32_t target = 16;
     const size_t need =
         static_cast<size_t>(target) * B * Hq * (D + 2) * sizeof(float) + 1024ULL;
     num_splits = (workspace_bytes >= need) ? target : 1;
