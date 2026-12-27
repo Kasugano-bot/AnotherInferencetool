@@ -21,9 +21,14 @@ struct IdlePrompt {
   int32_t snapshot_length = 0;
   int32_t overwritten = 0;
 
-  int32_t match(const std::vector<int32_t>& next, bool mtp) const {
+  int32_t match(const std::vector<int32_t>& next, bool mtp, uint32_t tile_size = 0) const {
     if (!logits || key.size() < 2 || next.size() < 2) return 0;
     if (key == next) return static_cast<int32_t>(key.size() - 1);
+    // A complete final tile is also a valid non-final main-model tile.
+    // Its draft KV is one token shorter and must advance on the new suffix.
+    if (tile_size && key.size() < next.size() && (key.size() - 1) % tile_size == 0 &&
+        std::equal(key.begin(), key.end(), next.begin()))
+      return static_cast<int32_t>(key.size() - 1);
     // A non-final draft tile consumes shifted input through token [tile_end].
     // Require that token too. At least one main token must remain to get logits.
     if (tile_end <= 0 || static_cast<size_t>(tile_end) >= std::min(key.size(), next.size()) - 1)

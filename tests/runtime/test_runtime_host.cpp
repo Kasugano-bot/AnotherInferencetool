@@ -1034,6 +1034,12 @@ void test_idle_prompt() {
   CHECK(entry.match({-1, 10, 20, 30, 40, 50, 99}, true) == 4);
   CHECK(entry.match({-1, 10, 20, 30, 40, 50}, true) == 4);
   CHECK(entry.match({-1, 10, 20, 30, 40, 50, 60, 70}, true) == 4);
+  const std::vector<int32_t> extension{-1, 10, 20, 30, 40, 50, 60, 70};
+  CHECK(entry.match(extension, false, 3) == 6);
+  CHECK(entry.match(extension, true, 3) == 6);
+  CHECK(entry.match(extension, true, 4) == 4);
+  CHECK(entry.match({-2, 10, 20, 30, 40, 50, 60, 70}, true, 3) == 0);
+  CHECK(entry.match({-1, 10, 20, 30, 40, 50, 61, 70}, true, 3) == 4);
   // Draft input is shifted by one. A changed token just after the tile
   // invalidates the draft state even though all main-model tokens match.
   CHECK(entry.match({-1, 10, 20, 30, 40, 99}, true) == 0);

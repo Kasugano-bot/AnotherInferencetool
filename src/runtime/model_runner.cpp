@@ -5708,8 +5708,8 @@ struct ModelRunner::Impl {
     });
   }
 
-  Status transfer_idle_prompt(const SlotState& sl, int32_t length, bool restore) {
-    const bool final = length == sl.prompt_len;
+  Status transfer_idle_prompt(const SlotState& sl, int32_t length, bool restore, PromptImage kind) {
+    const bool final = kind == PromptImage::IdleFinal;
     const int32_t draft = sl.mtp_full_synced ? length - int(final) : 0;
     if ((!restore && sl.mtp_seq_len != draft) || !owns_idle_prefix(sl.slot_id, length))
       return Status::error("Cannot reuse tiered prompt mapping");
@@ -5717,8 +5717,24 @@ struct ModelRunner::Impl {
     // The GPU indexer and archived FP8 KV/scales share physical block IDs.
     // Cold blocks still use table -1. Only the saved suffix needs new
     // hot slots, including the block a previous decode could modify.
-    return transfer_prompt(sl.slot_id, length, draft, restore, skip,
-                           final ? PromptImage::IdleFinal : PromptImage::IdleTile);
+    return transfer_prompt(sl.slot_id, length, draft, restore, skip, kind);
+  }
+
+  // The final main hidden state pairs with the next input token in the
+  // shifted draft layer. This step is shared by radix and idle restores.
+  Status advance_draft_boundary(SlotState& sl, int32_t length) {
+    const int32_t sid = sl.slot_id;
+    const size_t pos = static_cast<size_t>(length - 1);
+    const size_t stride = static_cast<size_t>(sl.prompt_len);
+    const int32_t pos3[3] = {sl.prompt_pos_3xT[pos], sl.prompt_pos_3xT[pos + stride],
+                             sl.prompt_pos_3xT[pos + 2 * stride]};
+    TensorView h39[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
+    auto st = prefill_mtp_layer_chunk(
+        sid, sl.context.data() + length, sl.mtp_seq_len, 1, pos3, h39,
+        sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
+        sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+    if (st) ++sl.mtp_seq_len;
+    return st;
   }
 
   bool repair_idle_prefix(const SlotState& sl, const host::IdlePrompt& previous, int32_t skip) {
@@ -6468,10 +6484,13 @@ struct ModelRunner::Impl {
 
     if (previous_idle.logits && current_active_count == 1 && block_allocator.allocated_total() == 0 &&
         can_use_idle_prefix(sl, sl.prompt_len)) {
-      const int32_t length = previous_idle.match(sl.radix_key_tokens, use_mtp);
+      const auto tile = rt_cfg.prefill_chunk_size;
+      const int32_t length = previous_idle.match(sl.radix_key_tokens, use_mtp, tile);
       if (length > 0) {
         const bool exact = length == sl.prompt_len;
-        const int32_t draft = use_mtp ? length - int(exact) : 0;
+        const bool from_final = static_cast<size_t>(length) + 1 == previous_idle.key.size();
+        const auto image = from_final ? PromptImage::IdleFinal : PromptImage::IdleTile;
+        const int32_t draft = use_mtp ? length - int(from_final) : 0;
         const int32_t skip = host::IdlePrompt::immutable_blocks(length, draft, model_cfg.qsa_block_size);
         // Keep a hot pointer only after checking the original slot and the
         // identity mapping. Drop the previous generated suffix in all layers.
@@ -6481,10 +6500,12 @@ struct ModelRunner::Impl {
         const bool acquired = ensure_and_sync_slot_blocks(sid, length) && owns_idle_prefix(sid, length);
         consume_idle_mappings(acquired ? keep : 0);
         if (acquired && repair_idle_prefix(sl, previous_idle, skip) &&
-            transfer_idle_prompt(sl, length, true)) {
+            transfer_idle_prompt(sl, length, true, image)) {
           sl.idle_prompt.tile_end = previous_idle.tile_end;
           sl.idle_prompt.snapshot_id = previous_idle.snapshot_id;
           sl.idle_prompt.snapshot_length = previous_idle.snapshot_length;
+          sl.mtp_seq_len = draft;
+          sl.qsa_seq_len = sl.prefill_pos = sl.prefix_hit_tokens = length;
           if (exact) {
             sl.idle_prompt.logits = std::move(previous_idle.logits);
             sl.idle_prompt.argmax = previous_idle.argmax;
@@ -6492,11 +6513,17 @@ struct ModelRunner::Impl {
             sl.restored_argmax = sl.idle_prompt.argmax;
           } else {
             prepare_positions();
+            if (from_final) {
+              if (use_mtp) {
+                auto st = advance_draft_boundary(sl, length);
+                if (!st) return st;
+              }
+              // Preserve this tile before the new final image overwrites it.
+              if (static_cast<uint32_t>(sl.prompt_len - length) <= tile)
+                sl.idle_prompt.tile_end =
+                    transfer_idle_prompt(sl, length, false, PromptImage::IdleTile) ? length : 0;
+            }
           }
-          // At a tile boundary the shifted draft has already consumed the
-          // first suffix token. Do not run the radix boundary step again.
-          sl.mtp_seq_len = draft;
-          sl.qsa_seq_len = sl.prefill_pos = sl.prefix_hit_tokens = length;
           sl.initialized = true;
           log_diag("ait-radix", "idle tiered hit id=" + greq.request_id +
                                     " matched=" + std::to_string(length) + "/" +
@@ -6783,18 +6810,8 @@ struct ModelRunner::Impl {
     sl.mtp_vis_cursor = 0;
     if (sl.prefix_hit_tokens > 0 && sl.prefix_hit_tokens < sl.prompt_len) {
       if (sl.mtp_full_synced) {
-        const int32_t bpos = sl.prefix_hit_tokens - 1;
-        const int32_t bpos3[3] = {
-            sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
-            sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
-            sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-        const int32_t mtp_bstart = sl.mtp_seq_len;
-        Status mst = prefill_mtp_layer_chunk(
-            sid, sl.context.data() + sl.prefix_hit_tokens, mtp_bstart, 1, bpos3, d_h39_slot,
-            sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
-            sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+        Status mst = advance_draft_boundary(sl, sl.prefix_hit_tokens);
         if (!mst) return mst;
-        sl.mtp_seq_len = mtp_bstart + 1;
       } else {
         const int32_t first_tid = greq.prompt_tokens[static_cast<size_t>(sl.prefix_hit_tokens)];
         if (first_tid == model_cfg.image_token_id || first_tid == model_cfg.video_token_id) {
@@ -7029,7 +7046,8 @@ struct ModelRunner::Impl {
       if (!st) return st;
 
       if (save_tile) {
-        sl.idle_prompt.tile_end = transfer_idle_prompt(sl, tile_end, false) ? tile_end : 0;
+        sl.idle_prompt.tile_end =
+            transfer_idle_prompt(sl, tile_end, false, PromptImage::IdleTile) ? tile_end : 0;
       }
 
       if (reaches_snap) {
@@ -7064,18 +7082,8 @@ struct ModelRunner::Impl {
                    true);
         }
         if (sl.mtp_full_synced && cur_snap_target > 0 && cur_snap_target < sl.prompt_len) {
-          const int32_t bpos = cur_snap_target - 1;
-          const int32_t bpos3[3] = {
-              sl.prompt_pos_3xT[static_cast<size_t>(bpos)],
-              sl.prompt_pos_3xT[static_cast<size_t>(sl.prompt_len + bpos)],
-              sl.prompt_pos_3xT[static_cast<size_t>(2 * sl.prompt_len + bpos)]};
-          const int32_t mtp_bstart = sl.mtp_seq_len;
-          st = prefill_mtp_layer_chunk(
-              sid, sl.context.data() + cur_snap_target, mtp_bstart, 1, bpos3, d_h39_slot,
-              sl.h_vis_embeddings.empty() ? nullptr : &sl.h_vis_embeddings,
-              sl.h_vis_embeddings.empty() ? nullptr : &sl.mtp_vis_cursor);
+          st = advance_draft_boundary(sl, cur_snap_target);
           if (!st) return st;
-          sl.mtp_seq_len = mtp_bstart + 1;
         }
         ++sl.next_snapshot_idx;
 
@@ -7180,7 +7188,7 @@ struct ModelRunner::Impl {
     // Publish the first token before saving the recurrent and attention
     // state. No decode step can run until the scheduler leaves this turn.
     if (save_idle && !sl.req->is_cancelled()) {
-      if (transfer_idle_prompt(sl, sl.prompt_len, false)) {
+      if (transfer_idle_prompt(sl, sl.prompt_len, false, PromptImage::IdleFinal)) {
         sl.idle_prompt.logits = std::move(raw_logits);
         sl.idle_prompt.argmax = raw_argmax;
         if (sl.prompt_prefix.id) {
