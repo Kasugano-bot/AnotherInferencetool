@@ -4255,9 +4255,14 @@ void test_decode_row_projections() {
       std::vector<float> fp(sc.count);
       std::transform(scales.begin(), scales.end(), fp.begin(), f16_bits_to_f32);
       generic_scales.copy_from(fp);
-      auto run = [&](int m, bool reference) {
+      auto run = [&](int m, bool reference, bool split_heads = false) {
         auto va = TensorView::make_contiguous(a.ptr, {m, K}, DType::BF16);
         auto vc = TensorView::make_contiguous(result.ptr, {m, N}, DType::BF16);
+        if (split_heads) {
+          // Mirror the three-dimensional views passed by batched QSA.
+          const int heads = N == 4096 ? 8 : 1;
+          vc = TensorView::make_contiguous(result.ptr, {m, heads, N / heads}, DType::BF16);
+        }
         auto weight = desc;
         if (reference) {
           weight.scales = w4 ? TensorView::make_contiguous(generic_scales.ptr, {K / g, N}, DType::FP32)
@@ -4275,6 +4280,11 @@ void test_decode_row_projections() {
         const auto expected = run(rows, true);
         for (int m = 1; m <= rows; ++m) {
           const auto got = run(m, false);
+          if ((N == 4096 || N == 256) && run(m, false, true) != got) {
+            std::fprintf(stderr, "W%d QSA head shape changed projection M=%d N=%d bias=%d\n",
+                         w4 ? 4 : 8, m, N, pass);
+            std::exit(1);
+          }
           for (int i = 0; i < rows * N; ++i) {
             if (got[i] != (i < m * N ? expected[i] : 0xffff)) {
               std::fprintf(stderr, "W%d projection mismatch M=%d N=%d bias=%d i=%d\n",

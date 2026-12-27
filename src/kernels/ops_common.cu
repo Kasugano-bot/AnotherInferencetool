@@ -5611,8 +5611,10 @@ Status quant_linear_bf16(const TensorView& input,
     return Status::error("ops::quant_linear_bf16: empty tensor");
   }
   const int32_t M_rows = static_cast<int32_t>(tensor_rows(input));
+  // QSA writes [B, heads, head_dim] (or twice head_dim for Q + gate).
+  // Slice by the batch dimension regardless of how each row is factored.
   if (match_solo && M_rows > kDecodeTileRows && M_rows <= kMaxSoloOrderRows &&
-      input.ndim == 2 && output.ndim == 2) {
+      input.shape[0] == M_rows && output.shape[0] == M_rows) {
     // The large W8 projections can reuse each weight across all rows at the
     // graph sizes 12 and 16. Each warp keeps the same per-row reduction.
     const int n = weight.out_features;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check 16 distinct streams against solo references during batched generation."""
+"""Check distinct or repeated prompts against solo references in a wide batch."""
 import argparse
 import concurrent.futures
 import json
@@ -25,6 +25,8 @@ def main():
     parser.add_argument("--sizes", type=int, nargs="+", default=[5, 8, 10, 16])
     parser.add_argument("--steps", type=int, nargs="+", choices=(0, 4), default=[0, 4])
     parser.add_argument("--stagger-ms", type=int, default=0)
+    parser.add_argument("--repeat-prompts", action="store_true",
+                        help="reuse the four original prompts, with one reference per stream")
     parser.add_argument("--mixed-sampling", action="store_true",
                         help="mix greedy, top-1, penalties and seeded stochastic requests")
     args = parser.parse_args()
@@ -32,7 +34,7 @@ def main():
     if min(args.sizes) < 2 or max(args.sizes) > engine["max_batch_size"] or args.tokens < 2:
         parser.error("use valid batch sizes and at least two tokens")
     print(json.dumps(dict(engine=engine, **vars(args))), flush=True)
-    jobs = [(f"{name}-{i}", f"Task {i}. " + prompt)
+    jobs = [(f"{name}-{i}", prompt if args.repeat_prompts else f"Task {i}. " + prompt)
             for i in range(max(args.sizes)) for name, prompt in [PROMPTS[i % 4]]]
     params = {job[0]: mixed_sampling(i) if args.mixed_sampling else {}
               for i, job in enumerate(jobs)}
