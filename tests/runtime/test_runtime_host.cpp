@@ -3,6 +3,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -757,6 +758,55 @@ void test_kv_tier_manager_multislot() {
     ait::host::kv_tier_release_phys_blocks(mgr, 0, 0, ids.data(), n);
     CHECK(ait::host::kv_tier_get_hot_slots(mgr, 0, 0, ids.data(), n, lookup.data()));
     CHECK(lookup == std::vector<int32_t>(n, -1));
+  }
+
+  // Logical order can differ from both the physical archive and hot slot order.
+  // Restore two contiguous runs and one isolated block, including scales.
+  {
+    constexpr int n = 5;
+    int32_t ids[n] = {8, 9, 3, 12, 13};
+    ait::host::KvPagedBlockRef refs[n];
+    std::vector<uint8_t> k(n * 1024), v(n * 1024), ks(n * 8), vs(n * 8);
+    for (int i = 0; i < n; ++i) {
+      refs[i] = {0, i, ids[i], false};
+      std::fill_n(k.data() + i * 1024, 1024, 7 + i);
+      std::fill_n(v.data() + i * 1024, 1024, 21 + i);
+      std::fill_n(ks.data() + i * 8, 8, 35 + i);
+      std::fill_n(vs.data() + i * 8, 8, 49 + i);
+    }
+    std::vector<int32_t> hot;
+    bool evicted = false;
+    CHECK(ait::host::kv_tier_prepare_write_slots_paged(
+        mgr, 0, 0, refs, n, static_cast<int32_t*>(d_all_bt), kMaxBlocks, d_hot_k, d_hot_v,
+        d_hot_ks, d_hot_vs, stream.native_handle(), hot, evicted));
+    CHECK(stream.synchronize() && !evicted);
+    ait::host::KvSnapshotSlice slice{k.data(), v.data(), ks.data(), vs.data(), 1024, 8};
+    auto restore = [&]() {
+      return ait::host::kv_tier_restore_snapshot_paged(mgr, 0, 0, ids, hot.data(), n, slice,
+          d_hot_k, d_hot_v, d_hot_ks, d_hot_vs, stream.native_handle());
+    };
+    std::swap(hot[1], hot[2]);
+    CHECK(!restore());
+    std::swap(hot[1], hot[2]);
+    CHECK(restore());
+    auto fetch = [&](const void* device, size_t stride) {
+      std::vector<uint8_t> host(kHotSlots * stride);
+      CHECK(ait::cuda_memcpy_async(host.data(), device, host.size(), ait::MemorySpace::Host,
+                                   ait::MemorySpace::Device, stream.native_handle()));
+      CHECK(stream.synchronize());
+      return host;
+    };
+    const auto hk = fetch(d_hot_k, 1024), hv = fetch(d_hot_v, 1024);
+    const auto hks = fetch(d_hot_ks, 8), hvs = fetch(d_hot_vs, 8);
+    for (int i = 0; i < n; ++i) {
+      uint8_t ck[1024], cv[1024], cks[8], cvs[8];
+      CHECK(ait::host::kv_tier_copy_block_from_cold(mgr, 0, 0, ids[i], ck, cv, cks, cvs));
+      CHECK(!std::memcmp(ck, k.data() + i * 1024, 1024) && !std::memcmp(ck, hk.data() + hot[i] * 1024, 1024));
+      CHECK(!std::memcmp(cv, v.data() + i * 1024, 1024) && !std::memcmp(cv, hv.data() + hot[i] * 1024, 1024));
+      CHECK(!std::memcmp(cks, ks.data() + i * 8, 8) && !std::memcmp(cks, hks.data() + hot[i] * 8, 8));
+      CHECK(!std::memcmp(cvs, vs.data() + i * 8, 8) && !std::memcmp(cvs, hvs.data() + hot[i] * 8, 8));
+    }
+    ait::host::kv_tier_release_phys_blocks(mgr, 0, 0, ids, n);
   }
 
   // Verify bulk dirty-slice block-table DMA (>16 patches) + coalesced H2D + dual-GPU lock-free concurrency!

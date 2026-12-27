@@ -2060,6 +2060,72 @@ void test_perf_and_graph_regressions() {
   }
 }
 
+void test_qsa_norm_mrope() {
+  CudaStream stream;
+  CHECK_OK(stream.create(0));
+  auto* cs = stream.native_handle();
+  ModelConfig cfg;
+  // Solo, independent slot deltas, packed verification, and multiple
+  // prefill tiles including non-text positions near the context limit.
+  for (const int steps : {1, 0, 3, 37, 2048}) {
+    const int rows = steps == 0 ? 4 : (steps == 3 ? 12 : steps);
+    const int width = steps == 0 ? 1 : steps;
+    std::vector<int32_t> slots{3, 0, 2, 1}, starts{0, 65532, 131071, 262126}, deltas{0, -7, 1, 17};
+    DevBuf<int32_t> ids(4), sp(4), delta(4), pos(rows * 3);
+    ids.copy_from(slots);
+    sp.copy_from(starts);
+    delta.copy_from(deltas);
+    std::vector<int32_t> hpos(rows * 3);
+    for (int i = 0; i < rows; ++i) {
+      for (int j = 0; j < 3; ++j) {
+        const int t = steps == 0 ? starts[slots[i]] + deltas[slots[i]]
+                                 : (262143 - 2049 * i - 397 * j) & 262143;
+        hpos[(i / width) * width * 3 + j * width + i % width] = t;
+      }
+    }
+    pos.copy_from(hpos);
+    DevBuf<uint16_t> q(rows * 2048), k(rows * 256), iq(rows * 512), wq(256), wi(128);
+    DevBuf<float> wk(256);
+    wq.copy_from(to_bf16_vec(rand_vec(256, 911, .2f)));
+    wi.copy_from(to_bf16_vec(rand_vec(128, 912, .2f)));
+    wk.copy_from(rand_vec(256, 913, .2f));
+    auto vq = TensorView::make_contiguous(q.ptr, {rows, 8, 256}, DType::BF16);
+    auto vk = TensorView::make_contiguous(k.ptr, {rows, 1, 256}, DType::BF16);
+    auto vi = TensorView::make_contiguous(iq.ptr, {rows, 4, 128}, DType::BF16);
+    auto nq = TensorView::make_contiguous(wq.ptr, {256}, DType::BF16);
+    auto nk = TensorView::make_contiguous(wk.ptr, {256}, DType::FP32);
+    auto ni = TensorView::make_contiguous(wi.ptr, {128}, DType::BF16);
+    const auto a = to_bf16_vec(rand_vec(q.count, 923, 0.5f));
+    const auto b = to_bf16_vec(rand_vec(k.count, 924, 0.5f));
+    const auto c = to_bf16_vec(rand_vec(iq.count, 925, 0.5f));
+    auto reset = [&]() { q.copy_from(a); k.copy_from(b); iq.copy_from(c); };
+    reset();
+    CHECK_OK(kernels::ops::rmsnorm_bf16(vq, nq, vq, cfg.rms_norm_eps, true, 0, cs));
+    CHECK_OK(kernels::ops::rmsnorm_bf16(vk, nk, vk, cfg.rms_norm_eps, true, 0, cs));
+    CHECK_OK(kernels::ops::rmsnorm_bf16(vi, ni, vi, cfg.rms_norm_eps, true, 0, cs));
+    for (int start = 0; start < rows; start += width) {
+      auto p = TensorView::make_contiguous(pos.ptr + start * 3, {3, width}, DType::INT32);
+      auto x = vq.slice_dim0(start, width), y = vk.slice_dim0(start, width);
+      auto z = vi.slice_dim0(start, width);
+      TensorView empty;
+      CHECK_OK(kernels::ops::apply_mrope_bf16(x, y, p, cfg.rope_theta, .25f, true, cfg.mrope_section, cs));
+      CHECK_OK(kernels::ops::apply_mrope_bf16(z, empty, p, cfg.rope_theta, .5f, true, cfg.mrope_section, cs));
+    }
+    CHECK_OK(stream.synchronize());
+    auto rq = q.copy_to(), rk = k.copy_to(), ri = iq.copy_to();
+    reset();
+    kernels::ops::QsaPositions positions{pos.ptr, width};
+    if (steps == 0) positions = {nullptr, 1, ids.ptr, sp.ptr, delta.ptr};
+    CHECK_OK(kernels::ops::qsa_norm_mrope_bf16(vq, vk, vi, nq, nk, ni, positions, cfg, cs));
+    CHECK_OK(stream.synchronize());
+    if (rq != q.copy_to() || rk != k.copy_to() || ri != iq.copy_to()) {
+      std::fprintf(stderr, "FAIL: fused QSA RMSNorm + mRoPE steps=%d\n", steps);
+      std::exit(1);
+    }
+  }
+  std::printf("  [PARITY] QSA RMSNorm + mRoPE packed and slotted bit-exact PASS\n");
+}
+
 // ===========================================================================
 // TEST 8: True B=1..4 Continuous Batching Kernels
 //         a) Exact B=4 isolation parity across heterogeneous seq_lens (7, 19, 515, 2605)
@@ -4745,6 +4811,7 @@ int main(int argc, char** argv) {
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--batch-only") == 0) {
+    test_qsa_norm_mrope();
     test_continuous_batching_b1_b4();
     return 0;
   }
@@ -4770,6 +4837,7 @@ int main(int argc, char** argv) {
   test_qsa_sparse_attn();
   test_vit_kernels();
   test_perf_and_graph_regressions();
+  test_qsa_norm_mrope();
   test_continuous_batching_b1_b4();
   test_decode_turbo_kernels();
   test_v2_comm_and_w8a16_tc();

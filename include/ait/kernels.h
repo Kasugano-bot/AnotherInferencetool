@@ -51,6 +51,22 @@ Status silu_mul_fused_bf16(const TensorView& gate_up,
                            TensorView& out,
                            void* cuda_stream);
 
+// Position sources for main Q/K and indexer Q. A packed prompt or
+// verification batch has layout [slots, 3, steps]. One-token decode
+// can instead resolve positions from graph-resident slot tables.
+struct QsaPositions {
+  const int32_t* packed = nullptr;
+  int32_t steps = 1;
+  const int32_t* slot_ids = nullptr;
+  const int32_t* starts = nullptr;
+  const int32_t* deltas = nullptr;
+};
+
+Status qsa_norm_mrope_bf16(TensorView& q, TensorView& k, TensorView& index_q,
+                           const TensorView& q_norm, const TensorView& k_norm,
+                           const TensorView& index_norm, const QsaPositions& pos,
+                           const ModelConfig& config, void* cuda_stream);
+
 // 3D Multimodal RoPE (mRoPE) applied in-place to Q [T, Hq, D] and K [T, Hkv, D].
 // Qwen4-35B-A3B verified params: partial_rotary_factor=0.25 (64/256 dims), mrope_interleaved=true,
 // mrope_section={11, 11, 10}. pos_ids: int32 [3, T] (temporal, height, width positions).

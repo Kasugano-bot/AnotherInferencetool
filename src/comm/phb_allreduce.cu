@@ -922,6 +922,9 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
   const int32_t sl = threadIdx.x & 7;   // 0..7  (16-elem chunk within 128-elem group)
   const uint4* in_u4 = reinterpret_cast<const uint4*>(d_partial_in);
 
+  // Preserve our own payload in shared memory for the return leg.
+  __shared__ uint4 local_fp8[kPrefillWindow][256];
+  __shared__ float local_sf[kPrefillWindow][256];
   // Send the first window, then issue the next window's writes while
   // previous-window PCIe reads and the local injection are in flight.
   auto send_tile = [&](size_t tile, int local_tile) {
@@ -937,7 +940,10 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
       if (sl == 0) {
         s_tx[local_tile * 32 + sg] = *reinterpret_cast<const uint16_t*>(&sh);
       }
-      my_fp8_u4[g * 8ULL + sl] = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
+      const uint4 q = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
+      local_fp8[local_tile][threadIdx.x] = q;
+      local_sf[local_tile][threadIdx.x] = sf;
+      my_fp8_u4[g * 8ULL + sl] = q;
     }
   };
   const size_t u4_h = static_cast<size_t>(hidden_size >> 3);
@@ -993,19 +999,14 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
       const int local_tile = static_cast<int>(tile - start);
       const uint4 peer_q = pending;
       pending = read_peer(tile + 1);
-      if (tile + kPrefillWindow < t_end) send_tile(tile + kPrefillWindow, local_tile);
       const size_t g = (tile << 5) + sg;
       if (g < total_groups) {
         const uint16_t p_sc_u16 = s_rx[local_tile * 32 + sg];
         const float peer_sf = __half2float(*reinterpret_cast<const __half*>(&p_sc_u16));
 
-        const uint4 v0 = in_u4[g * 16ULL + sl * 2];
-        const uint4 v1 = in_u4[g * 16ULL + sl * 2 + 1];
-        const float amax = subgrp8_max_f32(max16_bf16_u4(v0, v1));
-        const __half sh = __float2half(fmaxf(amax * (1.0f / 448.0f), 1e-7f));
-        const float my_sf = __half2float(sh);
-        const float inv_s = (my_sf > 0.0f) ? (1.0f / my_sf) : 0.0f;
-        const uint4 my_q = quant16_bf16_to_fp8_u4(v0, v1, inv_s);
+        const float my_sf = local_sf[local_tile][threadIdx.x];
+        const uint4 my_q = local_fp8[local_tile][threadIdx.x];
+        if (tile + kPrefillWindow < t_end) send_tile(tile + kPrefillWindow, local_tile);
 
         auto sum4_to_bf16x4 = [&](uint32_t mq, uint32_t pq, __nv_bfloat162& out0, __nv_bfloat162& out1) {
           const float a0 = s_fp8_lut[mq & 0xffu] * my_sf + s_fp8_lut[pq & 0xffu] * peer_sf;
@@ -1027,6 +1028,7 @@ __global__ void allreduce_hc_inject_large_fp8_kernel(
         const size_t u4_col0 = static_cast<size_t>(g_in_t) * 16ULL + static_cast<size_t>(sl) * 2ULL;
         const size_t hc_tok_base = static_cast<size_t>(t) * static_cast<size_t>(hc_count) * u4_h;
 
+        #pragma unroll 4
         for (int32_t s = 0; s < hc_count; ++s) {
           const float w = __ldg(&d_inj_weights[static_cast<size_t>(t) * hc_count + s]);
           const size_t idx0 = hc_tok_base + static_cast<size_t>(s) * u4_h + u4_col0;

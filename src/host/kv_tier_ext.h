@@ -125,6 +125,22 @@ Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
                                     const void* d_hot_v_scales,
                                     void* copy_stream);
 
+// Logical-order snapshot arrays. The caller owns freshly assigned blocks,
+// has drained their previous archives, and will synchronize before reuse.
+struct KvSnapshotSlice {
+  const uint8_t* k;
+  const uint8_t* v;
+  const uint8_t* ks;
+  const uint8_t* vs;
+  size_t block_bytes;
+  size_t scale_bytes;
+};
+
+Status kv_tier_restore_snapshot_paged(KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx,
+                                      const int32_t* phys, const int32_t* hot, int32_t count,
+                                      const KvSnapshotSlice& src, void* hot_k, void* hot_v,
+                                      void* hot_ks, void* hot_vs, void* stream);
+
 // Resolve cold misses across 1..4 concurrent slots, touching all `h_protected_idx_phys`
 // first so resolving one slot's cold miss NEVER evicts any active slot's hot blocks!
 Status kv_tier_resolve_misses_paged(KvTierManager& mgr,

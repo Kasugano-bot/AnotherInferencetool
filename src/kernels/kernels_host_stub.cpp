@@ -16,6 +16,11 @@ Status rmsnorm_gated_sigmoid_bf16(const TensorView&, const TensorView&, const Te
 Status silu_mul_fused_bf16(const TensorView&, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
+Status qsa_norm_mrope_bf16(TensorView&, TensorView&, TensorView&, const TensorView&,
+                           const TensorView&, const TensorView&, const QsaPositions&,
+                           const ModelConfig&, void*) {
+  return Status::error("CUDA disabled");
+}
 Status apply_mrope_bf16(TensorView&, TensorView&, const TensorView&, double, float, bool,
                         const std::array<int32_t, 3>&, void*) {
   return Status::error("CUDA disabled");

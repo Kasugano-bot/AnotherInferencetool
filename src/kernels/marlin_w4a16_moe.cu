@@ -1041,17 +1041,21 @@ __device__ __forceinline__ void shared_w8_gu_m1(const __nv_bfloat16* x, const ui
 }
 
 template <bool kW4>
-__global__ void marlin_moe_gate_up_m1_kernel(const __nv_bfloat16* __restrict__ hidden,
+__global__ void marlin_moe_gate_up_small_kernel(const __nv_bfloat16* __restrict__ hidden,
                                              const uint4* __restrict__ weights,
                                              const uint4* __restrict__ scales,
                                              const int32_t* __restrict__ ids,
                                              __nv_bfloat16* __restrict__ out, int start, int count,
                                              const uint4* sq, const __half* ss, __nv_bfloat16* sh,
                                              const __nv_bfloat16* sgw, float* scalar) {
+  const int row = blockIdx.x;
+  const int idx = blockIdx.y;
+  hidden += row * 2048;
+  ids += row * 8;
+  out += row * 8 * 512;
+  sh += row * 256;
+  scalar += row;
   constexpr int n = kW4 ? 32 : 64;
-  // Put the shared work between routed experts 3 and 4 so neither
-  // heavy nor light shards have to wait for a final shared-only wave.
-  const int idx = blockIdx.x;
   if (idx >= 128 && idx < 129 + n) {
     if (idx == 128 + n)
       shared_gate_m1(hidden, sgw, scalar);
@@ -1699,18 +1703,26 @@ __global__ void marlin_moe_decode_down_and_shared_reduce_kernel(
   }
 }
 
-// Two K slices for one routed token, with shared expert contributions
+// Two K slices per routed token, with shared expert contributions
 // added in the same order as the batched path.
 template <bool kW4>
-__global__ void marlin_moe_down_m1_kernel(
+__global__ void marlin_moe_down_small_kernel(
     const __nv_bfloat16* __restrict__ inter, const uint4* __restrict__ q, const uint4* __restrict__ sc,
     const int* __restrict__ ids, const float* __restrict__ weights, const __nv_bfloat16* __restrict__ act,
     const float* __restrict__ gate, const uint4* __restrict__ shared_q,
     const __half* __restrict__ shared_sc, __nv_bfloat16* __restrict__ out, int start, int count) {
+  const int row = blockIdx.x;
+  const int idx = blockIdx.y;
+  inter += row * 8 * 512;
+  ids += row * 8;
+  weights += row * 8;
+  act += row * 256;
+  gate += row;
+  out += row * 2048;
   constexpr int H = 2048, I = 512, kCols = 2, kSize = kCols * 8;
   const int tid = threadIdx.x, lane = tid & 31, t = tid & 3;
   const int col = (tid / 4) % kCols, w = (tid / (4 * kCols)) % 8, slice = tid / (32 * kCols);
-  const int n0 = blockIdx.x / (8 / kCols) * 64, p = blockIdx.x % (8 / kCols) * kCols;
+  const int n0 = idx / (8 / kCols) * 64, p = idx % (8 / kCols) * kCols;
   const int pos = p + col;
   const int id = lane < 8 ? ids[lane] - start : -1;
   const bool local = id >= 0 && id < count;
@@ -4244,13 +4256,14 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
 
   // Unified Deduplicated Fused Decode & MTP Verify Path (M = 1..8):
   //   - Matched reduction trees and canonical ascending expert order across M=1..8.
-  //   - Deduplicates overlapping local experts across tokens (zero host sync, 100% deterministic!)
-  //   - Batches Shared Expert W4/W8 Gate+Up and Down across all M tokens (reads weights ONCE!)
-  //   - Deterministic Split-K=2 Stage 3 saturates all 28 SMs of RTX 3060 in 1 wave for M=1..5!
+  //   - Interleave small rows for cache reuse, deduplicate larger grids explicitly.
   if (use_batched) {
     const __nv_bfloat16* sgw =
         weights.shared_gate_weight.empty() ? nullptr : weights.shared_gate_weight.as<__nv_bfloat16>();
 
+    // Schedule the same tile of consecutive rows on neighboring CTAs.
+    // Shared weights and overlapping experts can be reused from L2 while
+    // each row retains its own deterministic expert order.
     // The two-kernel path uses the batched path's split counts (4 for
     // shared W4 gate/up, 2 for down) without external partial sums.
     const auto& gu = weights.shared_gate_up;
@@ -4258,9 +4271,9 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
     const bool w4 = sh_is_w4 && gu.group_size == 64 && dn.group_size == 64;
     const bool w8 = sh_is_w8 && gu.scheme == QuantScheme::W8A16_G128 &&
                     dn.scheme == QuantScheme::W8A16_G128 && gu.group_size == 128 && dn.group_size == 128;
-    if (M == 1 && top_k == 8 && H == 2048 && I == 512 && I_sh == 256 &&
+    if (M <= 5 && top_k == 8 && H == 2048 && I == 512 && I_sh == 256 &&
         gu_gsize == 128 && down_gsize == 128 && (w4 || w8) && topk_weights.dtype == DType::FP32 &&
-        extra_ws_bytes >= 2ULL * H * sizeof(float) &&
+        extra_ws_bytes >= 2ULL * M * H * sizeof(float) &&
         weights.gate_up_scales.dtype == DType::FP16 && weights.down_scales.dtype == DType::FP16 &&
         gu.scales.dtype == DType::FP16 && dn.scales.dtype == DType::FP16 &&
         ((reinterpret_cast<uintptr_t>(hidden_bf16.data) |
@@ -4271,23 +4284,23 @@ Status marlin_moe_decode_fused(const TensorView& hidden_bf16,
           reinterpret_cast<uintptr_t>(gu.qweight.data) | reinterpret_cast<uintptr_t>(gu.scales.data) |
           reinterpret_cast<uintptr_t>(dn.qweight.data) | reinterpret_cast<uintptr_t>(dn.scales.data) |
           reinterpret_cast<uintptr_t>(ws)) & 15u) == 0) {
-      auto run_single = [&]<bool kW4>() -> Status {
+      auto run_small = [&]<bool kW4>() -> Status {
         constexpr int blocks = 8 * 32 + (kW4 ? 32 : 64) + 1;
-        marlin_moe_gate_up_m1_kernel<kW4><<<blocks, 128, 0, stream>>>(
+        marlin_moe_gate_up_small_kernel<kW4><<<dim3(M, blocks), 128, 0, stream>>>(
             hidden_bf16.as<__nv_bfloat16>(), weights.gate_up_qweight.as<uint4>(),
             weights.gate_up_scales.as<uint4>(), topk_ids.as<int32_t>(), inter_buf,
             weights.expert_start, weights.num_local_experts, gu.qweight.as<uint4>(), gu.scales.as<__half>(),
             sh_act_buf, sgw, sh_gate_buf);
-        auto st = cuda_status(cudaGetLastError(), "marlin_moe_gate_up_m1_kernel");
+        auto st = cuda_status(cudaGetLastError(), "marlin_moe_gate_up_small_kernel");
         if (!st) return st;
-        marlin_moe_down_m1_kernel<kW4><<<128, 128, 0, stream>>>(
+        marlin_moe_down_small_kernel<kW4><<<dim3(M, 128), 128, 0, stream>>>(
             inter_buf, weights.down_qweight.as<uint4>(), weights.down_scales.as<uint4>(),
             topk_ids.as<int32_t>(), topk_weights.as<float>(), sh_act_buf, sh_gate_buf,
             dn.qweight.as<uint4>(), dn.scales.as<__half>(), out_partial_bf16.as<__nv_bfloat16>(),
             weights.expert_start, weights.num_local_experts);
-        return cuda_status(cudaGetLastError(), "marlin_moe_down_m1_kernel");
+        return cuda_status(cudaGetLastError(), "marlin_moe_down_small_kernel");
       };
-      return w4 ? run_single.template operator()<true>() : run_single.template operator()<false>();
+      return w4 ? run_small.template operator()<true>() : run_small.template operator()<false>();
     }
 
     // Stage 1: Deduplicated Batched Routed Gate+Up + SiLU*Mul

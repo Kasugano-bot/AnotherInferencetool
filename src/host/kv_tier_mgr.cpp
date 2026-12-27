@@ -1383,6 +1383,55 @@ Status kv_tier_archive_blocks_paged(KvTierManager& mgr,
   return Status::ok();
 }
 
+Status kv_tier_restore_snapshot_paged(KvTierManager& mgr, int32_t gpu_id, int32_t qsa_layer_idx,
+                                      const int32_t* phys, const int32_t* hot, int32_t count,
+                                      const KvSnapshotSlice& src, void* hot_k, void* hot_v,
+                                      void* hot_ks, void* hot_vs, void* stream) {
+  auto* s = lookup_state(mgr);
+  if (!s || !s->is_tiered || gpu_id < 0 || gpu_id > 1 || qsa_layer_idx < 0 ||
+      qsa_layer_idx >= s->num_qsa_layers || count < 1 || count > s->hot_slots_per_layer ||
+      !phys || !hot || !src.k || !src.v || !hot_k || !hot_v ||
+      src.block_bytes != s->block_bytes_per_tensor || src.scale_bytes != s->scale_bytes_per_block ||
+      (src.scale_bytes && (!src.ks || !src.vs || !hot_ks || !hot_vs))) {
+    return Status::error("Invalid tiered KV snapshot slice");
+  }
+  ColdLayerPtrs cp{};
+  std::vector<BlockTransfer> transfers;
+  transfers.reserve(count);
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[static_cast<size_t>(gpu_id)]);
+    auto& layer = *s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)];
+    cp = layer.cold_ptrs();
+    if (!cp.cold_k || !cp.cold_v || (src.scale_bytes && (!cp.cold_ks || !cp.cold_vs)))
+      return Status::error("Missing pinned KV archive");
+    for (int i = 0; i < count; ++i) {
+      if (phys[i] < 0 || phys[i] >= s->max_blocks || hot[i] < 0 ||
+          hot[i] >= s->hot_slots_per_layer || layer.lru.block_to_slot[phys[i]] != hot[i])
+        return Status::error("Stale KV snapshot assignment");
+      transfers.push_back({phys[i], hot[i]});
+    }
+  }
+
+  // Stage directly into the physical cold archive, then upload from
+  // pinned memory. A device-to-host copy of the same data is unnecessary.
+  for (int i = 0; i < count;) {
+    int n = 1;
+    while (i + n < count && phys[i + n] == phys[i] + n) ++n;
+    auto copy = [&](uint8_t* dst, const uint8_t* ptr, size_t stride) {
+      std::memcpy(dst + phys[i] * stride, ptr + i * stride, n * stride);
+    };
+    copy(cp.cold_k, src.k, src.block_bytes);
+    copy(cp.cold_v, src.v, src.block_bytes);
+    if (src.scale_bytes) {
+      copy(cp.cold_ks, src.ks, src.scale_bytes);
+      copy(cp.cold_vs, src.vs, src.scale_bytes);
+    }
+    i += n;
+  }
+  return issue_coalesced_kv_copies(cp, transfers, /*cold_to_hot=*/true, src.block_bytes, src.scale_bytes,
+                                   hot_k, hot_v, hot_ks, hot_vs, stream);
+}
+
 Status kv_tier_resolve_misses_paged(KvTierManager& mgr,
                                     int32_t gpu_id,
                                     int32_t qsa_layer_idx,

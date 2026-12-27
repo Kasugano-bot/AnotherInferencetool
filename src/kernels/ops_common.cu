@@ -350,6 +350,79 @@ __global__ void apply_mrope_bf16_kernel(
   }
 }
 
+// Exact binary64 values of the single-row CUDA expression
+// 1.0 / pow(10000000.0, (2.0 * j) / 64.0), j=0..31. Positions are
+// multiplied in double before converting the angle to float.
+__device__ __constant__ double qwen4_inv_freq[32] = {
+    0x1p+0, 0x1.3566562253c7dp-1, 0x1.75f034d79e964p-2, 0x1.c3f06b4e265cep-3,
+    0x1.111aedafb9a9dp-3, 0x1.4a12ad8379eb7p-4, 0x1.8eec7def5d56bp-5, 0x1.e222ec75094e2p-6,
+    0x1.235a71c5ee5ccp-6, 0x1.6020a364b1284p-7, 0x1.a99428b3d26b2p-8, 0x1.012cfaad0da13p-8,
+    0x1.36d219065ac0bp-9, 0x1.77a7d87ee61bp-10, 0x1.c603c39630445p-11, 0x1.125c04ab2d71fp-11,
+    0x1.4b96be9c2da2cp-12, 0x1.90c181b38fe22p-13, 0x1.e459c57e28a47p-14, 0x1.24b0fd0e890d4p-14,
+    0x1.61bea2721385fp-15, 0x1.ab88830de4ad6p-16, 0x1.025b57369650cp-16, 0x1.383f8796f72a9p-17,
+    0x1.7961810874a9dp-18, 0x1.c8198c91f9fccp-19, 0x1.139e9527f964ep-19, 0x1.4d1c97f4e952fp-20,
+    0x1.9298ace36f12ep-21, 0x1.e69338f8adcd3p-22, 0x1.26091b11c8665p-22, 0x1.635e883bbc817p-23,
+};
+
+template <int Dim>
+__device__ __forceinline__ void normalize_rotary_head(
+    __nv_bfloat16* data, const void* weight, bool fp32, float eps, float cosine, float sine) {
+  const int lane = threadIdx.x & 31;
+  float x[Dim / 32], sum = 0.0f;
+  #pragma unroll
+  for (int i = 0; i < Dim / 32; ++i) {
+    x[i] = bf16_to_f32(data[i * 32 + lane]);
+    sum += x[i] * x[i];
+  }
+  const float inv = rsqrtf(warp_reduce_sum(sum) / static_cast<float>(Dim) + eps);
+  // Preserve the BF16 rounding boundary between RMSNorm and rotation.
+  #pragma unroll
+  for (int i = 0; i < Dim / 32; ++i) {
+    const int j = i * 32 + lane;
+    const float w = fp32 ? static_cast<const float*>(weight)[j]
+                         : bf16_to_f32(static_cast<const __nv_bfloat16*>(weight)[j]);
+    const auto y = f32_to_bf16(x[i] * inv * (1.f + w));
+    if (i < 2) x[i] = bf16_to_f32(y);
+    else data[j] = y;
+  }
+  data[lane] = f32_to_bf16(x[0] * cosine - x[1] * sine);
+  data[lane + 32] = f32_to_bf16(x[1] * cosine + x[0] * sine);
+}
+
+// One warp per head, including the four indexer heads. Each lane owns
+// exactly one rotary pair. No intermediate normalized Q/K tensors.
+__global__ void qsa_norm_mrope_kernel(
+    __nv_bfloat16* q, __nv_bfloat16* k, __nv_bfloat16* index_q,
+    const void* q_norm, const void* k_norm, const void* index_norm, int fp32,
+    QsaPositions pos, int rows, float eps) {
+  const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  const int row = warp / 13;
+  if (row >= rows) return;
+  const int head = warp % 13;
+  const int lane = threadIdx.x & 31;
+  int position;
+  if (pos.packed) {
+    // Interleaved sections (11, 11, 10), with a temporal fallback.
+    const int dim = lane % 3;
+    const int first = row / pos.steps * pos.steps;
+    position = pos.packed[first * 2 + row + dim * pos.steps];
+  } else {
+    const int slot = pos.slot_ids ? pos.slot_ids[row] : row;
+    position = pos.starts[slot] + (pos.deltas ? pos.deltas[slot] : 0);
+  }
+  const float angle = static_cast<float>(static_cast<double>(position) * qwen4_inv_freq[lane]);
+  float sn, cs;
+  __sincosf(angle, &sn, &cs);
+  const float c = bf16_to_f32(f32_to_bf16(cs)), s = bf16_to_f32(f32_to_bf16(sn));
+  if (head < 8) {
+    normalize_rotary_head<256>(q + (row * 8 + head) * 256, q_norm, fp32 & 1, eps, c, s);
+  } else if (head == 8) {
+    normalize_rotary_head<256>(k + row * 256, k_norm, fp32 & 2, eps, c, s);
+  } else {
+    normalize_rotary_head<128>(index_q + (row * 4 + head - 9) * 128, index_norm, fp32 & 4, eps, c, s);
+  }
+}
+
 __global__ void apply_mrope_batched_bf16_kernel(
     __nv_bfloat16* __restrict__ q,
     __nv_bfloat16* __restrict__ k,
@@ -4494,6 +4567,67 @@ Status qsa_split_q_gate_bf16(const TensorView& q_and_gate_interleaved,
         gate_out.as<__nv_bfloat16>(), total_heads, head_dim);
   }
   return cuda_status(cudaGetLastError(), "qsa_split_q_gate_bf16");
+}
+
+Status qsa_norm_mrope_bf16(TensorView& q, TensorView& k, TensorView& index_q,
+                           const TensorView& q_norm, const TensorView& k_norm,
+                           const TensorView& index_norm, const QsaPositions& pos,
+                           const ModelConfig& config, void* cuda_stream) {
+  if (q.empty() || k.empty() || index_q.empty() || q_norm.empty() ||
+      k_norm.empty() || index_norm.empty() || q.ndim != 3 || k.ndim != 3 ||
+      index_q.ndim != 3 || k.shape[0] != q.shape[0] || index_q.shape[0] != q.shape[0] ||
+      k.shape[2] != q.shape[2] || pos.steps <= 0 || (q.shape[0] % pos.steps) != 0 ||
+      (!pos.packed && (!pos.starts || pos.steps != 1)))
+    return Status::error("Invalid QSA normalization shape or position layout");
+
+  const int rows = static_cast<int>(q.shape[0]);
+  const float eps = config.rms_norm_eps;
+  if (q.shape[1] == 8 && q.shape[2] == 256 && k.shape[1] == 1 &&
+      index_q.shape[1] == 4 && index_q.shape[2] == 128 &&
+      config.rope_theta == 10000000.0 && config.partial_rotary_factor == 0.25f &&
+      config.mrope_interleaved && config.mrope_section == std::array<int32_t, 3>{11, 11, 10}) {
+    const int fp32 = (q_norm.dtype == DType::FP32 ? 1 : 0) |
+                     (k_norm.dtype == DType::FP32 ? 2 : 0) |
+                     (index_norm.dtype == DType::FP32 ? 4 : 0);
+    const int warps = rows <= 4 ? 1 : 4;
+    qsa_norm_mrope_kernel<<<(rows * 13 + warps - 1) / warps, warps * 32, 0, as_stream(cuda_stream)>>>(
+        q.as<__nv_bfloat16>(), k.as<__nv_bfloat16>(), index_q.as<__nv_bfloat16>(),
+        q_norm.data, k_norm.data, index_norm.data, fp32, pos, rows, eps);
+    return cuda_status(cudaGetLastError(), "qsa_norm_mrope_kernel");
+  }
+
+  auto st = rmsnorm_bf16(q, q_norm, q, eps, true, 0, cuda_stream);
+  if (!st) return st;
+  st = rmsnorm_bf16(k, k_norm, k, eps, true, 0, cuda_stream);
+  if (!st) return st;
+  st = rmsnorm_bf16(index_q, index_norm, index_q, eps, true, 0, cuda_stream);
+  if (!st) return st;
+  TensorView empty;
+  const float factor = config.partial_rotary_factor;
+  const float index_factor = (factor * q.shape[2]) / index_q.shape[2];
+  if (!pos.packed) {
+    auto apply = [&](TensorView& a, TensorView& b, float f) {
+      return apply_mrope_batched_bf16(a, b, nullptr, pos.slot_ids, pos.starts, pos.deltas,
+                                      rows, config.rope_theta, f, config.mrope_interleaved,
+                                      config.mrope_section, cuda_stream);
+    };
+    st = apply(q, k, factor);
+    if (!st) return st;
+    return apply(index_q, empty, index_factor);
+  }
+  for (int first = 0; first < rows; first += pos.steps) {
+    auto p = TensorView::make_contiguous(const_cast<int32_t*>(pos.packed + 3 * first),
+                                          {3, pos.steps}, DType::INT32, MemorySpace::Device);
+    auto apply = [&](TensorView a, TensorView b, float f) {
+      return apply_mrope_bf16(a, b, p, config.rope_theta, f, config.mrope_interleaved,
+                              config.mrope_section, cuda_stream);
+    };
+    st = apply(q.slice_dim0(first, pos.steps), k.slice_dim0(first, pos.steps), factor);
+    if (!st) return st;
+    st = apply(index_q.slice_dim0(first, pos.steps), empty, index_factor);
+    if (!st) return st;
+  }
+  return Status::ok();
 }
 
 Status apply_mrope_bf16(TensorView& q_inout,
