@@ -1578,6 +1578,34 @@ void test_tokenizer_and_stream_parser() {
     tok.init_minimal_fallback();
   }
 
+  // The newline forces a pretoken boundary. Each short row follows the
+  // sequential path, while their concatenation uses the CPU workers. Cover
+  // heap ties, UTF-8 runs longer than 256 bytes, and control token boundaries.
+  {
+    std::string long_text;
+    std::vector<int32_t> expected;
+    std::string cjk;
+    for (int i = 0; i < 87; ++i) cjk += "文";
+    for (int i = 0; i < 350; ++i) {
+      std::string row = std::to_string(i) + " aaabbbb don't <think> " +
+                        std::string(258 + i % 8, 'a') + " " + cjk + "\n";
+      const auto ids = tok.tokenize_segment(row, false);
+      expected.insert(expected.end(), ids.begin(), ids.end());
+      long_text += row;
+    }
+    std::atomic<bool> same{true};
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 4; ++i) {
+      workers.emplace_back([&] {
+        if (tok.tokenize_segment(long_text, false) != expected) same = false;
+      });
+    }
+    for (auto& worker : workers) worker.join();
+    CHECK(same.load());
+    const auto with_control = tok.tokenize_segment(long_text + "<think>", true);
+    CHECK(std::count(with_control.begin(), with_control.end(), ait::host::Qwen4Tokenizer::kThinkOpen) == 351);
+  }
+
   // Anti-injection test: literal "<think>" in user message MUST NOT become control token 248068,
   // while the assistant generation prompt MUST end with control token 248068!
   ait::JsonValue msgs = ait::JsonValue::array();

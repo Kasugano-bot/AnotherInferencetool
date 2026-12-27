@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -102,11 +103,15 @@ class Qwen4Tokenizer {
   Status load_hf_tokenizer_json(const std::string& json_path);
   void register_default_special_tokens();
   void encode_ordinary(const std::string& text, std::vector<int32_t>& out) const;
-  void byte_pair_encode(const std::string& piece, std::vector<int32_t>& out) const;
+  void byte_pair_encode(std::string_view piece, std::vector<int32_t>& out) const;
 
   bool loaded_ = false;
   std::vector<std::string> id_to_bytes_;
-  std::unordered_map<std::string, int32_t> bytes_to_id_;
+  struct PieceHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view key) const noexcept { return std::hash<std::string_view>{}(key); }
+  };
+  std::unordered_map<std::string, int32_t, PieceHash, std::equal_to<>> bytes_to_id_;
   std::unordered_map<std::string, int32_t> special_to_id_;
   std::vector<std::pair<std::string, int32_t>> specials_sorted_desc_;
   std::unordered_map<int32_t, std::string> id_to_special_;

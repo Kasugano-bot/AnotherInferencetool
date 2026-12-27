@@ -1,20 +1,25 @@
 #include "tokenizer.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cassert>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
-#include <queue>
 #include <sstream>
+#include <thread>
 
 namespace ait::host {
 
 namespace {
+
+constexpr size_t kMaxBpePretokenBytes = 256;
 
 // ---------------------------------------------------------------------------
 // Base64 Decoder
@@ -528,7 +533,7 @@ Status Qwen4Tokenizer::load(const std::string& path) {
   return load_tiktoken_file(path, tc.string());
 }
 
-void Qwen4Tokenizer::byte_pair_encode(const std::string& piece, std::vector<int32_t>& out) const {
+void Qwen4Tokenizer::byte_pair_encode(std::string_view piece, std::vector<int32_t>& out) const {
   if (piece.empty()) return;
   auto whole = bytes_to_id_.find(piece);
   if (whole != bytes_to_id_.end()) {
@@ -541,94 +546,82 @@ void Qwen4Tokenizer::byte_pair_encode(const std::string& piece, std::vector<int3
     return;
   }
 
-  // Exact tiktoken byte_pair_merge in O(L log L) using doubly-linked byte spans + min-heap
-  // (leftmost tie-break on equal rank, bit-for-bit identical to reference byte_pair_merge).
-  const uint32_t n = static_cast<uint32_t>(piece.size());
-  std::vector<uint32_t> span_start(n);
-  std::vector<uint32_t> span_end(n);
-  std::vector<int32_t> prev_node(n);
-  std::vector<uint32_t> next_node(n);
-  std::vector<uint8_t> alive(n, 1);
-
-  for (uint32_t i = 0; i < n; ++i) {
-    span_start[i] = i;
-    span_end[i] = i + 1;
-    prev_node[i] = static_cast<int32_t>(i) - 1;
-    next_node[i] = i + 1;
+  // encode_ordinary caps each piece at a UTF-8 boundary. A live node
+  // starts at its byte index and ends at its successor. Zero marks an
+  // erased node, including when the leftmost live node starts at zero.
+  assert(piece.size() <= kMaxBpePretokenBytes);
+  const auto n = static_cast<uint16_t>(piece.size());
+  uint16_t next[kMaxBpePretokenBytes];
+  int16_t prev[kMaxBpePretokenBytes];
+  for (int i = 0; i < n; ++i) {
+    next[i] = i + 1;
+    prev[i] = i - 1;
   }
-
-  struct HeapEntry {
+  struct Entry {
     int32_t rank;
-    uint32_t left;
-    uint32_t right_end;
-    bool operator>(const HeapEntry& o) const {
-      if (rank != o.rank) return rank > o.rank;
-      return left > o.left;
+    uint16_t left, end;
+    bool operator>(const Entry& other) const {
+      return rank == other.rank ? left > other.left : rank > other.rank;
     }
   };
-
-  std::priority_queue<HeapEntry, std::vector<HeapEntry>, std::greater<HeapEntry>> pq;
-
-  auto try_push_pair = [&](uint32_t left) {
-    const uint32_t right = next_node[left];
-    if (right >= n) return;
-    auto it = bytes_to_id_.find(
-        piece.substr(span_start[left], span_end[right] - span_start[left]));
+  // At most n-1 initial pairs. Each merge pops at least one entry
+  // before adding up to two neighbors, so even stale entries fit.
+  Entry heap[2 * kMaxBpePretokenBytes];
+  size_t count = 0;
+  auto push_pair = [&](int left) {
+    if (left < 0 || next[left] >= n) return;
+    const auto end = next[next[left]];
+    auto it = bytes_to_id_.find(piece.substr(left, end - left));
     if (it != bytes_to_id_.end()) {
-      pq.push(HeapEntry{it->second, left, span_end[right]});
+      heap[count++] = {it->second, static_cast<uint16_t>(left), end};
+      std::push_heap(heap, heap + count, std::greater<Entry>());
     }
   };
-
-  for (uint32_t i = 0; i + 1 < n; ++i) {
-    try_push_pair(i);
+  for (int i = 0; i + 1 < n; ++i) push_pair(i);
+  while (count) {
+    std::pop_heap(heap, heap + count, std::greater<Entry>());
+    const auto candidate = heap[--count];
+    const auto left = candidate.left;
+    const auto right = next[left];
+    if (!right || right >= n || next[right] != candidate.end) continue;
+    next[left] = candidate.end;
+    next[right] = 0;
+    if (candidate.end < n) prev[candidate.end] = left;
+    push_pair(prev[left]);
+    push_pair(left);
   }
-
-  while (!pq.empty()) {
-    const HeapEntry cur = pq.top();
-    pq.pop();
-    const uint32_t left = cur.left;
-    if (!alive[left]) continue;
-    const uint32_t right = next_node[left];
-    if (right >= n || !alive[right] || span_end[right] != cur.right_end) continue;
-
-    // Merge right into left
-    span_end[left] = span_end[right];
-    alive[right] = 0;
-    const uint32_t rr = next_node[right];
-    next_node[left] = rr;
-    if (rr < n) prev_node[rr] = static_cast<int32_t>(left);
-
-    if (prev_node[left] >= 0) {
-      try_push_pair(static_cast<uint32_t>(prev_node[left]));
-    }
-    if (next_node[left] < n) {
-      try_push_pair(left);
-    }
-  }
-
-  for (uint32_t i = 0; i < n; i = next_node[i]) {
-    const std::string sub = piece.substr(span_start[i], span_end[i] - span_start[i]);
+  for (int i = 0; i < n; i = next[i]) {
+    const auto sub = piece.substr(i, next[i] - i);
     auto it = bytes_to_id_.find(sub);
     if (it != bytes_to_id_.end()) {
       out.push_back(it->second);
     } else {
-      for (unsigned char b : sub) {
-        std::string one(1, static_cast<char>(b));
-        auto bit = bytes_to_id_.find(one);
-        out.push_back(bit != bytes_to_id_.end() ? bit->second : static_cast<int32_t>(b));
+      for (size_t j = 0; j < sub.size(); ++j) {
+        auto bit = bytes_to_id_.find(sub.substr(j, 1));
+        out.push_back(bit == bytes_to_id_.end() ? static_cast<unsigned char>(sub[j]) : bit->second);
       }
     }
   }
 }
 
 void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_t>& out) const {
-  constexpr size_t kMaxBpePretokenBytes = 256;
+  const std::string_view bytes(text);
+  // Only parallelize complete pretokens. Neither UTF-8 codepoints nor
+  // control-token boundaries may be split at a worker boundary.
+  constexpr size_t kMinParallel = 96 * 1024;
+  const bool large = text.size() >= kMinParallel;
+  std::vector<uint16_t> lengths;
+  if (large) lengths.reserve(bytes.size() / 3);
+  auto emit = [&](size_t start, size_t len) {
+    if (large) lengths.push_back(static_cast<uint16_t>(len));
+    else byte_pair_encode(bytes.substr(start, len), out);
+  };
   size_t pos = 0;
   while (pos < text.size()) {
     const size_t len = match_qwen4_pretoken(text, pos);
     if (len == 0) break;
     if (len <= kMaxBpePretokenBytes) {
-      byte_pair_encode(text.substr(pos, len), out);
+      emit(pos, len);
     } else {
       // Chunk abnormally long unbroken runs on UTF-8 codepoint boundaries to prevent CPU DoS.
       size_t sub_pos = pos;
@@ -644,12 +637,71 @@ void Qwen4Tokenizer::encode_ordinary(const std::string& text, std::vector<int32_
           chunk_end += step;
         }
         if (chunk_end == sub_pos) chunk_end = sub_pos + 1;
-        byte_pair_encode(text.substr(sub_pos, chunk_end - sub_pos), out);
+        emit(sub_pos, chunk_end - sub_pos);
         sub_pos = chunk_end;
       }
     }
     pos += len;
   }
+  if (!large || lengths.empty()) return;
+
+  // Keep CPU capacity for the two GPU submission threads. Concurrent
+  // requests share the same limit on *extra* threads and may run inline.
+  static std::atomic<unsigned> busy{0};
+  static const unsigned limit = std::min(5u, std::thread::hardware_concurrency() / 2);
+  struct Lease {
+    unsigned count = 0;
+    ~Lease() { busy.fetch_sub(count, std::memory_order_relaxed); }
+  } lease;
+  const size_t desired = std::min<size_t>(limit, bytes.size() / (kMinParallel / 2) - 1);
+  unsigned active = busy.load(std::memory_order_relaxed);
+  while (active < limit) {
+    lease.count = std::min<unsigned>(desired, limit - active);
+    if (busy.compare_exchange_weak(active, active + lease.count, std::memory_order_relaxed)) break;
+    lease.count = 0;
+  }
+  const size_t parts = lease.count + 1;
+  std::vector<std::vector<int32_t>> chunks(parts);
+  std::vector<std::future<void>> jobs;
+  auto encode = [&](size_t part, size_t begin, size_t end, size_t offset) {
+    // A request-local table reuses exact byte sequences. Offsets stay
+    // valid if a worker's output vector reallocates. No text is retained.
+    struct Recent {
+      std::string_view key;
+      size_t start, count;
+    };
+    std::array<Recent, 512> recent{};
+    auto& ids = chunks[part];
+    ids.reserve((end - begin) * 2);
+    for (size_t i = begin; i < end; ++i) {
+      const auto piece = bytes.substr(offset, lengths[i]);
+      offset += lengths[i];
+      auto& entry = recent[PieceHash{}(piece) % recent.size()];
+      if (piece == entry.key) {
+        for (size_t j = 0; j < entry.count; ++j) ids.push_back(ids[entry.start + j]);
+      } else {
+        const size_t start = ids.size();
+        byte_pair_encode(piece, ids);
+        entry = {piece, start, ids.size() - start};
+      }
+    }
+  };
+  size_t first = 0, offset = 0;
+  for (size_t p = 0; p < parts; ++p) {
+    size_t end = first, next = offset;
+    const size_t target = bytes.size() * (p + 1) / parts;
+    while (end < lengths.size() && next < target) next += lengths[end++];
+    if (p + 1 == parts) encode(p, first, lengths.size(), offset);
+    else jobs.push_back(std::async(std::launch::async | std::launch::deferred, encode,
+                                   p, first, end, offset));
+    first = end;
+    offset = next;
+  }
+  for (auto& job : jobs) job.get();
+  size_t total = out.size();
+  for (const auto& chunk : chunks) total += chunk.size();
+  out.reserve(total);
+  for (const auto& chunk : chunks) out.insert(out.end(), chunk.begin(), chunk.end());
 }
 
 std::vector<int32_t> Qwen4Tokenizer::tokenize_segment(const std::string& text,
