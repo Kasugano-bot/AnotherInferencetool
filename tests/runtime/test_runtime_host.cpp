@@ -31,6 +31,7 @@
 #include "kv_tier_ext.h"
 #include "mrope_utils.h"
 #include "paged_block_allocator.h"
+#include "prefill_checkpoints.h"
 #include "telemetry_ext.h"
 #include "tokenizer.h"
 #include "web_search.h"
@@ -985,6 +986,42 @@ void test_kv_tier_manager_multislot() {
 // ---------------------------------------------------------------------------
 // 3. RadixPrefixCache: Trie Prefix Splitting + L1 Eviction -> L2 NVMe Recovery
 // ---------------------------------------------------------------------------
+void test_prefill_checkpoints() {
+  using ait::host::PrefillCheckpoints;
+  auto check = [](int32_t n, uint32_t tile, int32_t hit,
+                  std::vector<int32_t> targets, const std::vector<int32_t>& expected) {
+    PrefillCheckpoints(n, tile).align(targets, hit);
+    CHECK(targets == expected);
+  };
+  check(262080, 2048, 0, {94580}, {94208});       // tiered hot KV cap
+  check(262080, 2048, 0, {262075}, {260096});     // fully resident KV
+  check(2048, 2048, 0, {256, 2043}, {256, 2043});
+  check(2049, 2048, 0, {300, 2044}, {});
+  check(6147, 2048, 2048, {3199, 4097, 6142}, {4096});
+  check(4096, 384, 0, {1023, 1152, 4091}, {768, 1152, 3840});
+
+  // No collision with legacy keys, a different tile size, or a no-MTP key.
+  std::unordered_set<uint32_t> keys;
+  ait::RuntimeConfig cfg;
+  for (auto p : {ait::Profile::Fidelity, ait::Profile::Speed}) {
+    for (auto k : {ait::KvMode::Fp8Tiered, ait::KvMode::Fp4Vram,
+                   ait::KvMode::Fp8Vram, ait::KvMode::Bf16Tiered}) {
+      for (auto e : {ait::EngramMode::RamFp8, ait::EngramMode::NvmeBf16, ait::EngramMode::Disabled}) {
+        cfg.profile = p;
+        cfg.kv_mode = k;
+        cfg.engram_mode = e;
+        for (auto plan : {PrefillCheckpoints(1024, 2048), PrefillCheckpoints(4096, 2048),
+                          PrefillCheckpoints(4096, 512), PrefillCheckpoints(262144, 262143)}) {
+          const uint32_t mode = plan.mode_bits(cfg);
+          CHECK(mode >= 0x40000000U && mode < 0x80000000U);
+          CHECK(keys.insert(mode).second);
+          CHECK(keys.insert(mode | 0x01000000U).second);
+        }
+      }
+    }
+  }
+}
+
 void test_radix_prefix_cache() {
   const std::string dir = "/tmp/ait_test_radix_" + std::to_string(::getpid());
   std::filesystem::remove_all(dir);
@@ -2418,6 +2455,7 @@ int main() {
   test_kv_tier_manager();
   test_shared_paged_block_allocator();
   test_kv_tier_manager_multislot();
+  test_prefill_checkpoints();
   test_radix_prefix_cache();
   test_vision_preproc_and_mrope();
   test_vision_formats_tiling_and_safety();

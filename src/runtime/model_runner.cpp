@@ -3,6 +3,7 @@
 #include "../host/kv_tier_ext.h"
 #include "../host/mrope_utils.h"
 #include "../host/paged_block_allocator.h"
+#include "../host/prefill_checkpoints.h"
 #include "../host/telemetry_ext.h"
 
 #include <algorithm>
@@ -6248,11 +6249,8 @@ struct ModelRunner::Impl {
     //    `speed` and `fidelity` snapshots coexist cleanly without shadowing each other across switches!
     sl.context = greq.prompt_tokens;
     sl.prompt_len = static_cast<int32_t>(greq.prompt_tokens.size());
-    const uint32_t mode_ns_bits =
-        0x40000000U |
-        ((static_cast<uint32_t>(rt_cfg.profile) & 0xFFU) << 16) |
-        ((static_cast<uint32_t>(rt_cfg.kv_mode) & 0xFFU) << 8) |
-        (static_cast<uint32_t>(rt_cfg.engram_mode) & 0xFFU);
+    const host::PrefillCheckpoints checkpoints(sl.prompt_len, rt_cfg.prefill_chunk_size);
+    const uint32_t mode_ns_bits = checkpoints.mode_bits(rt_cfg);
     sl.radix_key_tokens.clear();
     sl.radix_key_tokens.reserve(static_cast<size_t>(sl.prompt_len) + 1ULL);
     sl.radix_key_tokens.push_back(-static_cast<int32_t>(mode_ns_bits));
@@ -6717,6 +6715,7 @@ struct ModelRunner::Impl {
       if (final_snap_len >= 64 && sl.prefix_hit_tokens < final_snap_len) {
         sl.snapshot_targets.push_back(final_snap_len);
       }
+      checkpoints.align(sl.snapshot_targets, sl.prefix_hit_tokens);
     }
 
     sl.initialized = true;
@@ -9802,7 +9801,7 @@ struct ModelRunner::Impl {
         }
       }
 
-      // 3. Interleaved Chunked Prefill: run at most ONE chunk on one prefilling slot per turn!
+      // 3. Interleave prefill with decode without changing any prompt's tile boundaries.
       decoding_slots.clear();
       prefilling_slots.clear();
       for (int32_t s = 0; s < max_slots; ++s) {
@@ -9815,7 +9814,24 @@ struct ModelRunner::Impl {
         else if (sl.phase == SlotState::Phase::Prefilling) prefilling_slots.push_back(s);
       }
 
-      if (!prefilling_slots.empty()) {
+      // Let the first arrival decode immediately. Under a burst of short
+      // prompts, admit up to two more between decode steps. Stop after one
+      // if it took longer than a typical short prefill on the dual 3060.
+      // Never coalesce long, partially restored or multimedia requests.
+      const bool pair_short = !decoding_slots.empty() && prefilling_slots.size() >= 2 &&
+          decoding_slots.size() + prefilling_slots.size() >= 5 &&
+          std::all_of(prefilling_slots.begin(), prefilling_slots.end(), [&](int32_t s) {
+            const auto& p = slots[static_cast<size_t>(s)];
+            return p.prefill_pos == 0 && p.prompt_len <= 64 &&
+                   p.prompt_len <= static_cast<int32_t>(rt_cfg.prefill_chunk_size) &&
+                   p.h_vis_embeddings.empty() && p.snapshot_targets.empty();
+          });
+      using Clock = std::chrono::steady_clock;
+      const auto deadline = pair_short ? Clock::now() + std::chrono::milliseconds(36)
+                                       : Clock::time_point{};
+      const int turns = prefilling_slots.empty() ? 0 : (pair_short ? 2 : 1);
+      for (int turn = 0; turn < turns; ++turn) {
+        if (turn && Clock::now() >= deadline) break;
         int32_t chosen_pf = prefilling_slots[0];
         for (int32_t off = 0; off < max_slots; ++off) {
           int32_t cand = (next_prefill_rr + off) % max_slots;
@@ -9853,7 +9869,7 @@ struct ModelRunner::Impl {
         }
       }
 
-      // 4. Decode Step across all currently Decoding slots (B==1 fast MTP/Graph OR B=2..4 Batched!)
+      // 4. Decode every active slot, including the newly prefilled ones.
       decoding_slots.clear();
       for (int32_t s = 0; s < max_slots; ++s) {
         auto& sl = slots[static_cast<size_t>(s)];
@@ -10371,7 +10387,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
         rb = impl_->run_dual_gpu([&](int g) -> Status {
           auto& dev = impl_->gpus[static_cast<size_t>(g)];
           free_device_bytes(dev.device_id, dev.cold_stage);
-    free_device_bytes(dev.device_id, dev.prefix_image);
+          free_device_bytes(dev.device_id, dev.prefix_image);
           for (void*& ptr : dev.prompt_images) free_device_bytes(dev.device_id, ptr);
           dev.prefix_valid = 0;
           dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
@@ -10450,7 +10466,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
         // optional mirror. Re-evaluate it only after the new weights load.
         if (!kv_changed) {
           free_device_bytes(dev.device_id, dev.cold_stage);
-    free_device_bytes(dev.device_id, dev.prefix_image);
+          free_device_bytes(dev.device_id, dev.prefix_image);
           for (void*& ptr : dev.prompt_images) free_device_bytes(dev.device_id, ptr);
           dev.prefix_valid = 0;
           dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
