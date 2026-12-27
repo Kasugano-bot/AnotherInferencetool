@@ -8,6 +8,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 ## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
+The [browser measurements](docs/benchmarks/dual-3060/round4-web/README.md)
+time a Playground submission until the first answer text reaches the DOM.
+With MTP off, the median fell from 89.95 to 43.90 ms for a 52-token cache
+miss and from 123.80 to 35.20 ms for a fully cached 262,080-token ledger.
+Both builds used the same server through a local relay on the office LAN.
+The first text appears sooner while short-answer completion time stays
+about the same. The report separates the browser, upload and engine timings.
+
 The [long-context follow-up](docs/benchmarks/dual-3060/round4-reuse/README.md)
 measures the first visible text in a three-turn Fidelity chat. With MTP off,
 the second request reused 131,072 of 131,179 input tokens. Its first text
