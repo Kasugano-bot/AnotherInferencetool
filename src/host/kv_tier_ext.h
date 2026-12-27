@@ -206,6 +206,13 @@ KvColdUvaView kv_tier_get_cold_uva_view(const KvTierManager& mgr,
                                         int32_t gpu_id,
                                         int32_t qsa_layer_idx);
 
+// Copy a contiguous cold prefix while the GPU scores the current
+// queries. An empty result asks the caller to keep using the UVA path.
+// The caller orders the archive, transfers and staging-buffer reuse.
+Status kv_tier_stage_cold_prefix(const KvTierManager& mgr, int32_t gpu_id, int32_t layer_idx,
+                                 const int32_t* phys, int32_t block_count, int32_t first_write,
+                                 void* stage, size_t capacity, void* stream, KvColdUvaView& out);
+
 // Records a GPU event after archiving written blocks on copy_stream; if any hot slot
 // was evicted in prepare_write_slots, inserts a GPU-only cudaStreamWaitEvent(compute_stream, archive_done)
 // (ZERO host CPU synchronize!) so cold UVA reads always see freshly archived bytes!

@@ -728,6 +728,50 @@ void test_kv_tier_manager_multislot() {
   const int32_t s0_lb0_phys = alloc.get_phys(0, 0);
   CHECK(ait::host::kv_tier_get_hot_slot(mgr, 0, 0, s0_lb0_phys) == -1);
 
+  // Four arrays from the same cold range must be ready together.
+  // Keep the two resident tail blocks and all future writes out of it.
+  {
+    constexpr int cold = 14;
+    constexpr size_t bytes = cold * 2064;
+    auto* stage = static_cast<uint8_t*>(gpu_arena.alloc(bytes, 256));
+    CHECK(stage != nullptr);
+    ait::CudaStream copy;
+    CHECK(copy.create(0, false).is_ok());
+    ait::host::KvColdUvaView view;
+    auto load = [&](int sid, int first, size_t capacity) {
+      CHECK(ait::host::kv_tier_stage_cold_prefix(
+                mgr, 0, 0, alloc.slot_table_data(sid), counts[sid], first, stage, capacity,
+                copy.native_handle(), view).is_ok());
+    };
+    load(0, cold, bytes);
+    CHECK(view.max_phys_blocks == cold && view.k_uva_ptr == stage);
+    CHECK(view.v_uva_ptr == stage + cold * 1024);
+    CHECK(view.k_scales_uva_ptr == stage + cold * 2048);
+    CHECK(view.v_scales_uva_ptr == stage + cold * 2056);
+    std::vector<uint8_t> data(bytes);
+    CHECK(ait::cuda_memcpy_async(data.data(), stage, bytes, ait::MemorySpace::Host,
+                                 ait::MemorySpace::Device, copy.native_handle()).is_ok());
+    CHECK(copy.synchronize().is_ok());
+    for (int i = 0; i < cold; ++i) {
+      for (int j = 0; j < 1024; ++j) {
+        CHECK(data[i * 1024 + j] == static_cast<uint8_t>(i * 7 + 3));
+        CHECK(data[(i + cold) * 1024 + j] == static_cast<uint8_t>(i * 11 + 5));
+      }
+      for (int j = 0; j < 4; ++j) {
+        uint16_t ks, vs;
+        std::memcpy(&ks, data.data() + cold * 2048 + i * 8 + j * 2, 2);
+        std::memcpy(&vs, data.data() + cold * 2056 + i * 8 + j * 2, 2);
+        CHECK(ks == 0x3C00 + i + j && vs == 0x4000 + i + j);
+      }
+    }
+    load(0, cold, bytes - 1);
+    CHECK(!view.max_phys_blocks && !view.k_uva_ptr);
+    load(0, cold - 1, bytes);
+    CHECK(!view.max_phys_blocks);
+    load(1, counts[1], bytes);
+    CHECK(!view.max_phys_blocks);
+  }
+
   // Collect ALL currently hot blocks of slots 1, 2, 3 as protected blocks (<= 30 < 32)
   std::vector<int32_t> protected_phys;
   for (int32_t s = 1; s < 4; ++s) {

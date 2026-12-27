@@ -515,6 +515,7 @@ struct SlotState {
   std::vector<int32_t> context;
   std::vector<int32_t> radix_key_tokens;
   std::shared_ptr<const std::vector<uint16_t>> restored_logits;
+  int32_t restored_argmax = -1;
   PromptPrefix prompt_prefix;
   bool reuse_prefix_blocks = false;
   int32_t prompt_len = 0;
@@ -573,6 +574,7 @@ struct SlotState {
     context.clear();
     radix_key_tokens.clear();
     restored_logits.reset();
+    restored_argmax = -1;
     prompt_prefix = {};
     reuse_prefix_blocks = false;
     prompt_len = 0;
@@ -623,7 +625,7 @@ struct ModelRunner::Impl {
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
 
   static constexpr bool is_batched_graph_size(int32_t b) {
-    return b == 2 || b == 3 || b == 4 || b == 6 || b == 8 || b == 12 || b == 16;
+    return (b >= 2 && b <= kernels::kMaxSoloOrderRows) || b == 12 || b == 16;
   }
 
   ModelConfig model_cfg;
@@ -673,6 +675,12 @@ struct ModelRunner::Impl {
   host::RadixPrefixCache radix_cache;
   uint64_t resident_snapshot_id = 0;  // Published by the scheduler after both streams drain.
   static constexpr size_t kPrefixBytes = 64ULL << 20;
+  static constexpr size_t kColdStageBytes = 88ULL << 20;
+  // One recurrent state occupies ~31 MiB. A long prompt stores only
+  // its mutable suffix alongside the state, sharing the immutable radix
+  // snapshot. Four 48 MiB images leave more room for the active KV pool.
+  static constexpr size_t kPromptBytes = 48ULL << 20;
+  static constexpr size_t kMaxPromptImages = 4;
   // Published only after both replicas are saved. A slot keeps its own
   // shared reference to logits if another prompt replaces the entry.
   struct HotPrompt {
@@ -680,9 +688,12 @@ struct ModelRunner::Impl {
     std::shared_ptr<const std::vector<uint16_t>> logits;
     int32_t mtp_length = 0;
     PromptPrefix prefix;
+    // Raw greedy token, prior to request-specific thinking budget overrides.
+    int32_t argmax = -1;
     // Valid only from the last solo completion to the very next admission.
     bool in_place = false;
-  } hot_prompt;
+  };
+  std::array<HotPrompt, kMaxPromptImages> hot_prompts{};
   host::VisionPreprocessor vision_preproc;
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
@@ -817,6 +828,7 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_engram_stage;
   PinnedHostPool::Allocation h_pos_stage;
   PinnedHostPool::Allocation h_tok_out_stage;
+  PinnedHostPool::Allocation h_greedy_shards;
   PinnedHostPool::Allocation h_dyn_pos_stage;       // [0]=main_sp, [1]=main_sl, [2]=mtp_sp, [3]=mtp_sl
   PinnedHostPool::Allocation h_mtp_ctrl_stage;      // MtpDraftDeviceCtrl for zero-sync K-step MTP draft
   PinnedHostPool::Allocation h_bmtp_ctrl_stage;     // BatchedMtpDraftCtrl for B=2..4 batched draft
@@ -890,8 +902,8 @@ struct ModelRunner::Impl {
     TensorView d_final;
     TensorView d_local_logits;
     TensorView d_logits;
-    TensorView d_h39_pool;    // [kMaxSlots=4, HC_DIM] per-slot last pre-mixer H_39
-    TensorView d_h39_verify;  // [kMaxDecodeM=5, HC_DIM]
+    TensorView d_h39_pool;    // [kMaxSlots, HC_DIM] per-slot last pre-mixer H_39
+    TensorView d_h39_verify;  // [kMaxDecodeM, HC_DIM]
 
     // Fixed MTP draft & sync scratch
     TensorView d_mtp_h_cur;
@@ -932,6 +944,8 @@ struct ModelRunner::Impl {
     CudaEvent engram_h2d_ev;
     CudaEvent kv_write_ev;
     CudaEvent kv_copy_ev;
+    CudaEvent cold_stage_ev;
+    void* cold_stage = nullptr;
     bool kv_copy_ev_recorded = false;
     DeviceArena arena;
     DecodeScratch dec;
@@ -966,7 +980,7 @@ struct ModelRunner::Impl {
     void* deltanet_backup_buf = nullptr;
     size_t deltanet_single_slot_bytes = 0;
     void* prefix_image = nullptr;
-    void* prompt_image = nullptr;
+    std::array<void*, kMaxPromptImages> prompt_images{};
     size_t prefix_valid = 0;
     std::vector<TensorView> dn_ssm_pools;   // [n_dn], each [max_slots, v_local, 128, 128] FP32
     std::vector<TensorView> dn_conv_pools;  // [n_dn], each [max_slots, conv_dim_local, 3] BF16
@@ -993,8 +1007,10 @@ struct ModelRunner::Impl {
     int32_t qsa_gpu_slots = 0;
 
     // Captured CUDA Graphs (memory-lean for 16-slot RTX 3060 budget):
-    //   - Single-slot B=1: decode_graphs[0..3][m] (m=1..6) + mtp_draft_graphs[0..3][k] (k=1..5)
-    //   - Batched B:       batched_decode_graphs[B] for key sizes B in {2,3,4,6,8,12,16}
+    //   - Single slot, m=0 for greedy shard reduction, m=1..6 for full logits.
+    //   - MTP draft graphs use k=1..5.
+    //   - One graph per batch size up to the local LM head. The sampler
+    //     runs on the same stream after replay, so mixed batches reuse it.
     std::array<std::array<CudaGraph, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> decode_graphs;
     std::array<std::array<bool, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> graph_captured{};
     std::array<std::array<bool, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> graph_warmed_up{};
@@ -1004,10 +1020,11 @@ struct ModelRunner::Impl {
     std::array<std::array<bool, kMaxMtpVerifyM>, kMaxSoloGraphSlots> mtp_graph_warmed_up{};
     std::array<std::array<bool, kMaxMtpVerifyM>, kMaxSoloGraphSlots> mtp_graph_failed{};
 
-    std::array<CudaGraph, kMaxSlots + 1> batched_decode_graphs;
-    std::array<bool, kMaxSlots + 1> batched_graph_captured{};
-    std::array<bool, kMaxSlots + 1> batched_graph_warmed_up{};
-    std::array<bool, kMaxSlots + 1> batched_graph_failed{};
+    static constexpr size_t kBatchGraphs = kMaxSlots + 1;
+    std::array<CudaGraph, kBatchGraphs> batched_decode_graphs;
+    std::array<bool, kBatchGraphs> batched_graph_captured{};
+    std::array<bool, kBatchGraphs> batched_graph_warmed_up{};
+    std::array<bool, kBatchGraphs> batched_graph_failed{};
 
     GpuVramBreakdown vram_bd;
 
@@ -1176,11 +1193,11 @@ struct ModelRunner::Impl {
   bool any_cuda_graph_captured() const {
     if (!rt_cfg.enable_cuda_graph) return false;
     const auto& dev0 = gpus[0];
-    for (int b = 2; b <= kMaxSlots; ++b) {
-      if (dev0.batched_graph_captured[static_cast<size_t>(b)]) return true;
+    for (bool captured : dev0.batched_graph_captured) {
+      if (captured) return true;
     }
     for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
-      for (size_t m = 1; m <= static_cast<size_t>(kMaxMtpVerifyM); ++m) {
+      for (size_t m = 0; m <= static_cast<size_t>(kMaxMtpVerifyM); ++m) {
         if (dev0.graph_captured[static_cast<size_t>(s)][m]) return true;
       }
     }
@@ -1747,21 +1764,32 @@ struct ModelRunner::Impl {
     dev.vram_bd.qsa_indexer_mb = static_cast<double>(dev.qsa_indexer_bytes) / kMiB;
     dev.vram_bd.arena_mb = static_cast<double>(dev.arena.capacity_bytes()) / kMiB;
     dev.vram_bd.arena_peak_mb = static_cast<double>(dev.arena.peak_bytes()) / kMiB;
-    return allocate_prefix_image(gpu_idx);
+    // On initial load allocate the fixed decode scratch before optional images.
+    return dev.dec.allocated ? allocate_prefix_image(gpu_idx) : Status::ok();
   }
 
   Status allocate_prefix_image(int gpu_idx) {
     auto& dev = gpus[static_cast<size_t>(gpu_idx)];
-    // Optional single-entry device cache. Leave room for graphs, transient
-    // library allocations and the desktop. Host snapshots remain authoritative.
+    // Allocate the prefix first, then as many prompt images as fit.
+    // Keep a 320 MiB floor even after CUDA loads kernels and retains
+    // driver allocations from a previous profile's captured graphs.
+    // All images are optional, including after a W4 -> W8 reload.
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
-    for (void** target : {&dev.prefix_image, &dev.prompt_image}) {
+    size_t limit = kMaxPromptImages;
+    if (const char* value = std::getenv("AIT_PROMPT_CACHE_SLOTS")) {
+      if (*value >= '0' && *value <= '0' + int(kMaxPromptImages) && value[1] == '\0') {
+        limit = static_cast<size_t>(*value - '0');
+      }
+    }
+    for (size_t i = 0; i <= limit; ++i) {
+      void** target = i ? &dev.prompt_images[i - 1] : &dev.prefix_image;
       if (!rt_cfg.enable_radix_cache || *target) continue;
       size_t available = 0, total = 0;
       auto err = cudaMemGetInfo(&available, &total);
       if (err != cudaSuccess) return Status::error(cudaGetErrorString(err));
-      if (available < kPrefixBytes + (640ULL << 20)) break;
-      err = cudaMalloc(target, kPrefixBytes);
+      const size_t bytes = i ? kPromptBytes : kPrefixBytes;
+      if (available < bytes + (320ULL << 20)) break;
+      err = cudaMalloc(target, bytes);
       if (err == cudaErrorMemoryAllocation) {
         (void)cudaGetLastError();
         *target = nullptr;
@@ -1769,17 +1797,39 @@ struct ModelRunner::Impl {
       }
       if (err != cudaSuccess) return Status::error(cudaGetErrorString(err));
     }
+    if (!dev.cold_stage && rt_cfg.kv_mode == KvMode::Fp8Tiered &&
+        max_blocks_per_slot > dev.qsa_gpu_slots && !std::getenv("AIT_DISABLE_KV_DMA")) {
+      size_t available = 0, total = 0;
+      auto err = cudaMemGetInfo(&available, &total);
+      if (err != cudaSuccess) return Status::error(cudaGetErrorString(err));
+      if (available >= kColdStageBytes + (320ULL << 20)) {
+        err = cudaMalloc(&dev.cold_stage, kColdStageBytes);
+        if (err == cudaErrorMemoryAllocation) {
+          (void)cudaGetLastError();
+          dev.cold_stage = nullptr;
+        } else if (err != cudaSuccess) {
+          return Status::error(cudaGetErrorString(err));
+        }
+      }
+    }
 #endif
-    const size_t images = size_t(dev.prefix_image != nullptr) + size_t(dev.prompt_image != nullptr);
-    dev.vram_bd.hot_kv_mb =
-        static_cast<double>(dev.qsa_kv_bytes + images * kPrefixBytes) / (1024.0 * 1024.0);
+    size_t images = 0;
+    for (auto* ptr : dev.prompt_images) images += size_t(ptr != nullptr);
+    if (rt_cfg.enable_radix_cache) {
+      log_diag("ait-radix", "gpu=" + std::to_string(dev.device_id) +
+                               " prompt_images=" + std::to_string(images));
+    }
+    const size_t image_bytes = (dev.prefix_image ? kPrefixBytes : 0) + images * kPromptBytes;
+    dev.vram_bd.hot_kv_mb = static_cast<double>(
+        dev.qsa_kv_bytes + image_bytes + (dev.cold_stage ? kColdStageBytes : 0)) / (1024.0 * 1024.0);
     return Status::ok();
   }
 
   void release_states_and_kv(int gpu_idx) {
     auto& dev = gpus[static_cast<size_t>(gpu_idx)];
+    free_device_bytes(dev.device_id, dev.cold_stage);
     free_device_bytes(dev.device_id, dev.prefix_image);
-    free_device_bytes(dev.device_id, dev.prompt_image);
+    for (void*& ptr : dev.prompt_images) free_device_bytes(dev.device_id, ptr);
     dev.prefix_valid = 0;
     free_device_bytes(dev.device_id, dev.deltanet_state_buf);
     free_device_bytes(dev.device_id, dev.deltanet_backup_buf);
@@ -2150,33 +2200,42 @@ struct ModelRunner::Impl {
     }
 
     Status st;
-    if (!kv_only) {
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, use_fp16_acc, ws, ws_bytes,
+    bool projected = false;
+    if (use_fixed && !kv_only && num_tokens == 1 && qsa_hd == 256 && idx_hd == 128) {
+      st = kernels::ops::try_qsa_projections_m1(
+          d_x, lw.qsa_q_proj, lw.qsa_k_proj, lw.qsa_v_proj, lw.qsa_index_qk_proj,
+          d_q, d_gate, d_k, d_v, d_idx_q, d_idx_k, projected, cs);
+      if (!st) return st;
+    }
+    if (!projected) {
+      if (!kv_only) {
+        st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, use_fp16_acc, ws, ws_bytes,
+                                             cs);
+        if (!st) return st;
+        st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
+        if (!st) return st;
+      }
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, use_fp16_acc, ws, ws_bytes, cs);
+      if (!st) return st;
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, use_fp16_acc, ws, ws_bytes, cs);
+      if (!st) return st;
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes,
                                            cs);
       if (!st) return st;
-      st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
-      if (!st) return st;
-    }
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, use_fp16_acc, ws, ws_bytes, cs);
-    if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, use_fp16_acc, ws, ws_bytes, cs);
-    if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes,
-                                         cs);
-    if (!st) return st;
 
-    const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
-    const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
-    const size_t qk_pitch = q_row_bytes + k_row_bytes;
-    if (!kv_only) {
-      st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
-                                  static_cast<size_t>(num_tokens), dev.device_id, cs);
+      const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
+      const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
+      const size_t qk_pitch = q_row_bytes + k_row_bytes;
+      if (!kv_only) {
+        st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
+                                    static_cast<size_t>(num_tokens), dev.device_id, cs);
+        if (!st) return st;
+      }
+      st = memcpy_2d_device_async(d_idx_k.data, k_row_bytes,
+                                  static_cast<const uint8_t*>(d_idx_qk.data) + q_row_bytes, qk_pitch,
+                                  k_row_bytes, static_cast<size_t>(num_tokens), dev.device_id, cs);
       if (!st) return st;
     }
-    st = memcpy_2d_device_async(d_idx_k.data, k_row_bytes,
-                                static_cast<const uint8_t*>(d_idx_qk.data) + q_row_bytes, qk_pitch,
-                                k_row_bytes, static_cast<size_t>(num_tokens), dev.device_id, cs);
-    if (!st) return st;
 
     if (!kv_only) {
       st = kernels::ops::qsa_norm_mrope_bf16(
@@ -2231,6 +2290,22 @@ struct ModelRunner::Impl {
       if (direct_uva && any_evicted) {
         // GPU-only stream event wait (ZERO host synchronize!) so cold UVA reads see freshly archived bytes.
         st = host::kv_tier_sync_archive_to_compute(kv_tier, g, qsa_cache_idx, xs, cs);
+        if (!st) return st;
+      }
+    }
+
+    // The copy stream is free after the previous attention. Queue the
+    // old cold prefix before it waits for this layer's KV append. This
+    // lets DMA overlap intervening layers and the indexer on compute.
+    host::KvColdUvaView stage;
+    if (is_prefill && !kv_only && !graph_capture_mode && direct_uva && dev.cold_stage &&
+        num_tokens >= 1024 && last_blk + 1 > dev.qsa_gpu_slots) {
+      st = host::kv_tier_stage_cold_prefix(
+          kv_tier, g, qsa_cache_idx, block_allocator.slot_table_data(slot_id), last_blk + 1,
+          first_blk, dev.cold_stage, kColdStageBytes, xs, stage);
+      if (!st) return st;
+      if (stage.max_phys_blocks) {
+        st = dev.cold_stage_ev.record(dev.copy_stream);
         if (!st) return st;
       }
     }
@@ -2520,6 +2595,16 @@ struct ModelRunner::Impl {
       }
     }
 
+    if (stage.max_phys_blocks) {
+      st = dev.cold_stage_ev.wait_on(dev.compute_stream);
+      if (!st) return st;
+      cache.cold_k_uva_ptr = stage.k_uva_ptr;
+      cache.cold_v_uva_ptr = stage.v_uva_ptr;
+      cache.cold_k_scales_uva_ptr = stage.k_scales_uva_ptr;
+      cache.cold_v_scales_uva_ptr = stage.v_scales_uva_ptr;
+      cache.cold_max_phys_blocks = stage.max_phys_blocks;
+      cache.cold_prefetched = true;
+    }
     if (!subchunked_prefill_done) {
       if (is_prefill) {
         st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
@@ -2528,6 +2613,14 @@ struct ModelRunner::Impl {
         st = kernels::qsa::qsa_sparse_decode_attn(d_q, d_gate, cache, d_sel, d_attn_out, qsa_scale,
                                                   ws, ws_bytes, cs);
       }
+      if (!st) return st;
+    }
+
+    if (stage.max_phys_blocks) {
+      // Reverse the dependency before the next layer reuses this buffer.
+      st = dev.cold_stage_ev.record(dev.compute_stream);
+      if (!st) return st;
+      st = dev.cold_stage_ev.wait_on(dev.copy_stream);
       if (!st) return st;
     }
 
@@ -2554,7 +2647,7 @@ struct ModelRunner::Impl {
                                   double& step_engram_wait_ms,
                                   bool rec,
                                   size_t& ev_idx,
-                                  std::vector<uint8_t>& ev_tags) {
+                                  std::vector<uint8_t>& ev_tags, bool greedy_shards) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope step_scope(dev.arena);
     HostSyncGateGuard gate_guard{engram_gate, (g == 0 && engram_gate != nullptr && !graph_capture_mode)};
@@ -2770,21 +2863,37 @@ struct ModelRunner::Impl {
               {1, num_tokens, dn_params.num_v_heads_local, dn_params.val_head_dim}, DType::BF16);
         }
 
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, use_fp16_acc, ws,
-                                             ws_bytes, cs);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, use_fp16_acc, ws, ws_bytes, cs);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
-        if (!st) return st;
+        bool projected = false;
+        if (use_fixed && num_tokens == 1) {
+          st = kernels::ops::try_deltanet_projections_m1(
+              d_x, lw.dn_in_qkv, lw.dn_in_z, lw.dn_in_a, lw.dn_in_b,
+              d_qkv, d_z, d_a, d_b, projected, cs);
+          if (!st) return st;
+        }
+        if (!projected) {
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, use_fp16_acc, ws,
+                                               ws_bytes, cs);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, use_fp16_acc, ws, ws_bytes, cs);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
+          if (!st) return st;
+        }
 
         auto dn_slot = dev.dn_slot_state(dn_idx, slot_id);
         if (is_prefill && num_tokens > 8) {
           st = kernels::deltanet::deltanet_prefill_chunkwise(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
               dn_slot, d_dn_out, dn_params, ws, ws_bytes, cs);
+        } else if (use_fixed && num_tokens == 1 && dn_params.key_head_dim == 128 &&
+                   dn_params.val_head_dim == 128) {
+          // This view already starts at the chosen slot. The batch-one
+          // kernel uses that slot for all three operations without scratch.
+          st = kernels::deltanet::deltanet_decode_batched(
+              d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
+              dn_slot.ssm_state, dn_slot.conv_state, nullptr, 1, d_dn_out, dn_params, cs);
         } else {
           st = kernels::deltanet::deltanet_decode_step(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
@@ -2818,7 +2927,8 @@ struct ModelRunner::Impl {
 
       st = kernels::ops::moe_router_topk_bf16(d_x, lw.moe.router_weight, d_topk_ids, d_topk_w,
                                               model_cfg.num_experts_per_tok,
-                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                              lw.moe.shared_gate_up.qweight);
       if (!st) return st;
 
       if (num_tokens <= 8) {
@@ -2856,7 +2966,7 @@ struct ModelRunner::Impl {
       mark_ev(6);
     }
 
-    if (!d_h39_out_g.empty()) {
+    if ((!greedy_shards || num_tokens > 1) && !d_h39_out_g.empty()) {
       const int32_t h39_rows =
           std::min<int32_t>(num_tokens, static_cast<int32_t>(d_h39_out_g.shape[0]));
       TensorView src_h39 = d_hc.slice_dim0(num_tokens - h39_rows, h39_rows);
@@ -2887,19 +2997,11 @@ struct ModelRunner::Impl {
       st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws,
                                            ws_bytes, cs);
       if (!st) return st;
-      const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
-      const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
-      for (int32_t r = 0; r < out_rows; ++r) {
-        const uint8_t* src_row =
-            static_cast<const uint8_t*>(d_local_logits.data) + static_cast<size_t>(r) * local_row_bytes;
-        uint8_t* dst_row =
-            static_cast<uint8_t*>(d_logits_out_g.data) + static_cast<size_t>(r) * full_row_bytes;
-        // Only rank 0 samples the target or verifies drafts. Draft heads
-        // still use a symmetric gather because both devices sample there.
-        st = comm.all_gather_bf16(dev.device_id, src_row, dst_row,
-                                  static_cast<size_t>(local_vocab), cs, /*rank0_only=*/true);
-        if (!st) return st;
-      }
+      // All multi-row verify graphs share the same trunk. Choose the
+      // sampling path after replay, just as for independent decode slots.
+      if (graph_capture_mode && num_tokens > 1) return Status::ok();
+      st = finish_target_logits(g, d_local_logits, d_logits_out_g, greedy_shards);
+      if (!st) return st;
       mark_ev(7);
     }
     return Status::ok();
@@ -2917,7 +3019,8 @@ struct ModelRunner::Impl {
                            TensorView d_h39_out[2],
                            const std::vector<uint16_t>* vis_embeds_bf16 = nullptr,
                            size_t* vis_cursor = nullptr,
-                           bool save_verify_replay = false) {
+                           bool save_verify_replay = false,
+                           bool greedy_shards = false) {
     const auto fwd_wall_t0 = std::chrono::steady_clock::now();
     const bool do_time = profile_timing;
 
@@ -2977,20 +3080,22 @@ struct ModelRunner::Impl {
     }
 
     const size_t s_idx = static_cast<size_t>(slot_id);
+    // Index zero is reserved for one-row, no-draft, greedy decode. Its
+    // graph writes two candidate lists instead of materializing logits.
+    const size_t m_idx = greedy_shards && num_tokens == 1 ? 0 : static_cast<size_t>(num_tokens);
     const bool solo_graph_slot_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
     const bool graph_eligible =
         (!is_prefill && solo_graph_slot_ok && rt_cfg.enable_cuda_graph && num_tokens >= 1 &&
          num_tokens <= kMaxMtpVerifyM && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
          gpus[0].dec.allocated &&
-         !gpus[0].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
-         !gpus[1].graph_failed[s_idx][static_cast<size_t>(num_tokens)] &&
+         !gpus[0].graph_failed[s_idx][m_idx] &&
+         !gpus[1].graph_failed[s_idx][m_idx] &&
          tiered_graph_safe &&
          d_logits_out[0].data == gpus[0].dec.d_logits.data &&
          d_logits_out[1].data == gpus[1].dec.d_logits.data &&
          (!d_h39_out[0].empty() ? d_h39_out[0].data == gpus[0].dec.d_h39_verify.data : true));
 
-    if (graph_eligible && gpus[0].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)]) {
-      const size_t m_idx = static_cast<size_t>(num_tokens);
+    if (graph_eligible && gpus[0].graph_warmed_up[s_idx][m_idx]) {
       double step_engram_wait_ms = 0.0;
       double step_dispatch_ms = 0.0;
 
@@ -3025,7 +3130,7 @@ struct ModelRunner::Impl {
                                          /*graph_capture_mode=*/true,
                                          /*save_verify_replay=*/(num_tokens > 1), cap_logits,
                                          cap_h39, nullptr, 0, false, dummy_ew, false, dummy_ev,
-                                         dummy_tags);
+                                         dummy_tags, greedy_shards);
             Status end_s = dev.decode_graphs[s_idx][m_idx].end_capture(dev.compute_stream);
             if (s.is_ok()) s = end_s;
           }
@@ -3041,7 +3146,7 @@ struct ModelRunner::Impl {
         if (cap_st.is_ok()) {
           log_diag("ait-graph",
                    "captured decode graph slot=" + std::to_string(slot_id) +
-                       " M=" + std::to_string(num_tokens));
+                       " M=" + std::to_string(num_tokens) + (greedy_shards ? " greedy_shards" : ""));
           publish_telemetry();
         } else {
           log_diag("ait-warn",
@@ -3103,6 +3208,10 @@ struct ModelRunner::Impl {
 #endif
           Status s = dev.decode_graphs[s_idx][m_idx].launch(dev.compute_stream);
           if (!s) return s;
+          if (num_tokens > 1) {
+            s = finish_batched_logits(g, num_tokens, greedy_shards);
+            if (!s) return s;
+          }
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
           if (rec_g) cudaEventRecord(dev.timing_events[1], reinterpret_cast<cudaStream_t>(cs));
 #endif
@@ -3172,7 +3281,7 @@ struct ModelRunner::Impl {
       Status st = execute_40_layers_on_gpu(
           g, slot_id, start_pos, num_tokens, is_prefill, /*graph_capture_mode=*/false,
           save_verify_replay, d_logits_out[g], d_h39_out[g], &engram_gate, engram_ticket, do_time,
-          step_engram_wait_ms, rec, ev_idx, ev_tags);
+          step_engram_wait_ms, rec, ev_idx, ev_tags, greedy_shards);
       if (!st) return st;
 
       if (rec) {
@@ -3210,8 +3319,8 @@ struct ModelRunner::Impl {
     });
 
     if (fwd_st.is_ok() && graph_eligible) {
-      gpus[0].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)] = true;
-      gpus[1].graph_warmed_up[s_idx][static_cast<size_t>(num_tokens)] = true;
+      gpus[0].graph_warmed_up[s_idx][m_idx] = true;
+      gpus[1].graph_warmed_up[s_idx][m_idx] = true;
     }
 
     if (do_time && fwd_st.is_ok()) {
@@ -3281,15 +3390,15 @@ struct ModelRunner::Impl {
     TensorView d_attn_out = TensorView::make_contiguous(
         dev.dec.d_attn_out.data, {B, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
 
-    Status st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, false, ws, ws_bytes, cs);
+    Status st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, false, ws, ws_bytes, cs, /*match_solo=*/true);
     if (!st) return st;
     st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
     if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, false, ws, ws_bytes, cs);
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, false, ws, ws_bytes, cs, /*match_solo=*/true);
     if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, false, ws, ws_bytes, cs);
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, false, ws, ws_bytes, cs, /*match_solo=*/true);
     if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes, cs);
+    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes, cs, /*match_solo=*/true);
     if (!st) return st;
 
     const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
@@ -3619,7 +3728,7 @@ struct ModelRunner::Impl {
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {B, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
     return kernels::ops::quant_linear_bf16(d_attn_flat, lw.qsa_o_proj, d_partial, false, ws,
-                                           ws_bytes, cs);
+                                           ws_bytes, cs, /*match_solo=*/true);
   }
 
   // Core 40-layer Batched Decode body for one GPU (shared by eager B=2..4 AND Graph capture!).
@@ -3718,7 +3827,7 @@ struct ModelRunner::Impl {
       // 1. Attention HC-4 Pre-Mix [B, 8192] -> d_x [B, 2048], d_inj [B, 4] (fused from prev layer for l>=2!)
       if (!attn_premixed) {
         st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
-                                           ws, ws_bytes, cs);
+                                           ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
       }
 
@@ -3742,13 +3851,13 @@ struct ModelRunner::Impl {
             dev.dec.d_dn_out.data, {B, dn_params.num_v_heads_local, dn_params.val_head_dim},
             DType::BF16, MemorySpace::Device, dev_id);
 
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, false, ws, ws_bytes, cs);
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, false, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, false, ws, ws_bytes, cs);
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, false, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs);
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
+        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
 
         st = kernels::deltanet::deltanet_decode_batched(
@@ -3762,7 +3871,7 @@ struct ModelRunner::Impl {
             d_dn_out.data, {B, dn_params.num_v_heads_local * dn_params.val_head_dim}, DType::BF16,
             MemorySpace::Device, dev_id);
         st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, false, ws,
-                                             ws_bytes, cs);
+                                             ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
       } else {
         const int32_t qsa_idx = model_cfg.qsa_sub_index(l);
@@ -3775,17 +3884,18 @@ struct ModelRunner::Impl {
       // 3. Fused Batched PHB AllReduce + HC-4 Post-Inject + MLP HC-4 Pre-Mix
       st = comm.all_reduce_hc_inject_pre_mix_bf16(
           dev.device_id, d_partial.data, d_inj.data, d_hc.data, lw.mlp_hc,
-          model_cfg.rms_norm_eps, d_x, d_inj, B, ws, ws_bytes, cs);
+          model_cfg.rms_norm_eps, d_x, d_inj, B, ws, ws_bytes, cs, /*match_solo=*/true);
       if (!st) return st;
 
       // 4. Replicated Router -> Batched EP=2 Marlin MoE (M = B)
       st = kernels::ops::moe_router_topk_bf16(d_x, lw.moe.router_weight, d_topk_ids, d_topk_w,
                                               model_cfg.num_experts_per_tok,
-                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                              lw.moe.shared_gate_up.qweight);
       if (!st) return st;
       if (B <= 8) {
         st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
-                                                   ws, ws_bytes, cs);
+                                                   ws, ws_bytes, cs, /*match_solo=*/true);
       } else {
         st = kernels::moe::marlin_moe_prefill_grouped(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
                                                       /*use_fp16_acc=*/false, ws, ws_bytes, cs);
@@ -3798,13 +3908,13 @@ struct ModelRunner::Impl {
         st = comm.all_reduce_hc_inject_pre_mix_bf16(
             dev.device_id, d_partial.data, d_inj.data, d_hc.data,
             dev.layers[static_cast<size_t>(l + 1)].attn_hc, model_cfg.rms_norm_eps,
-            d_x, d_inj, B, ws, ws_bytes, cs);
+            d_x, d_inj, B, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
         attn_premixed = true;
       } else if (l + 1 == model_cfg.num_hidden_layers) {
         st = comm.all_reduce_hc_inject_pre_mix_bf16(
             dev.device_id, d_partial.data, d_inj.data, d_hc.data, dev.final_hc_mixer,
-            model_cfg.rms_norm_eps, d_final, TensorView{}, B, ws, ws_bytes, cs);
+            model_cfg.rms_norm_eps, d_final, TensorView{}, B, ws, ws_bytes, cs, /*match_solo=*/true);
         if (!st) return st;
         attn_premixed = false;
       } else {
@@ -3815,35 +3925,49 @@ struct ModelRunner::Impl {
       }
     }
 
-    // Save all B pre-mixer H_39 rows into fixed d_h39_verify [B, 8192] (for MTP handoff if B drops to 1!)
-    st = cuda_memcpy_async(dev.dec.d_h39_verify.data, d_hc.data, d_hc.nbytes(),
-                           MemorySpace::Device, MemorySpace::Device, cs);
+    // Save each H_39 directly to its owning slot. The slot map lives
+    // on device and can change between replays of a fixed-size graph.
+    st = kernels::ops::scatter_h39_bf16(d_hc, dev.dec.d_slot_ids, dev.dec.d_h39_pool, cs);
     if (!st) return st;
-
-    // TP=2 lm_head -> AllGather logits [B, V] (final HC-4 mixer already fused with layer-39 AllReduce!)
 
     const int32_t local_vocab = model_cfg.vocab_size / 2;
     TensorView d_local_logits = TensorView::make_contiguous(
         dev.dec.d_local_logits.data, {B, local_vocab}, DType::BF16, MemorySpace::Device, dev_id);
-    st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws, ws_bytes,
-                                         cs);
-    if (!st) return st;
+    return kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false,
+                                            ws, ws_bytes, cs, /*match_solo=*/true);
+  }
 
-    const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
-    const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
-    for (int32_t b = 0; b < B; ++b) {
-      const uint8_t* src_row =
-          static_cast<const uint8_t*>(d_local_logits.data) + static_cast<size_t>(b) * local_row_bytes;
-      uint8_t* dst_row =
-          static_cast<uint8_t*>(dev.dec.d_logits.data) + static_cast<size_t>(b) * full_row_bytes;
-      st = comm.all_gather_bf16(dev.device_id, src_row, dst_row, static_cast<size_t>(local_vocab),
-                                cs);
+  // Only GPU 0 consumes full target logits. The draft path still needs
+  // both copies. Greedy requests with no penalties can skip the gather
+  // and transfer just one list of candidates per row and rank to the CPU.
+  Status finish_target_logits(int g, const TensorView& local, const TensorView& output, bool greedy_shards) {
+    auto& dev = gpus[static_cast<size_t>(g)];
+    void* cs = dev.compute_stream.native_handle();
+    const int32_t rows = static_cast<int32_t>(local.shape[0]);
+    if (greedy_shards) {
+      auto* host = static_cast<kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
+      return kernels::ops::greedy_shard_bf16(local, output, host + g * rows, cs);
+    }
+    const size_t local_vocab = static_cast<size_t>(model_cfg.vocab_size / 2);
+    const auto* src = local.as<uint16_t>();
+    auto* dst = output.as<uint16_t>();
+    for (int32_t b = 0; b < rows; ++b) {
+      auto st = comm.all_gather_bf16(dev.device_id, src + b * local_vocab,
+                                     dst + b * (2 * local_vocab), local_vocab, cs,
+                                     /*rank0_only=*/true);
       if (!st) return st;
     }
     return Status::ok();
   }
 
-  Status forward_40_layers_batched(const std::vector<int32_t>& active_slot_ids) {
+  Status finish_batched_logits(int g, int32_t rows, bool greedy_shards) {
+    auto& dec = gpus[static_cast<size_t>(g)].dec;
+    return finish_target_logits(g, dec.d_local_logits.slice_dim0(0, rows), dec.d_logits,
+                                greedy_shards);
+  }
+
+  Status forward_40_layers_batched(const std::vector<int32_t>& active_slot_ids,
+                                   bool greedy_shards) {
     const int32_t B = static_cast<int32_t>(active_slot_ids.size());
     if (B < 2 || B > kMaxSlots) {
       return Status::error("forward_40_layers_batched: invalid batch size");
@@ -3905,22 +4029,7 @@ struct ModelRunner::Impl {
          !gpus[0].batched_graph_failed[b_idx] && !gpus[1].batched_graph_failed[b_idx] &&
          tiered_graph_safe);
 
-    auto copy_h39_rows_to_slots = [&](int g) -> Status {
-      auto& dev = gpus[static_cast<size_t>(g)];
-      void* cs = dev.compute_stream.native_handle();
-      const size_t row_bytes = static_cast<size_t>(model_cfg.hc_stream_dim()) * sizeof(uint16_t);
-      for (int32_t b = 0; b < B; ++b) {
-        const int32_t sid = active_slot_ids[static_cast<size_t>(b)];
-        TensorView src = dev.dec.d_h39_verify.slice_dim0(b, 1);
-        TensorView dst = dev.dec.d_h39_for_slot(sid);
-        Status cs_st = cuda_memcpy_async(dst.data, src.data, row_bytes, MemorySpace::Device,
-                                         MemorySpace::Device, cs);
-        if (!cs_st) return cs_st;
-      }
-      return Status::ok();
-    };
-
-    // 2. Fast 1-launch Batched CUDA Graph Path (B=2, 3, 4)!
+    // One batched graph dispatch per rank for each captured shape.
     if (graph_eligible && gpus[0].batched_graph_warmed_up[b_idx]) {
       if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
           !gpus[0].ple.key_proj.qweight.empty()) {
@@ -4006,7 +4115,7 @@ struct ModelRunner::Impl {
 
           Status s = dev.batched_decode_graphs[b_idx].launch(dev.compute_stream);
           if (!s) return s;
-          s = copy_h39_rows_to_slots(g);
+          s = finish_batched_logits(g, B, greedy_shards);
           if (!s) return s;
 
           if (is_tiered) {
@@ -4040,7 +4149,7 @@ struct ModelRunner::Impl {
                                                    /*graph_capture_mode=*/false, &engram_gate,
                                                    engram_ticket);
       if (!st) return st;
-      st = copy_h39_rows_to_slots(g);
+      st = finish_batched_logits(g, B, greedy_shards);
       if (!st) return st;
       return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
     });
@@ -4218,7 +4327,8 @@ struct ModelRunner::Impl {
 
         s = kernels::ops::moe_router_topk_bf16(d_x, mlw.moe.router_weight, d_topk_ids, d_topk_w,
                                                model_cfg.num_experts_per_tok,
-                                               model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                               model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                               mlw.moe.shared_gate_up.qweight);
         if (!s) return s;
         s = kernels::moe::marlin_moe_decode_fused(d_x, mlw.moe, d_topk_ids, d_topk_w, d_partial,
                                                   ws, ws_bytes, cs);
@@ -4349,7 +4459,8 @@ struct ModelRunner::Impl {
           MemorySpace::Device, dev_id);
       s = kernels::ops::moe_router_topk_bf16(d_x, mlw.moe.router_weight, d_topk_ids, d_topk_w,
                                              model_cfg.num_experts_per_tok,
-                                             model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                             model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                             mlw.moe.shared_gate_up.qweight);
       if (!s) return s;
       s = kernels::moe::marlin_moe_decode_fused(d_x, mlw.moe, d_topk_ids, d_topk_w, d_partial,
                                                 ws, ws_bytes, cs);
@@ -5125,17 +5236,17 @@ struct ModelRunner::Impl {
   // canonical address in both pools on both GPUs. The next request must
   // reacquire and verify those addresses before skipping any transfers.
   bool contiguous_prompt_blocks(const SlotState& sl) const {
-    const int blocks = hot_prompt.prefix.blocks;
+    const int blocks = hot_prompts[0].prefix.blocks;
     const int sid = sl.slot_id;
-    if (!hot_prompt.prefix.id || blocks <= 0 || sl.peak_batch_size != 1 ||
+    if (!hot_prompts[0].prefix.id || blocks <= 0 || sl.peak_batch_size != 1 ||
         !sl.initialized || !sl.req || !prompt_cache_enabled(sl) ||
-        !sl.generated_count || sl.radix_key_tokens != hot_prompt.key ||
+        !sl.generated_count || sl.radix_key_tokens != hot_prompts[0].key ||
         block_allocator.slot_blocks(sid) < blocks) return false;
     const auto* phys = block_allocator.slot_table_data(sid);
     if (!identity_mapping(phys, blocks)) return false;
     if (rt_cfg.kv_mode != KvMode::Fp8Tiered && rt_cfg.kv_mode != KvMode::Bf16Tiered) return true;
 
-    const size_t layers = qsa_layer_indices.size() + (hot_prompt.mtp_length > 0 ? 1 : 0);
+    const size_t layers = qsa_layer_indices.size() + (hot_prompts[0].mtp_length > 0 ? 1 : 0);
     std::vector<int32_t> slots_at_release(blocks);
     for (int g = 0; g < 2; ++g) {
       for (size_t q = 0; q < layers; ++q) {
@@ -5360,13 +5471,44 @@ struct ModelRunner::Impl {
     return radix_cache.acquire_snapshot(id, dn_ple_size, est_qsa_size, snapshot);
   }
 
-  // Retain one complete text prompt as slot-independent device state. The
-  // ordinary radix entry still ends at the turn boundary for continuations.
-  // The raw (pre-penalty) logits are sampled anew for every request.
+  // The scheduler is the sole owner of the LRU. Move metadata and both
+  // device pointers in lockstep without copying any tensor. A concurrent
+  // slot holds a private state and a shared reference to its raw logits.
+  void promote_prompt(size_t i) {
+    if (!i) return;
+    auto move_front = [i](auto& entries) {
+      std::rotate(entries.begin(), entries.begin() + i, entries.begin() + i + 1);
+    };
+    move_front(hot_prompts);
+    for (auto& dev : gpus) move_front(dev.prompt_images);
+  }
+
+  // Reuse an existing key, otherwise fill the first free pair of buffers
+  // or evict the least recently used pair. Never use an unpaired buffer.
+  void reserve_prompt(const std::vector<int32_t>& key) {
+    size_t chosen = 0;
+    bool found_free = false;
+    for (size_t i = 0; i < hot_prompts.size(); ++i) {
+      if (!gpus[0].prompt_images[i] || !gpus[1].prompt_images[i]) break;
+      if (hot_prompts[i].key == key) {
+        chosen = i;
+        break;
+      }
+      if (!found_free) {
+        chosen = i;
+        found_free = !hot_prompts[i].logits;
+      }
+    }
+    promote_prompt(chosen);
+    hot_prompts[0] = {};
+  }
+
+  // The ordinary radix entry still ends at the turn boundary. The raw
+  // (pre-penalty) logits are sampled anew for every request.
   bool prompt_cache_enabled(const SlotState& sl) const {
     return rt_cfg.enable_radix_cache && sl.req->req.use_prefix_cache &&
            sl.req->req.media_inputs.empty() && sl.req->req.precomputed_patches_bf16.empty() &&
-           gpus[0].prompt_image && gpus[1].prompt_image && sl.prompt_len > 0;
+           gpus[0].prompt_images[0] && gpus[1].prompt_images[0] && sl.prompt_len > 0;
   }
 
   bool plan_prompt_image(SlotState& sl) const {
@@ -5381,7 +5523,7 @@ struct ModelRunner::Impl {
     const size_t layers = qsa_layer_indices.size() + (sl.mtp_seq_len > 0 ? 1 : 0);
     const size_t fixed = dev.deltanet_single_slot_bytes + dev.ple_conv_single_slot_bytes +
                          model_cfg.hc_stream_dim() * 2 + layers * (tail.tail_bf16_bytes + tail.tail_pos_bytes);
-    if (fixed + layers * blocks * block <= kPrefixBytes) {
+    if (fixed + layers * blocks * block <= kPromptBytes) {
       sl.prompt_prefix = {};
       return true;
     }
@@ -5391,7 +5533,7 @@ struct ModelRunner::Impl {
     if (!prefix.id || prefix.length < 2 || prefix.length >= sl.prompt_len) return false;
     prefix.blocks = (prefix.length - 1) / model_cfg.qsa_block_size;
     return prefix.blocks > 0 &&
-           fixed + layers * (blocks - prefix.blocks) * block <= kPrefixBytes;
+           fixed + layers * (blocks - prefix.blocks) * block <= kPromptBytes;
   }
 
   Status transfer_prompt(int32_t sid, int32_t length, int32_t mtp_length, bool restore,
@@ -5415,11 +5557,11 @@ struct ModelRunner::Impl {
       size_t cursor = 0;
       auto transfer = [&](void* ptr, size_t size) {
         if (!guard.status || size == 0) return;
-        if (!ptr || size > kPrefixBytes - cursor) {
+        if (!ptr || size > kPromptBytes - cursor) {
           guard.status = Status::error("Invalid resident prompt range");
           return;
         }
-        void* image = static_cast<uint8_t*>(dev.prompt_image) + cursor;
+        void* image = static_cast<uint8_t*>(dev.prompt_images[0]) + cursor;
         guard.status = cuda_memcpy_async(restore ? ptr : image, restore ? image : ptr, size,
                                           MemorySpace::Device, MemorySpace::Device, cs);
         cursor += size;
@@ -5492,7 +5634,7 @@ struct ModelRunner::Impl {
   }
 
   Status restore_prompt(const SlotState& sl, const host::RadixSnapshot& snapshot) {
-    const auto& prefix = hot_prompt.prefix;
+    const auto& prefix = hot_prompts[0].prefix;
     if (!ensure_and_sync_slot_blocks(sl.slot_id, sl.prompt_len))
       return Status::error("No free KV blocks for resident prompt");
     if (prefix.id) {
@@ -5627,6 +5769,10 @@ struct ModelRunner::Impl {
   static bool has_active_penalties(const kernels::ops::SamplingParams& sp) {
     return sp.repetition_penalty != 1.0f || sp.frequency_penalty != 0.0f ||
            sp.presence_penalty != 0.0f;
+  }
+
+  static bool can_reduce_greedy_shards(const kernels::ops::SamplingParams& sp) {
+    return (sp.temperature <= 1e-6f || sp.top_k == 1) && !has_active_penalties(sp);
   }
 
   void stage_slot_penalties_host(const SlotState& sl,
@@ -5916,7 +6062,7 @@ struct ModelRunner::Impl {
       if (!st.is_ok()) oss << " err=\"" << st.message << "\"";
       log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
     }
-    hot_prompt.in_place = st.is_ok() && !was_cancelled && contiguous_prompt_blocks(sl);
+    hot_prompts[0].in_place = st.is_ok() && !was_cancelled && contiguous_prompt_blocks(sl);
     release_slot_resources(sid);
     sl.clear_for_free();
     update_slot_snapshot(sl);
@@ -5991,8 +6137,8 @@ struct ModelRunner::Impl {
 
   Status initialize_admitted_slot(SlotState& sl, uint32_t current_active_count) {
     // Consume before any early return, including disabled cache and vision.
-    const bool previous_in_place = hot_prompt.in_place;
-    hot_prompt.in_place = false;
+    const bool previous_in_place = hot_prompts[0].in_place;
+    hot_prompts[0].in_place = false;
     const auto& greq = sl.req->req;
     const int32_t sid = sl.slot_id;
 
@@ -6198,32 +6344,45 @@ struct ModelRunner::Impl {
     sl.mtp_seq_len = 0;
 
     TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
-    bool full_hit = hot_prompt.logits && hot_prompt.key.size() == sl.radix_key_tokens.size() &&
-        (hot_prompt.key[0] == sl.radix_key_tokens[0] ||
-         (!use_mtp && !hot_prompt.prefix.id && hot_prompt.key[0] == -static_cast<int32_t>(mode_ns_bits))) &&
-        (!use_mtp || hot_prompt.mtp_length == sl.prompt_len - 1) && prompt_cache_enabled(sl) &&
-        std::equal(hot_prompt.key.begin() + 1, hot_prompt.key.end(), sl.radix_key_tokens.begin() + 1);
+    size_t hit = 0;
+    bool full_hit = false;
+    if (prompt_cache_enabled(sl)) {
+      for (; hit < hot_prompts.size(); ++hit) {
+        const auto& entry = hot_prompts[hit];
+        if (!entry.logits || entry.key.size() != sl.radix_key_tokens.size()) continue;
+        if (entry.key[0] != sl.radix_key_tokens[0] &&
+            (use_mtp || entry.prefix.id || entry.key[0] != -static_cast<int32_t>(mode_ns_bits))) continue;
+        if (use_mtp && entry.mtp_length != sl.prompt_len - 1) continue;
+        if (!std::equal(entry.key.begin() + 1, entry.key.end(), sl.radix_key_tokens.begin() + 1)) continue;
+        full_hit = true;
+        break;
+      }
+    }
     host::RadixSnapshot base;
-    if (full_hit && hot_prompt.prefix.id) {
+    if (full_hit) promote_prompt(hit);
+    if (full_hit && hot_prompts[0].prefix.id) {
       // Do not pin an evicted snapshot or fetch it from NVMe on the fast path.
       // Acquire a reference before sampling. It stays alive through both uploads.
-      const auto& prefix = hot_prompt.prefix;
+      const auto& prefix = hot_prompts[0].prefix;
       const auto match = radix_cache.lookup(sl.radix_key_tokens.data(), prefix.length + 1);
       full_hit = match.snapshot_id == prefix.id && match.matched_tokens == prefix.length + 1 &&
                  !match.from_nvme && acquire_prompt_snapshot(prefix.id, prefix.length, base);
+      if (!full_hit) hot_prompts[0] = {};
     }
     const bool immediate = full_hit && current_active_count == 1;
-    sl.reuse_prefix_blocks = immediate && previous_in_place;
+    // A promoted entry cannot inherit a different prompt's block mapping.
+    sl.reuse_prefix_blocks = immediate && hit == 0 && previous_in_place;
     if (!immediate) reset_slot_device_states(sid);
     if (full_hit) {
-      sl.mtp_seq_len = use_mtp ? hot_prompt.mtp_length : 0;
+      sl.mtp_seq_len = use_mtp ? hot_prompts[0].mtp_length : 0;
       if (immediate || restore_prompt(sl, base)) {
-        sl.restored_logits = hot_prompt.logits;
+        sl.restored_logits = hot_prompts[0].logits;
+        sl.restored_argmax = hot_prompts[0].argmax;
         sl.qsa_seq_len = sl.prefill_pos = sl.prefix_hit_tokens = sl.prompt_len;
         sl.initialized = true;
         log_diag("ait-radix", "resident prompt hit id=" + greq.request_id +
                                   " length=" + std::to_string(sl.prompt_len) +
-                                  " reused_blocks=" + std::to_string(hot_prompt.prefix.blocks) +
+                                  " reused_blocks=" + std::to_string(hot_prompts[0].prefix.blocks) +
                                   " in_place_candidate=" + std::to_string(sl.reuse_prefix_blocks));
         // While this is the only active request the scheduler owns the
         // image exclusively. Sample and emit from raw logits immediately.
@@ -6232,7 +6391,7 @@ struct ModelRunner::Impl {
         if (immediate) return step_prefill_chunk(sl, &base);
         return Status::ok();
       }
-      hot_prompt = {};
+      hot_prompts[0] = {};
       sl.mtp_seq_len = 0;
       release_slot_resources(sid);
       reset_slot_device_states(sid);
@@ -6753,8 +6912,14 @@ struct ModelRunner::Impl {
 
     // Prompt complete! Sample first output token immediately and emit!
     std::shared_ptr<std::vector<uint16_t>> raw_logits;
+    const auto& sp = sl.req->req.sampling;
+    const bool greedy = can_reduce_greedy_shards(sp);
     int32_t first_tok = model_cfg.eos_token_id;
-    {
+    if (sl.restored_logits && greedy && sl.restored_argmax >= 0) {
+      // Avoid uploading the full vocabulary and round-tripping through
+      // the sampler on a deterministic hit. Other requests use raw logits.
+      first_tok = sl.restored_argmax;
+    } else {
       auto& dev0 = gpus[0];
       TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
       TensorView logits_1 = d_logits[0].slice_dim0(0, 1);
@@ -6772,7 +6937,6 @@ struct ModelRunner::Impl {
       }
       Status st = apply_slot_penalties(sl, logits_1, dev0.compute_stream.native_handle());
       if (!st) return st;
-      auto sp = sl.req->req.sampling;
       // Deterministic per-token RNG seed strictly from (base_seed, token_pos=0); NO slot_id mixing!
       st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
                                        dev0.compute_stream.native_handle());
@@ -6800,6 +6964,7 @@ struct ModelRunner::Impl {
       inf_stats.total_prompt_tokens += static_cast<uint64_t>(sl.prompt_len);
     }
 
+    const int32_t raw_argmax = greedy ? first_tok : -1;
     apply_thinking_budget_override(sl, first_tok);
     sl.context.push_back(first_tok);
     sl.generated_tok_counts[first_tok] += 1;
@@ -6814,20 +6979,22 @@ struct ModelRunner::Impl {
     emit_slot_token(sl, first_tok, first_stop, is_stop_token(sl, first_tok) ? "stop" : "length",
                     0.0, 0.0, 0.0);
     sl.restored_logits.reset();
+    sl.restored_argmax = -1;
     if (restore_after_first && !first_stop && !sl.req->is_cancelled()) {
       reset_slot_device_states(sid);
       auto st = restore_prompt(sl, *restore_after_first);
       if (!st) {
-        hot_prompt = {};
+        hot_prompts[0] = {};
         return st;
       }
     }
     // Publish the first token before saving the recurrent and attention
     // state. No decode step can run until the scheduler leaves this turn.
     if (raw_logits && !sl.req->is_cancelled()) {
-      hot_prompt = {};
+      reserve_prompt(sl.radix_key_tokens);
       if (transfer_prompt(sid, sl.prompt_len, sl.mtp_seq_len, false, sl.prompt_prefix.blocks)) {
-        hot_prompt = {sl.radix_key_tokens, std::move(raw_logits), sl.mtp_seq_len, sl.prompt_prefix};
+        hot_prompts[0] = {sl.radix_key_tokens, std::move(raw_logits), sl.mtp_seq_len,
+                          sl.prompt_prefix, raw_argmax};
       }
     }
     if (first_stop) {
@@ -6957,10 +7124,11 @@ struct ModelRunner::Impl {
                                    gpus[1].dec.d_logits.slice_dim0(0, n_verify)};
     TensorView verify_h39[2] = {gpus[0].dec.d_h39_verify.slice_dim0(0, n_verify),
                                 gpus[1].dec.d_h39_verify.slice_dim0(0, n_verify)};
+    const bool greedy_shards = (!use_mtp || n_verify > 1) && can_reduce_greedy_shards(step_sp);
     Status st = forward_40_layers(sid, sl.context.data(), static_cast<int32_t>(sl.context.size()),
                                   step_start_pos, n_verify, step_pos.data(),
                                   /*is_prefill=*/false, verify_logits, verify_h39, nullptr,
-                                  nullptr, /*save_verify_replay=*/(n_verify > 1));
+                                  nullptr, /*save_verify_replay=*/(n_verify > 1), greedy_shards);
     if (!st) return st;
     sl.decode_steps += 1;
 
@@ -6971,20 +7139,26 @@ struct ModelRunner::Impl {
     accepted.reserve(8);
     if (n_verify == 1) {
       const auto samp_t0 = std::chrono::steady_clock::now();
-      auto& dev0 = gpus[0];
-      st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
-      if (!st) return st;
-      TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
-      st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
-                                       dev0.compute_stream.native_handle());
-      if (!st) return st;
-      st = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
-                        MemorySpace::PinnedHost, MemorySpace::Device,
-                        dev0.compute_stream.native_handle());
-      if (!st) return st;
-      st = dev0.compute_stream.synchronize();
-      if (!st) return st;
-      accepted.push_back(h_stage_i32[17]);
+      if (greedy_shards) {
+        accepted.push_back(kernels::ops::merge_greedy_shards(
+            static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr),
+            model_cfg.vocab_size / 2));
+      } else {
+        auto& dev0 = gpus[0];
+        st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
+        if (!st) return st;
+        TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
+        st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
+                                         dev0.compute_stream.native_handle());
+        if (!st) return st;
+        st = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
+                          MemorySpace::PinnedHost, MemorySpace::Device,
+                          dev0.compute_stream.native_handle());
+        if (!st) return st;
+        st = dev0.compute_stream.synchronize();
+        if (!st) return st;
+        accepted.push_back(h_stage_i32[17]);
+      }
       sl.qsa_seq_len = step_start_pos + 1;
       if (do_time) {
         req_timing.sampling_ms +=
@@ -6997,59 +7171,72 @@ struct ModelRunner::Impl {
         st = prefill_mtp_layer_chunk(sid, &sl.last_tok, mtp_cache_pos, 1, p3, d_h39_slot);
         if (!st) return st;
         sl.mtp_seq_len = mtp_cache_pos + 1;
+        st = run_dual_gpu([&](int g) -> Status {
+          return cuda_memcpy_async(
+              d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
+              MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
+        });
+        if (!st) return st;
       }
-      st = run_dual_gpu([&](int g) -> Status {
-        return cuda_memcpy_async(
-            d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
-            MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
-      });
-      if (!st) return st;
     } else {
       const auto ver_t0 = std::chrono::steady_clock::now();
-      auto& dev0 = gpus[0];
-      void* cs0 = dev0.compute_stream.native_handle();
-      st = apply_slot_penalties_verify(sl, verify_logits[0], draft_toks, cs0);
-      if (!st) return st;
       const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
-      std::memcpy(h_stage_i32 + 0, draft_toks.data(),
-                  static_cast<size_t>(k_drafts) * sizeof(int32_t));
-      TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
-      TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
-      st = cuda_memcpy_async(d_draft.data, h_stage_i32,
-                             static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
-                             MemorySpace::PinnedHost, cs0);
-      if (!st) return st;
-      if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
-        st = kernels::ops::mtp_verify_tokens_rejection(
-            verify_logits[0], d_draft, dev0.dec.d_draft_dist_ids, dev0.dec.d_draft_dist_probs,
-            dev0.dec.d_draft_dist_lens, sp, d_acc, dev0.dec.d_num_acc_out, cs0);
+      if (greedy_shards) {
+        // Identical rule to mtp_accept_compare_kernel. Include the
+        // first mismatch, or the bonus token if every draft matched.
+        const auto* rows = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
+        for (int32_t i = 0; i < n_verify; ++i) {
+          const int32_t tok = kernels::ops::merge_greedy_shards(
+              rows + i, model_cfg.vocab_size / 2, n_verify);
+          accepted.push_back(tok);
+          if (i == k_drafts || tok != draft_toks[static_cast<size_t>(i)]) break;
+        }
       } else {
-        st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
-                                             dev0.dec.d_num_acc_out, cs0);
+        auto& dev0 = gpus[0];
+        void* cs0 = dev0.compute_stream.native_handle();
+        st = apply_slot_penalties_verify(sl, verify_logits[0], draft_toks, cs0);
+        if (!st) return st;
+        std::memcpy(h_stage_i32 + 0, draft_toks.data(),
+                    static_cast<size_t>(k_drafts) * sizeof(int32_t));
+        TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
+        TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
+        st = cuda_memcpy_async(d_draft.data, h_stage_i32,
+                               static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
+                               MemorySpace::PinnedHost, cs0);
+        if (!st) return st;
+        if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
+          st = kernels::ops::mtp_verify_tokens_rejection(
+              verify_logits[0], d_draft, dev0.dec.d_draft_dist_ids, dev0.dec.d_draft_dist_probs,
+              dev0.dec.d_draft_dist_lens, sp, d_acc, dev0.dec.d_num_acc_out, cs0);
+        } else {
+          st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
+                                               dev0.dec.d_num_acc_out, cs0);
+        }
+        if (!st) return st;
+        st = cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
+                               MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+        if (!st) return st;
+        st = cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
+                               static_cast<size_t>(n_verify) * sizeof(int32_t),
+                               MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+        if (!st) return st;
+        st = dev0.compute_stream.synchronize();
+        if (!st) return st;
+        const int32_t count = std::clamp<int32_t>(h_stage_i32[16], 1, n_verify);
+        accepted.assign(h_stage_i32 + 8, h_stage_i32 + 8 + count);
       }
-      if (!st) return st;
-      st = cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
-                             MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-      if (!st) return st;
-      st = cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
-                             static_cast<size_t>(n_verify) * sizeof(int32_t),
-                             MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-      if (!st) return st;
-      st = dev0.compute_stream.synchronize();
-      if (!st) return st;
       if (do_time) {
         req_timing.mtp_verify_sample_ms +=
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
                 .count();
       }
 
-      const int32_t h_num_acc = std::clamp<int32_t>(h_stage_i32[16], 1, n_verify);
+      const int32_t h_num_acc = static_cast<int32_t>(accepted.size());
       const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
       mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
       sl.record_drafts(static_cast<uint32_t>(k_drafts), accepted_drafts);
 
       sl.context.resize(static_cast<size_t>(step_start_pos + 1));
-      for (int32_t i = 0; i < h_num_acc; ++i) accepted.push_back(h_stage_i32[8 + i]);
 
       std::vector<int32_t> mtp_sync_toks;
       mtp_sync_toks.reserve(static_cast<size_t>(h_num_acc));
@@ -7443,7 +7630,8 @@ struct ModelRunner::Impl {
 
         s = kernels::ops::moe_router_topk_bf16(d_x, mlw.moe.router_weight, d_topk_ids, d_topk_w,
                                                model_cfg.num_experts_per_tok,
-                                               model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                               model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                               mlw.moe.shared_gate_up.qweight);
         if (!s) return s;
         s = kernels::moe::marlin_moe_decode_fused(d_x, mlw.moe, d_topk_ids, d_topk_w, d_partial,
                                                   ws, ws_bytes, cs);
@@ -8303,7 +8491,8 @@ struct ModelRunner::Impl {
       // 4. Replicated Router -> Batched EP=2 Marlin MoE (M <= 8 fused decode, M > 8 grouped FP32-acc!)
       st = kernels::ops::moe_router_topk_bf16(d_x, lw.moe.router_weight, d_topk_ids, d_topk_w,
                                               model_cfg.num_experts_per_tok,
-                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes);
+                                              model_cfg.norm_topk_prob, cs, ws, ws_bytes,
+                                              lw.moe.shared_gate_up.qweight);
       if (!st) return st;
       if (M <= 8) {
         st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
@@ -9145,11 +9334,13 @@ struct ModelRunner::Impl {
       }
     }
     if (pending.empty()) return Status::ok();
-    if (!stable_rows || pending.size() <= 4) return step_decode_group(pending);
+    // The batched attention, HC, and expert kernels use solo-order
+    // reductions through eight rows for greedy and seeded requests.
+    constexpr size_t exact_rows = kernels::kMaxSoloOrderRows;
+    if (!stable_rows || pending.size() <= exact_rows) return step_decode_group(pending);
 
-    // Balance across captured graph sizes 2..4. In particular 5 = 3 + 2,
-    // so a single leftover slot never has to leave the batched graph.
-    const size_t groups = (pending.size() + 3) / 4;
+    // Balance the groups so no singleton needs a separate graph.
+    const size_t groups = (pending.size() + exact_rows - 1) / exact_rows;
     for (size_t i = 0; i < groups; ++i) {
       const auto first = pending.begin() + (pending.size() * i / groups);
       const auto last = pending.begin() + (pending.size() * (i + 1) / groups);
@@ -9267,56 +9458,66 @@ struct ModelRunner::Impl {
 
     // 2. ONE unified 40-layer dual-GPU batched forward pass (M = B)!
     const auto step_t0 = std::chrono::steady_clock::now();
-    Status st = forward_40_layers_batched(active_ids);
+    const bool greedy_shards = std::all_of(active_ids.begin(), active_ids.end(), [&](int sid) {
+      return can_reduce_greedy_shards(slots[static_cast<size_t>(sid)].req->req.sampling);
+    });
+    Status st = forward_40_layers_batched(active_ids, greedy_shards);
     if (!st) return st;
-
-    // 3. Per-slot penalties & sampling on GPU 0 (fast batched call if all greedy without penalties!)
-    auto& dev0 = gpus[0];
-    void* cs0 = dev0.compute_stream.native_handle();
-    bool all_greedy = true;
-    bool pen_stage_busy = false;
-    for (int32_t b = 0; b < B; ++b) {
-      auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
-      const auto& sp = sl.req->req.sampling;
-      if (sp.temperature > 0.0f) all_greedy = false;
-      if (has_active_penalties(sp)) {
-        if (pen_stage_busy) {
-          // Ensure prior slot's H2D penalty upload completed before reusing h_pen_ids_stage!
-          st = dev0.compute_stream.synchronize();
-          if (!st) return st;
-        }
-        st = apply_slot_penalties(sl, dev0.dec.d_logits.slice_dim0(b, 1), cs0);
-        if (!st) return st;
-        pen_stage_busy = true;
-      }
-    }
-
-    TensorView d_tok_b = dev0.dec.d_tok_out.slice_dim0(0, B);
-    if (all_greedy) {
-      kernels::ops::SamplingParams greedy;
-      greedy.temperature = 0.0f;
-      st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(0, B), greedy, d_tok_b, cs0);
-      if (!st) return st;
-    } else {
-      for (int32_t b = 0; b < B; ++b) {
-        const auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
-        auto sp = sl.req->req.sampling;
-        if (sp.temperature > 0.0f) {
-          sp.seed = sl.req->req.sampling.seed +
-                    static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
-        }
-        TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
-        st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);
-        if (!st) return st;
-      }
-    }
 
     auto* h_toks = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
-    st = cuda_memcpy_async(h_toks, d_tok_b.data, static_cast<size_t>(B) * sizeof(int32_t),
-                           MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-    if (!st) return st;
-    st = dev0.compute_stream.synchronize();
-    if (!st) return st;
+    if (greedy_shards) {
+      const auto* results = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
+      for (int b = 0; b < B; ++b) {
+        h_toks[b] = kernels::ops::merge_greedy_shards(results + b, model_cfg.vocab_size / 2, B);
+      }
+    } else {
+      // Mixed batches preserve row-specific penalties and RNG on rank 0.
+      auto& dev0 = gpus[0];
+      void* cs0 = dev0.compute_stream.native_handle();
+      bool all_greedy = true;
+      bool pen_stage_busy = false;
+      for (int32_t b = 0; b < B; ++b) {
+        auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
+        const auto& sp = sl.req->req.sampling;
+        if (sp.temperature > 0.0f) all_greedy = false;
+        if (has_active_penalties(sp)) {
+          if (pen_stage_busy) {
+            // Ensure prior slot's H2D penalty upload completed before reusing h_pen_ids_stage!
+            st = dev0.compute_stream.synchronize();
+            if (!st) return st;
+          }
+          st = apply_slot_penalties(sl, dev0.dec.d_logits.slice_dim0(b, 1), cs0);
+          if (!st) return st;
+          pen_stage_busy = true;
+        }
+      }
+
+      TensorView d_tok_b = dev0.dec.d_tok_out.slice_dim0(0, B);
+      if (all_greedy) {
+        kernels::ops::SamplingParams greedy;
+        greedy.temperature = 0.0f;
+        st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(0, B), greedy, d_tok_b, cs0);
+        if (!st) return st;
+      } else {
+        for (int32_t b = 0; b < B; ++b) {
+          const auto& sl = slots[static_cast<size_t>(active_ids[static_cast<size_t>(b)])];
+          auto sp = sl.req->req.sampling;
+          if (sp.temperature > 0.0f) {
+            sp.seed = sl.req->req.sampling.seed +
+                      static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
+          }
+          TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
+          st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);
+          if (!st) return st;
+        }
+      }
+
+      st = cuda_memcpy_async(h_toks, d_tok_b.data, static_cast<size_t>(B) * sizeof(int32_t),
+                             MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+      if (!st) return st;
+      st = dev0.compute_stream.synchronize();
+      if (!st) return st;
+    }
 
     const double step_sec =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - step_t0).count();
@@ -9866,6 +10067,9 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   st = impl_->pinned_pool.allocate(64 * sizeof(int32_t), false, "tok_out_stage",
                                    impl_->h_tok_out_stage);
   if (!st) return st;
+  st = impl_->pinned_pool.allocate(2 * Impl::kMaxSlots * sizeof(kernels::ops::GreedyShard),
+                                   false, "greedy_shards", impl_->h_greedy_shards);
+  if (!st) return st;
   st = impl_->pinned_pool.allocate(16 * sizeof(int32_t), false, "dyn_pos_stage",
                                    impl_->h_dyn_pos_stage);
   if (!st) return st;
@@ -9957,6 +10161,8 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     if (!s) return s;
     s = dev.kv_write_ev.create(dev.device_id, false);
     if (!s) return s;
+    s = dev.cold_stage_ev.create(dev.device_id, false);
+    if (!s) return s;
     s = dev.kv_copy_ev.create(dev.device_id, false);
     if (!s) return s;
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
@@ -9996,7 +10202,9 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     impl_->bind_gpu_weights(g);
     s = impl_->allocate_states_and_kv(g);
     if (!s) return s;
-    return impl_->allocate_decode_scratch(g);
+    s = impl_->allocate_decode_scratch(g);
+    if (!s) return s;
+    return impl_->allocate_prefix_image(g);
   });
   if (!st) return st;
 
@@ -10022,7 +10230,7 @@ void ModelRunner::shutdown() {
   // Wake any in-flight GPU spin-wait immediately so SIGTERM never stalls waiting on scheduler_thread!
   impl_->comm.signal_abort();
   impl_->stop_scheduler_thread();
-  impl_->hot_prompt = {};
+  impl_->hot_prompts = {};
   impl_->resident_snapshot_id = 0;
   impl_->invalidate_cuda_graphs();
   for (int g = 0; g < 2; ++g) {
@@ -10041,6 +10249,7 @@ void ModelRunner::shutdown() {
       dev.timing_events.clear();
     }
 #endif
+    dev.cold_stage_ev.destroy();
     dev.kv_copy_ev.destroy();
     dev.kv_write_ev.destroy();
     dev.engram_h2d_ev.destroy();
@@ -10134,7 +10343,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
   const bool was_ready = impl_->ready.load();
   impl_->rt_cfg = trial_cfg;
   impl_->resident_snapshot_id = 0;
-  impl_->hot_prompt = {};
+  impl_->hot_prompts = {};
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
   if (profile_changed || kv_changed || engram_changed) {
     impl_->invalidate_cuda_graphs();
@@ -10179,8 +10388,9 @@ Status ModelRunner::switch_profile(Profile new_profile,
       if (dense_torn_down) {
         rb = impl_->run_dual_gpu([&](int g) -> Status {
           auto& dev = impl_->gpus[static_cast<size_t>(g)];
-          free_device_bytes(dev.device_id, dev.prefix_image);
-          free_device_bytes(dev.device_id, dev.prompt_image);
+          free_device_bytes(dev.device_id, dev.cold_stage);
+    free_device_bytes(dev.device_id, dev.prefix_image);
+          for (void*& ptr : dev.prompt_images) free_device_bytes(dev.device_id, ptr);
           dev.prefix_valid = 0;
           dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
           free_device_bytes(dev.device_id, dev.dense_buf);
@@ -10257,8 +10467,9 @@ Status ModelRunner::switch_profile(Profile new_profile,
         // A W4 -> W8 switch can consume the headroom that admitted the
         // optional mirror. Re-evaluate it only after the new weights load.
         if (!kv_changed) {
-          free_device_bytes(dev.device_id, dev.prefix_image);
-          free_device_bytes(dev.device_id, dev.prompt_image);
+          free_device_bytes(dev.device_id, dev.cold_stage);
+    free_device_bytes(dev.device_id, dev.prefix_image);
+          for (void*& ptr : dev.prompt_images) free_device_bytes(dev.device_id, ptr);
           dev.prefix_valid = 0;
           dev.vram_bd.hot_kv_mb = static_cast<double>(dev.qsa_kv_bytes) / (1024.0 * 1024.0);
         }

@@ -196,8 +196,10 @@ struct RuntimeConfig {
   uint32_t max_batch_size = 16;  // Concurrent continuous-batching slots (clamped 1..16)
 
   // Tier 0 (VRAM per GPU — verified usable cap on RTX 3060 is 11.65 GiB, target < 11.1 GiB!)
-  uint64_t gpu_arena_bytes_per_gpu = 384ULL * 1024 * 1024;
-  uint64_t hot_kv_bytes_per_gpu = 384ULL * 1024 * 1024;
+  // Peak 252 MiB with 2048-token prefill and 16 slots. Keep headroom for
+  // transients while leaving space for CUDA graphs over profile switches.
+  uint64_t gpu_arena_bytes_per_gpu = 320ULL * 1024 * 1024;
+  uint64_t hot_kv_bytes_per_gpu = 512ULL * 1024 * 1024;
   bool hot_kv_explicit = false;
   std::array<int32_t, 2> gpu_ids = {0, 1};
 

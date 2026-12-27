@@ -1687,6 +1687,54 @@ KvColdUvaView kv_tier_get_cold_uva_view(const KvTierManager& mgr,
   return s->layers[static_cast<size_t>(gpu_id)][static_cast<size_t>(qsa_layer_idx)]->cold_uva_view;
 }
 
+Status kv_tier_stage_cold_prefix(const KvTierManager& mgr, int32_t gpu_id, int32_t layer_idx,
+                                 const int32_t* phys, int32_t block_count, int32_t first_write,
+                                 void* stage, size_t capacity, void* stream, KvColdUvaView& out) {
+  out = {};
+  KvTierState* s = lookup_state(mgr);
+  if (!s || gpu_id < 0 || gpu_id > 1 || layer_idx < 0 || layer_idx >= s->num_qsa_layers ||
+      !phys || block_count < 0 || block_count > s->max_blocks || first_write < 0 ||
+      first_write > block_count) {
+    return Status::error("Invalid cold KV prefix request");
+  }
+  if (!stage || !s->is_tiered || !s->scale_bytes_per_block) return Status::ok();
+  const auto& layer = *s->layers[gpu_id][layer_idx];
+  int32_t cold = 0;
+  ColdLayerPtrs src;
+  {
+    std::lock_guard<std::mutex> lock(s->gpu_mu[gpu_id]);
+    // A full-table scan also verifies that none of the current writes
+    // were evicted. Multiple slots, restores and partial-block rewrites
+    // can all break the usual cold-prefix/hot-suffix pattern.
+    const auto& slots = layer.lru.block_to_slot;
+    for (int32_t i = 0; i < block_count; ++i) {
+      if (phys[i] != i) return Status::ok();
+      if (slots[i] < 0) {
+        if (i != cold || i >= first_write) return Status::ok();
+        ++cold;
+      }
+    }
+    src = layer.cold_ptrs();
+  }
+  const size_t data_bytes = static_cast<size_t>(cold) * s->block_bytes_per_tensor;
+  const size_t scale_bytes = static_cast<size_t>(cold) * s->scale_bytes_per_block;
+  if (!cold || data_bytes + scale_bytes > capacity / 2) return Status::ok();
+  auto st = s->wait_archive_event(layer, stream);
+  if (!st) return st;
+  auto* dst = static_cast<uint8_t*>(stage);
+  const uint8_t* sources[] = {src.cold_k, src.cold_v, src.cold_ks, src.cold_vs};
+  for (int i = 0; i < 4; ++i) {
+    const size_t bytes = i < 2 ? data_bytes : scale_bytes;
+    st = cuda_memcpy_async(dst, sources[i], bytes, MemorySpace::Device, MemorySpace::PinnedHost, stream);
+    if (!st) return st;
+    dst += bytes;
+  }
+  auto* base = static_cast<uint8_t*>(stage);
+  out = {base, base + data_bytes, base + 2 * data_bytes,
+         base + 2 * data_bytes + scale_bytes, cold};
+  return Status::ok();
+}
+
 Status kv_tier_sync_archive_to_compute(KvTierManager& mgr,
                                        int32_t gpu_id,
                                        int32_t qsa_layer_idx,

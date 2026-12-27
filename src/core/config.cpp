@@ -163,8 +163,9 @@ void apply_profile_defaults(RuntimeConfig& cfg) {
     cfg.engram_mode = EngramMode::RamFp8;
   }
   if (!cfg.hot_kv_explicit) {
-    cfg.hot_kv_bytes_per_gpu =
-        (cfg.max_batch_size > 4) ? (384ULL * 1024 * 1024) : (460ULL * 1024 * 1024);
+    // The 12 GiB cards can keep 512 MiB of tiered KV alongside the
+    // fixed decode arena and the optional resident prompt images.
+    cfg.hot_kv_bytes_per_gpu = 512ULL << 20;
   }
 }
 
