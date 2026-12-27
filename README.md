@@ -8,9 +8,33 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the architecture blueprint 
 
 ## Verified Dual RTX 3060 (`sm_86`) Benchmarks (`192.168.121.3`)
 
-The [latest dual-GPU results](docs/benchmarks/dual-3060/round3/README.md)
-cover decode with MTP disabled, time to first visible content, simultaneous
-requests compared with solo runs, and full-model tests at 128K and 256K.
+The [fourth-round report](docs/benchmarks/dual-3060/round4/README.md)
+compares single-stream decode with both MTP and prompt caching disabled,
+time to first visible content, 2–16 simultaneous requests and full-model
+prefill at 4K, 32K, 128K and 256K. It includes the original measurements and
+a [standalone verifier](docs/benchmarks/dual-3060/round4/verify.py).
+
+| Fourth-round measurement | Fidelity | Speed |
+| --- | ---: | ---: |
+| Python decode, MTP off, no prompt cache, 256 output tokens | 159.10 tok/s | 207.60 tok/s |
+| Chinese decode, same conditions | 159.43 tok/s | 208.70 tok/s |
+| First visible SSE content, 40-token uncached code prompt, loopback | 27.47 ms | 26.40 ms |
+| 16 concurrent chats, MTP off, no prompt cache, 64 output tokens each | 427.04 tok/s total | 421.92 tok/s total |
+| 16 concurrent chats, MTP disabled at startup, no prompt cache, 256 output tokens each | 493.85 tok/s total | 482.94 tok/s total |
+| 262,080 input tokens plus 64 output tokens, uncached prefill | 4,614.3 tok/s | 4,816.0 tok/s |
+
+Single-stream decode uses six runs per prompt. Concurrent rates are medians
+of three batches including queueing and prefill. The 64-token test discards
+a warm-up pair of batches. The 256-token test runs after 16 solo references.
+All 16 slots share one 262,144-token pool.
+
+The fourth-round suite matched 2,078 concurrent replies to their respective
+solo references. Long inputs now use the same prefill tiles on a cache miss
+as with caching disabled. This can change answers compared with the previous
+cached service. The report includes before-and-after cases and the extra
+delay between the first two content frames during short-request bursts.
+
+The [third round](docs/benchmarks/dual-3060/round3/README.md) is the baseline.
 The [second round](docs/benchmarks/dual-3060/round2/README.md) provides
 the preceding baseline and its known concurrency differences.
 
@@ -152,7 +176,7 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
 - **Live SSE Telemetry Stream**: `http://192.168.121.3:8080/api/telemetry/stream`
 
 ```bash
-# Speed profile (125-153 tok/s B=1 with MTP K=3; up to 248.6 agg tok/s across 4 concurrent chats, shared 256K FP4-VRAM KV)
+# Speed profile with the shared 256K FP4 KV pool in GPU memory
 /opt/another-inference-tool/repo/build/ait-server \
   --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
   --webui-dist /opt/another-inference-tool/repo/web/dist \
@@ -161,12 +185,12 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
   --max-context 262144 \
   --engram-mode ram-fp8 \
   --kv-mode fp4-vram \
-  --mtp-steps 3 \
-  --max-batch-size 4 \
+  --mtp-steps 4 \
+  --max-batch-size 16 \
   --host 0.0.0.0 \
   --port 8080
 
-# High-Fidelity profile (110-119.6 tok/s with MTP K=3, W8A16 dense, FP8 Tiered 256K KV, VERBATIM BF16 parity)
+# Fidelity profile with W8A16 dense weights and tiered FP8 KV
 /opt/another-inference-tool/repo/build/ait-server \
   --pack-dir /data/models/Qwen4-35B-A3B-q4pack \
   --webui-dist /opt/another-inference-tool/repo/web/dist \
@@ -175,8 +199,8 @@ CUDA_VISIBLE_DEVICES=1 /opt/another-inference-tool/.venv/bin/python -m tools.q4p
   --max-context 262144 \
   --engram-mode ram-fp8 \
   --kv-mode fp8-tiered \
-  --mtp-steps 3 \
-  --max-batch-size 4 \
+  --mtp-steps 4 \
+  --max-batch-size 16 \
   --host 0.0.0.0 \
   --port 8080
 ```

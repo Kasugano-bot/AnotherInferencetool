@@ -1,0 +1,5 @@
+profile,gpu,samples,busy_ge90,min_busy_link_gen,min_busy_link_width,peak_mib,peak_c,median_busy_w,median_busy_sm_mhz,median_busy_memory_mhz
+fidelity,0,465,458,4,8,11261,78.47,169.58,1815.0,8101.0
+fidelity,1,465,460,4,8,11253,67.38,169.52,1792.0,8101.0
+speed,0,445,441,4,8,10865,78.59,169.48,1822.0,8101.0
+speed,1,445,441,4,8,10857,67.28,169.5,1807.0,8101.0

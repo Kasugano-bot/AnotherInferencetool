@@ -1,0 +1,3 @@
+gpu,busy_ge90,at_least_165w,sw_power_cap,hw_thermal_slowdown,sw_thermal_slowdown,median_busy_w,peak_busy_c
+0,483,0,2,0,2,146.86,66.25
+1,481,0,0,0,0,142.38,58.0

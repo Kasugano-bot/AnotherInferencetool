@@ -1,0 +1,6 @@
+{"answer":"red, blue","case":"color","hit":0,"profile":"speed","prompt":239,"trial":0,"ttft":83.451672,"vit":0.0}
+{"answer":"red, blue","case":"color","hit":234,"profile":"speed","prompt":239,"trial":1,"ttft":12.110969,"vit":0.0}
+{"answer":"9427","case":"ocr","hit":0,"profile":"speed","prompt":957,"trial":0,"ttft":212.326896,"vit":0.0}
+{"answer":"9427","case":"ocr","hit":952,"profile":"speed","prompt":957,"trial":1,"ttft":13.236206,"vit":0.0}
+{"answer":"red\ngreen","case":"video","hit":0,"profile":"speed","prompt":220,"trial":0,"ttft":80.658684,"vit":0.0}
+{"answer":"red\ngreen","case":"video","hit":215,"profile":"speed","prompt":220,"trial":1,"ttft":12.25437,"vit":0.0}

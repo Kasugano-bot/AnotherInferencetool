@@ -1,5 +1,7 @@
 # Qwen4-35B-A3B 专属双卡 RTX 3060（`sm_86`）原生多模态推理引擎架构方案（v2 优化版）
 
+本文保留早期设计和性能预估。部署参数与完整模型实测见[第四轮双卡报告](benchmarks/dual-3060/round4/README.md)。当前专机的两卡通过映射的主机内存交换数据。16 个会话共享 262,144 token 的上下文池。服务默认启用 MTP，单次请求可以使用 `mtp_steps=0` 单独关闭。对比单路速度时还需区分冷输入和提示缓存命中。
+
 > **目标平台**：`192.168.121.3`（`debian-qwn`）— **2 × NVIDIA GeForce RTX 3060 12 GB**（Ampere `sm_86`，GA104 + GA106，总显存 24 GB，聚合带宽 720 GB/s，PCIe 4.0 x8/x8 `PHB` 直连，`iommu=pt`）+ **AMD Ryzen 7 5700X** + **64 GB DDR4-3200** + **1 TB Gen4 x4 NVMe SSD** + **NVIDIA 620.70.10（CUDA 13.5 UMD）**
 > **上游权重源（已锁定）**：HuggingFace 官方 **`Qwen/Qwen4-35B-A3B` 原始 BF16 Safetensors**（直接从无损 BF16 做校准量化，避免二次量化误差，同时保留无损 BF16 Vision Tower 与 Token Embedding）。
 > **核心目标**：最大化把非高频/稀疏组件下沉到 **64 GB 内存 + 1 TB Gen4 NVMe**，释放宝贵显存；首期完整支持原生多模态（图像/视频）、**256K 上下文**、极致 **Decode TPS** 与 **Prefill TTFT**，**0 专家卸载、0 路由跳过**。
