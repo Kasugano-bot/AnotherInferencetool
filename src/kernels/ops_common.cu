@@ -3526,7 +3526,7 @@ __global__ void quant_bf16_to_fp4_qat_kernel(
 // ===========================================================================
 constexpr int32_t kTopkMaxTotalBlocks = 128;
 constexpr int32_t kTopkMaxK = kMaxSamplingDistK;  // 128
-constexpr int32_t kMaxMtpVerifyRows = 8;
+constexpr int32_t kMaxMtpVerifyRows = kMaxSoloOrderRows;
 constexpr uint64_t kSamplingGoldenRatio = 0x9e3779b97f4a7c15ULL;
 
 // Per-device static scratch (~137 KiB/GPU: zero cudaMalloc, 100% CUDA Graph capturable!)
@@ -5272,10 +5272,11 @@ Status hc_final_mix_bf16(const TensorView& hc_stream_in,
                          float eps,
                          void* workspace,
                          size_t workspace_bytes,
-                         void* cuda_stream) {
+                         void* cuda_stream,
+                         bool match_solo) {
   TensorView empty_inj;
   return hc_pre_mix_bf16(hc_stream_in, final_mixer, hidden_out, empty_inj,
-                         eps, workspace, workspace_bytes, cuda_stream);
+                         eps, workspace, workspace_bytes, cuda_stream, match_solo);
 }
 
 Status mtp_input_fuse_bf16(const TensorView& token_embed_bf16,
@@ -5429,9 +5430,12 @@ Status ple_conv_gate_bf16(const TensorView& engram_emb_bf16,
         hc_stream_out.as<__nv_bfloat16>() + static_cast<int64_t>(s0) * hc_dim,
         {T, hc_dim}, DType::BF16, MemorySpace::Device, hc_stream_out.device_id);
 
-    auto st = quant_linear_bf16(eng_slice, key_proj, k_buf, false, rem_ws, rem_bytes, cuda_stream);
+    const bool match_solo = (T <= kMaxSoloOrderRows);
+    auto st = quant_linear_bf16(eng_slice, key_proj, k_buf, false, rem_ws, rem_bytes, cuda_stream,
+                                match_solo);
     if (!st) return st;
-    st = quant_linear_bf16(eng_slice, val_proj, v_buf, false, rem_ws, rem_bytes, cuda_stream);
+    st = quant_linear_bf16(eng_slice, val_proj, v_buf, false, rem_ws, rem_bytes, cuda_stream,
+                           match_solo);
     if (!st) return st;
 
     st = rmsnorm_bf16(k_buf, norm_key, k_buf, eps, /*gemma_plus_one=*/true, H, cuda_stream);

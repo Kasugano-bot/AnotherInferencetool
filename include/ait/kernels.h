@@ -140,7 +140,8 @@ Status hc_final_mix_bf16(const TensorView& hc_stream_in,
                          float eps,
                          void* workspace,
                          size_t workspace_bytes,
-                         void* cuda_stream);
+                         void* cuda_stream,
+                         bool match_solo = false);
 
 // Layer-1 PLE / Engram GPU projection + signed-sqrt gating + dilated causal conv1d (k=4, d=3, state_len=9):
 //   K = GroupedRMSNorm_1p(key_proj(E), 2048).view(4, 2048)

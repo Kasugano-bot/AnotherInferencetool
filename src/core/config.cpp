@@ -249,6 +249,21 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
         return false;
       }
       out.draft_vocab_size_explicit = true;
+    } else if (arg == "--suffix-spec") {
+      out.enable_suffix_spec = true;
+      out.enable_suffix_spec_explicit = true;
+    } else if (arg == "--no-suffix-spec") {
+      out.enable_suffix_spec = false;
+      out.enable_suffix_spec_explicit = true;
+    } else if (arg == "--suffix-max-draft") {
+      std::string v;
+      uint32_t n = 0;
+      if (!need_val(v) || !parse_u32(v, n) || n < 1 || n > 15) {
+        error_msg = "Invalid --suffix-max-draft (expected 1..15): " + v;
+        return false;
+      }
+      out.suffix_max_draft = n;
+      out.suffix_max_draft_explicit = true;
     } else if (arg == "--prefill-chunk") {
       std::string v;
       if (!need_val(v) || !parse_u32(v, out.prefill_chunk_size)) {

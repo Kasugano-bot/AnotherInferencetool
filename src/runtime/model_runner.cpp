@@ -1,5 +1,6 @@
 #include "ait/runtime.h"
 #include "frspec_vocab.h"
+#include "suffix_drafter.h"
 #include "../host/engram_ext.h"
 #include "../host/kv_tier_ext.h"
 #include "../host/mrope_utils.h"
@@ -546,6 +547,16 @@ struct SlotState {
   uint64_t proposed_drafts = 0;
   uint64_t accepted_drafts = 0;
 
+  // Phase 2: Per-slot CPU SuffixDecoding state & telemetry (zero GPU VRAM)
+  SlotSuffixIndex suffix_index;
+  SuffixSlotFeedback suffix_feedback{};
+  uint64_t suffix_steps = 0;
+  uint64_t suffix_tier1_steps = 0;
+  uint64_t suffix_tier2_steps = 0;
+  uint64_t suffix_proposed = 0;
+  uint64_t suffix_accepted = 0;
+  double suffix_lookup_us_sum = 0.0;
+
   double acceptance_rate() const {
     return proposed_drafts ? static_cast<double>(accepted_drafts) / proposed_drafts : 0.0;
   }
@@ -602,6 +613,11 @@ struct SlotState {
     mtp_ema_acc = 0.65;
     draft_ms = verify_ms = 0.0;
     proposed_drafts = accepted_drafts = 0;
+    suffix_index.clear();
+    suffix_feedback = {};
+    suffix_steps = suffix_tier1_steps = suffix_tier2_steps = 0;
+    suffix_proposed = suffix_accepted = 0;
+    suffix_lookup_us_sum = 0.0;
     last_tok = 0;
     generated_count = 0;
     decode_steps = 0;
@@ -623,12 +639,23 @@ struct SlotState {
 struct ModelRunner::Impl {
   static constexpr int32_t kMaxSlots = static_cast<int32_t>(RuntimeConfig::kMaxSupportedBatchSize);
   static constexpr int32_t kMaxMtpVerifyM = 6;  // Supports adaptive MTP K=0..5 (verify M=1..6)
+  static constexpr int32_t kMaxSoloVerifyM =
+      kernels::kMaxSoloOrderRows;  // Supports SuffixDecoding verify up to K=15 (M=16)
   static constexpr int32_t kMaxBatchedMtpSlots = 4;  // Batched MTP supported for B=2..4
   static constexpr int32_t kMaxBatchedMtpK = 3;      // B=2 -> K<=3 (M<=8); B=3,4 -> K<=2 (M<=12)
   static constexpr int32_t kMaxDecodeM =
-      (kMaxSlots > kMaxMtpVerifyM) ? kMaxSlots : kMaxMtpVerifyM;  // Supports Batched B=1..16
+      (kMaxSlots > kMaxSoloVerifyM) ? kMaxSlots : kMaxSoloVerifyM;  // Supports Batched B=1..16
   static constexpr int32_t kMaxSoloGraphSlots = 4;  // Solo B=1 graphs kept lean on slots 0..3
+  static constexpr size_t kNumSoloDecodeGraphs = 9;   // 0:M1_gs, 1..6:M1..6, 7:M8, 8:M16
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+
+  static constexpr int32_t solo_decode_graph_index(int32_t num_tokens, bool greedy_shards) {
+    if (greedy_shards && num_tokens == 1) return 0;
+    if (num_tokens >= 1 && num_tokens <= kMaxMtpVerifyM) return num_tokens;
+    if (num_tokens == 8) return 7;
+    if (num_tokens == 16) return 8;
+    return -1;
+  }
 
   static constexpr bool is_batched_graph_size(int32_t b) {
     return (b >= 2 && b <= kernels::kDecodeTileRows) || b == 12 || b == 16;
@@ -709,6 +736,7 @@ struct ModelRunner::Impl {
   host::VisionPreprocessor vision_preproc;
   VisionStreamer vision_streamer;
   MtpScheduler mtp;
+  SuffixDrafter suffix_drafter;
 
   // Thread-safe Host LRU Cache for Vision Embeddings (max 64 items / 256 MiB):
   // Multi-turn Codex / DeepSeek Harness screenshot sessions reuse historical image embeddings
@@ -836,6 +864,13 @@ struct ModelRunner::Impl {
     int32_t fin_pos[kMaxFinPosInts] = {};                               // [main_pos | mtp_pos]
   };
 
+  // Pinned staging for stochastic CPU SuffixDecoding Dirac draft distribution (p_draft(t)=1.0)
+  struct SuffixDraftDistStage {
+    int32_t ids[kMaxSoloVerifyM * kernels::ops::kMaxSamplingDistK] = {};
+    float probs[kMaxSoloVerifyM * kernels::ops::kMaxSamplingDistK] = {};
+    int32_t lens[kMaxSoloVerifyM] = {};
+  };
+
   PinnedHostPool::Allocation h_hc_stage;
   PinnedHostPool::Allocation h_engram_stage;
   PinnedHostPool::Allocation h_pos_stage;
@@ -844,12 +879,13 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_dyn_pos_stage;       // [0]=main_sp, [1]=main_sl, [2]=mtp_sp, [3]=mtp_sl
   PinnedHostPool::Allocation h_mtp_ctrl_stage;      // MtpDraftDeviceCtrl for zero-sync K-step MTP draft
   PinnedHostPool::Allocation h_bmtp_ctrl_stage;     // BatchedMtpDraftCtrl for B=2..4 batched draft
+  PinnedHostPool::Allocation h_suffix_dist_stage;   // SuffixDraftDistStage for lossless stochastic rejection
   PinnedHostPool::Allocation h_batched_meta_stage;  // [0..15]=slot_ids, [16..31]=sp, [32..47]=sl, [48..63]=delta
   PinnedHostPool::Allocation h_bt_shadow;           // [max_slots * max_blocks_per_slot] int32 race-free shadow
   PinnedHostPool::Allocation h_pen_ids_stage;       // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
   PinnedHostPool::Allocation h_pen_cnts_stage;      // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
   static constexpr int32_t kMaxPenaltyTokens = 32768;
-  static constexpr int32_t kPenaltyExtraSlots = 64;
+  static constexpr int32_t kPenaltyExtraSlots = 512;
 
   struct QsaTailBackup {
     void* tail_bf16 = nullptr;
@@ -1027,14 +1063,15 @@ struct ModelRunner::Impl {
     int32_t qsa_gpu_slots = 0;
 
     // Captured CUDA Graphs (memory-lean for 16-slot RTX 3060 budget):
-    //   - Single slot, m=0 for greedy shard reduction, m=1..6 for full logits.
+    //   - Single slot, m=0 for greedy shard reduction, m=1..6 for M=1..6,
+    //     m=7/8 for discrete SuffixDecoding buckets M=8/16 (slot 0 only!).
     //   - MTP draft graphs use k=1..5.
     //   - One graph per batch size up to the local LM head. The sampler
     //     runs on the same stream after replay, so mixed batches reuse it.
-    std::array<std::array<CudaGraph, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> decode_graphs;
-    std::array<std::array<bool, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> graph_captured{};
-    std::array<std::array<bool, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> graph_warmed_up{};
-    std::array<std::array<bool, kMaxMtpVerifyM + 1>, kMaxSoloGraphSlots> graph_failed{};
+    std::array<std::array<CudaGraph, kNumSoloDecodeGraphs>, kMaxSoloGraphSlots> decode_graphs;
+    std::array<std::array<bool, kNumSoloDecodeGraphs>, kMaxSoloGraphSlots> graph_captured{};
+    std::array<std::array<bool, kNumSoloDecodeGraphs>, kMaxSoloGraphSlots> graph_warmed_up{};
+    std::array<std::array<bool, kNumSoloDecodeGraphs>, kMaxSoloGraphSlots> graph_failed{};
     std::array<std::array<CudaGraph, kMaxMtpVerifyM>, kMaxSoloGraphSlots> mtp_draft_graphs;
     std::array<std::array<bool, kMaxMtpVerifyM>, kMaxSoloGraphSlots> mtp_graph_captured{};
     std::array<std::array<bool, kMaxMtpVerifyM>, kMaxSoloGraphSlots> mtp_graph_warmed_up{};
@@ -1402,7 +1439,7 @@ struct ModelRunner::Impl {
       if (captured) return true;
     }
     for (int s = 0; s < kMaxSoloGraphSlots; ++s) {
-      for (size_t m = 0; m <= static_cast<size_t>(kMaxMtpVerifyM); ++m) {
+      for (size_t m = 0; m < kNumSoloDecodeGraphs; ++m) {
         if (dev0.graph_captured[static_cast<size_t>(s)][m]) return true;
       }
     }
@@ -1419,7 +1456,7 @@ struct ModelRunner::Impl {
     const int32_t H = model_cfg.hidden_size;             // 2048
     const int32_t HC_DIM = model_cfg.hc_stream_dim();    // 8192
     const int32_t M = kMaxDecodeM;                       // 16
-    const int32_t MV = kMaxMtpVerifyM;                   // 5 (B=1 MTP verify replay only)
+    const int32_t MV = kMaxSoloVerifyM;                  // 16 (B=1 MTP + Suffix verify replay)
     const int32_t n_dn = std::max<int32_t>(1, model_cfg.num_deltanet_layers());
     const int32_t n_qsa = std::max<int32_t>(1, model_cfg.num_qsa_layers());
     const int32_t v_local = std::max<int32_t>(1, model_cfg.deltanet_num_v_heads / 2);
@@ -2366,7 +2403,8 @@ struct ModelRunner::Impl {
                                  bool graph_capture_mode = false,
                                  bool save_verify_replay = false,
                                  const int32_t* dyn_sp = nullptr,
-                                 const int32_t* dyn_sl = nullptr) {
+                                 const int32_t* dyn_sl = nullptr,
+                                 bool match_solo = false) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope qsa_scope(dev.arena);
     void* cs = dev.compute_stream.native_handle();
@@ -2387,7 +2425,7 @@ struct ModelRunner::Impl {
 
     const bool use_fixed = (!is_prefill && dev.dec.allocated && num_tokens <= kMaxDecodeM);
     const bool direct_replay_idx_k =
-        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
+        (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM &&
          qsa_cache_idx >= 0 &&
          static_cast<size_t>(qsa_cache_idx) < dev.dec.verify_qsa_idx_k.size());
 
@@ -2455,17 +2493,19 @@ struct ModelRunner::Impl {
     if (!projected) {
       if (!kv_only) {
         st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, use_fp16_acc, ws, ws_bytes,
-                                             cs);
+                                             cs, match_solo);
         if (!st) return st;
         st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
         if (!st) return st;
       }
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, use_fp16_acc, ws, ws_bytes, cs);
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, use_fp16_acc, ws, ws_bytes, cs,
+                                           match_solo);
       if (!st) return st;
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, use_fp16_acc, ws, ws_bytes, cs);
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, use_fp16_acc, ws, ws_bytes, cs,
+                                           match_solo);
       if (!st) return st;
       st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes,
-                                           cs);
+                                           cs, match_solo);
       if (!st) return st;
 
       const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
@@ -2873,7 +2913,7 @@ struct ModelRunner::Impl {
         d_attn_out.data, {num_tokens, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device,
         dev_id);
     return kernels::ops::quant_linear_bf16(d_attn_flat, lw.qsa_o_proj, d_partial, use_fp16_acc, ws,
-                                           ws_bytes, cs);
+                                           ws_bytes, cs, match_solo);
   }
 
   // Core 40-layer single-slot execution body for one GPU (Chunked Prefill & B=1 Decode/MTP).
@@ -2903,6 +2943,8 @@ struct ModelRunner::Impl {
     const int32_t HC_DIM = model_cfg.hc_stream_dim();   // 8192
     const bool use_fp16_acc = is_prefill && rt_cfg.enable_fp16_prefill_acc;
     const bool use_fixed = (!is_prefill && dev.dec.allocated && num_tokens <= kMaxDecodeM);
+    const bool match_solo =
+        (!is_prefill && num_tokens >= 6 && num_tokens <= kernels::kMaxSoloOrderRows);
 
 #if defined(AIT_ENABLE_CUDA) && AIT_ENABLE_CUDA
     auto mark_ev = [&](uint8_t tag) {
@@ -3042,7 +3084,7 @@ struct ModelRunner::Impl {
           dev.engram_h2d_ev.wait_on(dev.compute_stream);
         }
 
-        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM) {
+        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM) {
           st = cuda_memcpy_async(dev.dec.verify_ple_hc_in.data, d_hc.data, d_hc.nbytes(),
                                  MemorySpace::Device, MemorySpace::Device, cs);
           if (!st) return st;
@@ -3061,7 +3103,7 @@ struct ModelRunner::Impl {
 
       if (!attn_premixed) {
         st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
-                                           ws, ws_bytes, cs);
+                                           ws, ws_bytes, cs, match_solo);
         if (!st) return st;
         mark_ev(2);
       }
@@ -3076,7 +3118,7 @@ struct ModelRunner::Impl {
 
         TensorView d_qkv, d_z, d_a, d_b, d_dn_out;
         const bool direct_replay =
-            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxMtpVerifyM &&
+            (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM &&
              dn_idx >= 0 && static_cast<size_t>(dn_idx) < dev.dec.verify_dn_qkv.size());
         if (use_fixed) {
           void* qkv_p = direct_replay ? dev.dec.verify_dn_qkv[static_cast<size_t>(dn_idx)].data
@@ -3116,14 +3158,27 @@ struct ModelRunner::Impl {
           if (!st) return st;
         }
         if (!projected) {
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, use_fp16_acc, ws,
-                                               ws_bytes, cs);
+          // Use 2D [num_tokens, dim] views so quant_linear_bf16 sees output.shape[0] == num_tokens
+          // and engages solo-order M=12/16 W8A16 weight reuse & split_decode_rows cleanly!
+          TensorView d_qkv_2d = TensorView::make_contiguous(
+              d_qkv.data, {num_tokens, qkv_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+          TensorView d_z_2d = TensorView::make_contiguous(
+              d_z.data, {num_tokens, z_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+          TensorView d_a_2d = TensorView::make_contiguous(
+              d_a.data, {num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+          TensorView d_b_2d = TensorView::make_contiguous(
+              d_b.data, {num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv_2d, use_fp16_acc, ws,
+                                               ws_bytes, cs, match_solo);
           if (!st) return st;
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, use_fp16_acc, ws, ws_bytes, cs);
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z_2d, use_fp16_acc, ws, ws_bytes,
+                                               cs, match_solo);
           if (!st) return st;
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs);
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a_2d, false, ws, ws_bytes, cs,
+                                               match_solo);
           if (!st) return st;
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs);
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b_2d, false, ws, ws_bytes, cs,
+                                               match_solo);
           if (!st) return st;
         }
 
@@ -3150,7 +3205,7 @@ struct ModelRunner::Impl {
             d_dn_out.data, {num_tokens, dn_params.num_v_heads_local * dn_params.val_head_dim},
             DType::BF16, MemorySpace::Device, dev_id);
         st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, use_fp16_acc,
-                                             ws, ws_bytes, cs);
+                                             ws, ws_bytes, cs, match_solo);
         if (!st) return st;
         mark_ev(3);
       } else {
@@ -3158,7 +3213,7 @@ struct ModelRunner::Impl {
         st = run_qsa_attention_block(g, slot_id, qsa_idx, lw, d_x, d_pos, start_pos, num_tokens,
                                      is_prefill, use_fp16_acc, d_partial, ws, ws_bytes,
                                      /*kv_only=*/false, graph_capture_mode, save_verify_replay,
-                                     dyn_sp, dyn_sl);
+                                     dyn_sp, dyn_sl, match_solo);
         if (!st) return st;
         mark_ev(4);
       }
@@ -3166,7 +3221,7 @@ struct ModelRunner::Impl {
       // Fused Attention AllReduce + HC-4 Inject + MLP HC-4 Pre-Mix (eliminates 40 launches + HBM trips!)
       st = comm.all_reduce_hc_inject_pre_mix_bf16(
           dev.device_id, d_partial.data, d_inj.data, d_hc.data, lw.mlp_hc,
-          model_cfg.rms_norm_eps, d_x, d_inj, num_tokens, ws, ws_bytes, cs);
+          model_cfg.rms_norm_eps, d_x, d_inj, num_tokens, ws, ws_bytes, cs, match_solo);
       if (!st) return st;
       mark_ev(6);
 
@@ -3176,9 +3231,9 @@ struct ModelRunner::Impl {
                                               lw.moe.shared_gate_up.qweight);
       if (!st) return st;
 
-      if (num_tokens <= 8) {
+      if (num_tokens <= 8 || match_solo) {
         st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
-                                                   ws, ws_bytes, cs);
+                                                   ws, ws_bytes, cs, match_solo);
       } else {
         st = kernels::moe::marlin_moe_prefill_grouped(d_x, lw.moe, d_topk_ids, d_topk_w,
                                                       d_partial, use_fp16_acc, ws, ws_bytes, cs);
@@ -3192,14 +3247,15 @@ struct ModelRunner::Impl {
         st = comm.all_reduce_hc_inject_pre_mix_bf16(
             dev.device_id, d_partial.data, d_inj.data, d_hc.data,
             dev.layers[static_cast<size_t>(l + 1)].attn_hc, model_cfg.rms_norm_eps,
-            d_x, d_inj, num_tokens, ws, ws_bytes, cs);
+            d_x, d_inj, num_tokens, ws, ws_bytes, cs, match_solo);
         if (!st) return st;
         attn_premixed = true;
       } else if (l + 1 == model_cfg.num_hidden_layers && fuse_final_mix) {
         // Fused Layer-39 MLP AllReduce + HC-4 Inject + Final HC-4 Mixer (79th fused site!)
         st = comm.all_reduce_hc_inject_pre_mix_bf16(
             dev.device_id, d_partial.data, d_inj.data, d_hc.data, dev.final_hc_mixer,
-            model_cfg.rms_norm_eps, d_final_fused, TensorView{}, num_tokens, ws, ws_bytes, cs);
+            model_cfg.rms_norm_eps, d_final_fused, TensorView{}, num_tokens, ws, ws_bytes, cs,
+            match_solo);
         if (!st) return st;
         attn_premixed = false;
       } else {
@@ -3228,7 +3284,7 @@ struct ModelRunner::Impl {
                                                           DType::BF16, MemorySpace::Device, dev_id)
                             : dev.arena.alloc_tensor({out_rows, H}, DType::BF16);
         st = kernels::ops::hc_final_mix_bf16(d_hc_last, dev.final_hc_mixer, d_final,
-                                             model_cfg.rms_norm_eps, ws, ws_bytes, cs);
+                                             model_cfg.rms_norm_eps, ws, ws_bytes, cs, match_solo);
         if (!st) return st;
         mark_ev(2);
       }
@@ -3240,7 +3296,7 @@ struct ModelRunner::Impl {
                                                   MemorySpace::Device, dev_id)
                     : dev.arena.alloc_tensor({out_rows, local_vocab}, DType::BF16);
       st = kernels::ops::quant_linear_bf16(d_final, dev.lm_head, d_local_logits, false, ws,
-                                           ws_bytes, cs);
+                                           ws_bytes, cs, match_solo);
       if (!st) return st;
       // All multi-row verify graphs share the same trunk. Choose the
       // sampling path after replay, just as for independent decode slots.
@@ -3273,10 +3329,10 @@ struct ModelRunner::Impl {
     if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
         !gpus[0].ple.key_proj.qweight.empty()) {
       if (!is_prefill && rt_cfg.engram_mode == EngramMode::RamFp8 &&
-          num_tokens <= kMaxMtpVerifyM) {
+          num_tokens <= kMaxSoloVerifyM) {
         // Captured decode needs the values before graph launch. Avoid a
         // round trip to the worker queue for one token or a small draft.
-        host::EngramBatchedTokenWindow windows[kMaxMtpVerifyM];
+        host::EngramBatchedTokenWindow windows[kMaxSoloVerifyM];
         auto token = [&](int32_t p) {
           return p >= 0 && p < total_context_len ? full_context_tokens[p] : model_cfg.eos_token_id;
         };
@@ -3325,14 +3381,17 @@ struct ModelRunner::Impl {
     }
 
     const size_t s_idx = static_cast<size_t>(slot_id);
-    // Index zero is reserved for one-row, no-draft, greedy decode. Its
-    // graph writes two candidate lists instead of materializing logits.
-    const size_t m_idx = greedy_shards && num_tokens == 1 ? 0 : static_cast<size_t>(num_tokens);
-    const bool solo_graph_slot_ok = (slot_id >= 0 && slot_id < kMaxSoloGraphSlots);
+    // Index zero is reserved for one-row, no-draft, greedy decode. Indices 1..6 cover
+    // MTP verify M=1..6; indices 7/8 cover discrete SuffixDecoding buckets M=8/16 (slot 0 only).
+    const int32_t g_idx = solo_decode_graph_index(num_tokens, greedy_shards);
+    const size_t m_idx = (g_idx >= 0) ? static_cast<size_t>(g_idx) : 0ULL;
+    const bool solo_graph_slot_ok =
+        (num_tokens <= kMaxMtpVerifyM) ? (slot_id >= 0 && slot_id < kMaxSoloGraphSlots)
+                                       : (slot_id == 0);
     const bool graph_eligible =
-        (!is_prefill && solo_graph_slot_ok && rt_cfg.enable_cuda_graph && num_tokens >= 1 &&
-         num_tokens <= kMaxMtpVerifyM && rt_cfg.engram_mode != EngramMode::NvmeBf16 &&
-         gpus[0].dec.allocated &&
+        (!is_prefill && g_idx >= 0 && solo_graph_slot_ok && rt_cfg.enable_cuda_graph &&
+         num_tokens >= 1 && num_tokens <= kMaxSoloVerifyM &&
+         rt_cfg.engram_mode != EngramMode::NvmeBf16 && gpus[0].dec.allocated &&
          !gpus[0].graph_failed[s_idx][m_idx] &&
          !gpus[1].graph_failed[s_idx][m_idx] &&
          tiered_graph_safe &&
@@ -5103,7 +5162,7 @@ struct ModelRunner::Impl {
     }
 
     auto* pos_dst = static_cast<int32_t*>(h_pos_stage.host_ptr);
-    constexpr int32_t kMtpPosOff = 32;  // Disjoint from 3 * h_num_acc (<= 18 for K=5 / M=6!)
+    constexpr int32_t kMtpPosOff = 64;  // Disjoint from 3 * h_num_acc (<= 48 for M <= 16!)
     for (int32_t i = 0; i < h_num_acc; ++i) {
       const int32_t p_main = step_start_pos + i + mrope_delta;
       pos_dst[i] = p_main;
@@ -6392,11 +6451,25 @@ struct ModelRunner::Impl {
           << " prefill_tps=" << sl.prefill_tps
           << " decode_tps=" << dec_tps
           << " mtp_acc=" << sl.acceptance_rate()
+          << " suf_steps=" << sl.suffix_steps
+          << " suf_t1=" << sl.suffix_tier1_steps
+          << " suf_t2=" << sl.suffix_tier2_steps
+          << " suf_prop=" << sl.suffix_proposed
+          << " suf_acc=" << sl.suffix_accepted
+          << " suf_us="
+          << (sl.decode_steps ? (sl.suffix_lookup_us_sum / static_cast<double>(sl.decode_steps))
+                              : 0.0)
           << " qsa_hot=" << kv_tier.stats().hot_hit_rate;
       if (!st.is_ok()) oss << " err=\"" << st.message << "\"";
       log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
     }
     const bool success = st.is_ok() && !was_cancelled;
+    if (success && rt_cfg.enable_suffix_spec && sl.req && sl.req->req.use_prefix_cache &&
+        sl.generated_count >= 4 &&
+        sl.context.size() >= static_cast<size_t>(sl.prompt_len) + sl.generated_count) {
+      suffix_drafter.ingest_completed_sequence(
+          sl.context.data() + static_cast<size_t>(sl.prompt_len), sl.generated_count);
+    }
     const bool in_place = success && contiguous_prompt_blocks(sl);
     const bool keep_idle = success && sl.initialized && sl.generated_count && sl.idle_prompt.logits &&
                            sl.peak_batch_size == 1 && owns_idle_prefix(sid, sl.prompt_len);
@@ -7443,47 +7516,99 @@ struct ModelRunner::Impl {
     const uint32_t rem_tokens = greq.max_new_tokens - sl.generated_count;
     const uint32_t ctx_rem = rt_cfg.max_context - static_cast<uint32_t>(sl.context.size());
     const uint32_t max_step_tokens = std::min<uint32_t>(rem_tokens, ctx_rem);
-    // Greedy verification uses at most K=4. Only stochastic streams may boost to K=5.
+    // Greedy verification uses at most K=4 for MTP. Only stochastic streams may boost MTP to K=5.
     const bool allow_boost_k5 = (greq.sampling.temperature > 1e-6f && greq.sampling.top_k != 1);
-    const uint32_t adaptive_k = MtpScheduler::choose_adaptive_solo_k(
-        slot_mtp_k, sl.decode_steps, sl.mtp_ema_acc, allow_boost_k5, sl.draft_ms, sl.verify_ms);
-    uint32_t k_mtp = (use_mtp && max_step_tokens > 1)
-                         ? std::min<uint32_t>(adaptive_k, max_step_tokens - 1)
-                         : 0U;
+    uint32_t max_spec_horizon = (use_mtp && max_step_tokens > 1) ? (max_step_tokens - 1) : 0U;
     // Clamp speculative horizon when approaching a hard thinking_budget_tokens boundary so
     // forcing </think> happens cleanly on an exact single-token step with zero state desync!
-    if (greq.thinking_budget_tokens > 0) {
+    if (max_spec_horizon > 0U && greq.thinking_budget_tokens > 0) {
       if (sl.in_thinking) {
         const int32_t think_rem =
             std::max<int32_t>(0, greq.thinking_budget_tokens - sl.thinking_tokens_generated);
         if (think_rem <= 1) {
-          k_mtp = 0U;
+          max_spec_horizon = 0U;
         } else {
-          k_mtp = std::min<uint32_t>(k_mtp, static_cast<uint32_t>(think_rem - 1));
+          max_spec_horizon = std::min<uint32_t>(max_spec_horizon, static_cast<uint32_t>(think_rem - 1));
         }
       } else if (sl.thinking_tokens_generated < greq.thinking_budget_tokens) {
         // Guard the case where <think> is emitted mid-batch on a very small budget.
         const int32_t think_rem = greq.thinking_budget_tokens - sl.thinking_tokens_generated;
-        k_mtp = std::min<uint32_t>(k_mtp, static_cast<uint32_t>(think_rem));
+        max_spec_horizon = std::min<uint32_t>(max_spec_horizon, static_cast<uint32_t>(think_rem));
       }
     }
+
+    // Incrementally sync Tier-1 per-slot suffix index with accepted context tokens (O(1)/tok).
+    if (rt_cfg.enable_suffix_spec && use_mtp && sl.suffix_index.size() < sl.context.size()) {
+      sl.suffix_index.append_batch(sl.context.data() + sl.suffix_index.size(),
+                                   sl.context.size() - sl.suffix_index.size());
+    }
+
+    // Phase 2: Try zero-VRAM CPU SuffixDecoding first (< 30 us CPU vs ~2.9 ms GPU MTP!).
+    // Keep explicit-seed stochastic streams on baseline MTP so seeded RNG realizations stay exact.
+    bool used_suffix = false;
+    uint8_t suffix_tier = 0;
+    std::vector<int32_t> draft_toks;
+    draft_toks.reserve(static_cast<size_t>(kMaxSoloVerifyM));
+    bool has_draft_dist = false;
+    const bool suffix_eligible =
+        (rt_cfg.enable_suffix_spec && use_mtp && max_spec_horizon >= 2U &&
+         !(allow_boost_k5 && greq.explicit_seed));
+    if (suffix_eligible) {
+      std::array<int32_t, 16> stop_buf{};
+      size_t stop_n = 0;
+      for (int32_t sid_tok : model_cfg.eos_token_ids) {
+        if (stop_n < stop_buf.size()) stop_buf[stop_n++] = sid_tok;
+      }
+      for (int32_t sid_tok : greq.stop_token_ids) {
+        if (stop_n < stop_buf.size()) stop_buf[stop_n++] = sid_tok;
+      }
+      const int32_t max_suf_k = static_cast<int32_t>(
+          std::min<uint32_t>(max_spec_horizon, std::min<uint32_t>(rt_cfg.suffix_max_draft, 15U)));
+      auto suf = suffix_drafter.draft(sl.suffix_index, sl.context.data(), sl.context.size(),
+                                      max_suf_k, sl.suffix_feedback, stop_buf.data(), stop_n);
+      sl.suffix_lookup_us_sum += suf.lookup_us;
+      if (!suf.tokens.empty()) {
+        used_suffix = true;
+        suffix_tier = suf.tier;
+        draft_toks = std::move(suf.tokens);
+      }
+    }
+
+    uint32_t k_mtp = 0U;
+    if (!used_suffix && max_spec_horizon > 0U) {
+      const uint32_t adaptive_k = MtpScheduler::choose_adaptive_solo_k(
+          slot_mtp_k, sl.decode_steps, sl.mtp_ema_acc, allow_boost_k5, sl.draft_ms, sl.verify_ms);
+      k_mtp = std::min<uint32_t>(adaptive_k, max_spec_horizon);
+    }
+
     const int32_t step_start_pos = static_cast<int32_t>(sl.context.size()) - 1;
     const int32_t mtp_cache_pos = sl.mtp_seq_len;
     const int32_t mtp_rope_base = (step_start_pos - 1) + sl.mrope_delta;
 
-    // Pre-allocate physical blocks for full verify & MTP draft window
+    // Pre-allocate physical blocks for full verify & draft window (shrink cleanly if pool is tight)
+    uint32_t k_planned = used_suffix ? static_cast<uint32_t>(draft_toks.size()) : k_mtp;
     int32_t max_pos_needed =
-        std::max(step_start_pos, mtp_cache_pos) + static_cast<int32_t>(k_mtp) + 1;
+        std::max(step_start_pos, mtp_cache_pos) + static_cast<int32_t>(k_planned) + 1;
     if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
-      if (k_mtp > 0U) {
-        k_mtp = 0U;
-        max_pos_needed = std::max(step_start_pos, mtp_cache_pos) + 1;
+      if (used_suffix && draft_toks.size() > 7) {
+        draft_toks.resize(7);
+        k_planned = 7;
+        max_pos_needed = std::max(step_start_pos, mtp_cache_pos) + 8;
       }
       if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
-        // Pool exhausted -> emit finish-only sentinel (-1) so sl.last_tok is NEVER duplicated!
-        emit_slot_token(sl, -1, true, "length", 0.0, 0.0, 0.0);
-        complete_and_free_slot(sl, Status::ok());
-        return Status::ok();
+        if (k_planned > 0U) {
+          used_suffix = false;
+          draft_toks.clear();
+          k_mtp = 0U;
+          k_planned = 0U;
+          max_pos_needed = std::max(step_start_pos, mtp_cache_pos) + 1;
+        }
+        if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
+          // Pool exhausted -> emit finish-only sentinel (-1) so sl.last_tok is NEVER duplicated!
+          emit_slot_token(sl, -1, true, "length", 0.0, 0.0, 0.0);
+          complete_and_free_slot(sl, Status::ok());
+          return Status::ok();
+        }
       }
     }
 
@@ -7495,7 +7620,7 @@ struct ModelRunner::Impl {
           greq.sampling.seed + static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
     }
 
-    if (use_mtp && k_mtp > 0) {
+    if (use_mtp && k_planned > 0U) {
       const auto t0 = std::chrono::steady_clock::now();
       Status saved = save_rollback_checkpoints(sid, sl.qsa_seq_len, sl.mtp_seq_len);
       if (!saved) return saved;
@@ -7505,10 +7630,38 @@ struct ModelRunner::Impl {
       }
     }
 
-    std::vector<int32_t> draft_toks;
-    draft_toks.reserve(8);
-    bool has_draft_dist = false;
-    if (use_mtp && k_mtp > 0) {
+    if (used_suffix) {
+      // Lossless stochastic Leviathan rejection sampling for CPU suffix drafts:
+      // p_draft(draft_toks[i]) = 1.0 (single-entry Dirac distribution) -> target accepts
+      // draft_toks[i] with exact prob q_target(draft_toks[i]) and resamples from exact residual!
+      if (step_sp.temperature > 1e-6f && step_sp.top_k != 1 && h_suffix_dist_stage.host_ptr &&
+          gpus[0].dec.d_draft_dist_ids && gpus[0].dec.d_draft_dist_probs &&
+          gpus[0].dec.d_draft_dist_lens) {
+        auto* sd = static_cast<SuffixDraftDistStage*>(h_suffix_dist_stage.host_ptr);
+        const size_t k_n = draft_toks.size();
+        for (size_t i = 0; i < k_n; ++i) {
+          sd->ids[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = draft_toks[i];
+          sd->probs[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = 1.0f;
+          sd->lens[i] = 1;
+        }
+        auto& dev0 = gpus[0];
+        void* cs0 = dev0.compute_stream.native_handle();
+        Status ust = cuda_memcpy_async(
+            dev0.dec.d_draft_dist_ids, sd->ids,
+            k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(int32_t),
+            MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+        if (!ust) return ust;
+        ust = cuda_memcpy_async(
+            dev0.dec.d_draft_dist_probs, sd->probs,
+            k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(float),
+            MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+        if (!ust) return ust;
+        ust = cuda_memcpy_async(dev0.dec.d_draft_dist_lens, sd->lens, k_n * sizeof(int32_t),
+                                MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+        if (!ust) return ust;
+        has_draft_dist = true;
+      }
+    } else if (use_mtp && k_mtp > 0U) {
       const auto t0 = std::chrono::steady_clock::now();
       Status dst = run_mtp_draft_steps(sl, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
                                        step_sp, draft_toks, has_draft_dist);
@@ -7567,13 +7720,13 @@ struct ModelRunner::Impl {
         st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
                                          dev0.compute_stream.native_handle(), dev0.d_full_perm);
         if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
+        st = cuda_memcpy_async(h_stage_i32 + 33, tok_out_1.data, sizeof(int32_t),
                           MemorySpace::PinnedHost, MemorySpace::Device,
                           dev0.compute_stream.native_handle());
         if (!st) return st;
         st = dev0.compute_stream.synchronize();
         if (!st) return st;
-        accepted.push_back(h_stage_i32[17]);
+        accepted.push_back(h_stage_i32[33]);
       }
       sl.qsa_seq_len = step_start_pos + 1;
       if (do_time) {
@@ -7630,17 +7783,17 @@ struct ModelRunner::Impl {
                                                dev0.dec.d_num_acc_out, cs0, dev0.d_full_perm);
         }
         if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
+        st = cuda_memcpy_async(h_stage_i32 + 32, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
                                MemorySpace::PinnedHost, MemorySpace::Device, cs0);
         if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 8, d_acc.data,
+        st = cuda_memcpy_async(h_stage_i32 + 16, d_acc.data,
                                static_cast<size_t>(n_verify) * sizeof(int32_t),
                                MemorySpace::PinnedHost, MemorySpace::Device, cs0);
         if (!st) return st;
         st = dev0.compute_stream.synchronize();
         if (!st) return st;
-        const int32_t count = std::clamp<int32_t>(h_stage_i32[16], 1, n_verify);
-        accepted.assign(h_stage_i32 + 8, h_stage_i32 + 8 + count);
+        const int32_t count = std::clamp<int32_t>(h_stage_i32[32], 1, n_verify);
+        accepted.assign(h_stage_i32 + 16, h_stage_i32 + 16 + count);
       }
       if (do_time) {
         req_timing.mtp_verify_sample_ms +=
@@ -7651,7 +7804,21 @@ struct ModelRunner::Impl {
       const int32_t h_num_acc = static_cast<int32_t>(accepted.size());
       const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
       mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
-      sl.record_drafts(static_cast<uint32_t>(k_drafts), accepted_drafts);
+      if (used_suffix) {
+        sl.proposed_drafts += static_cast<uint64_t>(k_drafts);
+        sl.accepted_drafts += static_cast<uint64_t>(accepted_drafts);
+        sl.suffix_steps += 1;
+        if (suffix_tier == 1) sl.suffix_tier1_steps += 1;
+        else if (suffix_tier == 2) sl.suffix_tier2_steps += 1;
+        sl.suffix_proposed += static_cast<uint64_t>(k_drafts);
+        sl.suffix_accepted += static_cast<uint64_t>(accepted_drafts);
+        suffix_drafter.record_outcome(static_cast<uint32_t>(k_drafts), accepted_drafts,
+                                      sl.suffix_feedback);
+      } else {
+        sl.record_drafts(static_cast<uint32_t>(k_drafts), accepted_drafts);
+        sl.suffix_feedback.last_accepted_drafts = 0;
+        if (sl.suffix_feedback.fail_streak > 0) sl.suffix_feedback.fail_streak -= 1;
+      }
 
       sl.context.resize(static_cast<size_t>(step_start_pos + 1));
 
@@ -7682,7 +7849,7 @@ struct ModelRunner::Impl {
     }
 
     const auto step_now = std::chrono::steady_clock::now();
-    if (!allow_boost_k5 && n_verify > 1 && sl.decode_steps > 2) {
+    if (!used_suffix && !allow_boost_k5 && n_verify > 1 && sl.decode_steps > 2) {
       // Skip initial graph warm-up and bound later graph-capture outliers.
       auto update = [](double& estimate, double ms) {
         if (estimate == 0.0) estimate = ms;
@@ -10504,6 +10671,41 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     }
   }
 
+  if (!impl_->rt_cfg.enable_suffix_spec_explicit) {
+    if (const char* ss = std::getenv("AIT_SUFFIX_SPEC"); ss && ss[0] != '\0') {
+      impl_->rt_cfg.enable_suffix_spec = (ss[0] != '0');
+    }
+  }
+  if (!impl_->rt_cfg.suffix_max_draft_explicit) {
+    if (const char* sm = std::getenv("AIT_SUFFIX_MAX_DRAFT"); sm && sm[0] != '\0') {
+      char* end = nullptr;
+      unsigned long parsed = std::strtoul(sm, &end, 10);
+      if (sm[0] >= '0' && sm[0] <= '9' && end && *end == '\0' && parsed >= 1 && parsed <= 15) {
+        impl_->rt_cfg.suffix_max_draft = static_cast<uint32_t>(parsed);
+      }
+    }
+  }
+  impl_->rt_cfg.suffix_max_draft = std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, 15u);
+  {
+    SuffixDraftConfig scfg;
+    scfg.enabled = impl_->rt_cfg.enable_suffix_spec;
+    scfg.max_draft = static_cast<int32_t>(impl_->rt_cfg.suffix_max_draft);
+    if (const char* cc = std::getenv("AIT_SUFFIX_CORPUS_CAP"); cc && cc[0] != '\0') {
+      char* end = nullptr;
+      unsigned long long parsed = std::strtoull(cc, &end, 10);
+      if (cc[0] >= '0' && cc[0] <= '9' && end && *end == '\0') {
+        scfg.shared_corpus_capacity = static_cast<size_t>(parsed);
+      }
+    }
+    impl_->suffix_drafter.configure(scfg);
+    impl_->log_diag(
+        "ait-suffix",
+        std::string("CPU SuffixDecoding hybrid drafter: enabled=") +
+            (scfg.enabled ? "1" : "0") + " max_draft=" + std::to_string(scfg.max_draft) +
+            " corpus_cap=" + std::to_string(impl_->suffix_drafter.corpus().capacity()),
+        true);
+  }
+
   const auto est = estimate_vram_budget(impl_->model_cfg, impl_->rt_cfg);
   if (impl_->rt_cfg.kv_mode == KvMode::Fp8Vram &&
       est.total_per_gpu_gib > VramBudgetEstimate::kTargetSafeCapGiB) {
@@ -10527,7 +10729,7 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   st = impl_->pinned_pool.allocate(max_chunk * 3ULL * sizeof(int32_t), false, "pos_stage",
                                    impl_->h_pos_stage);
   if (!st) return st;
-  st = impl_->pinned_pool.allocate(64 * sizeof(int32_t), false, "tok_out_stage",
+  st = impl_->pinned_pool.allocate(128 * sizeof(int32_t), false, "tok_out_stage",
                                    impl_->h_tok_out_stage);
   if (!st) return st;
   st = impl_->pinned_pool.allocate(2 * Impl::kMaxSlots * sizeof(kernels::ops::GreedyShard),
@@ -10545,6 +10747,11 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
                                    "bmtp_ctrl_stage", impl_->h_bmtp_ctrl_stage);
   if (!st) return st;
   std::memset(impl_->h_bmtp_ctrl_stage.host_ptr, 0, sizeof(ModelRunner::Impl::BatchedMtpDraftCtrl));
+  st = impl_->pinned_pool.allocate(sizeof(ModelRunner::Impl::SuffixDraftDistStage), false,
+                                   "suffix_dist_stage", impl_->h_suffix_dist_stage);
+  if (!st) return st;
+  std::memset(impl_->h_suffix_dist_stage.host_ptr, 0,
+              sizeof(ModelRunner::Impl::SuffixDraftDistStage));
   const size_t batched_meta_bytes =
       static_cast<size_t>(4 * ModelRunner::Impl::kMaxSlots) * sizeof(int32_t);
   st = impl_->pinned_pool.allocate(batched_meta_bytes, false, "batched_meta_stage",

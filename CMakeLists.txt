@@ -189,6 +189,7 @@ endif()
 add_library(ait_runtime STATIC
   src/runtime/vision_streamer.cpp
   src/runtime/mtp_scheduler.cpp
+  src/runtime/suffix_drafter.cpp
   src/runtime/model_runner.cpp
 )
 target_link_libraries(ait_runtime PUBLIC ait_core ait_comm ait_kernels ait_host)

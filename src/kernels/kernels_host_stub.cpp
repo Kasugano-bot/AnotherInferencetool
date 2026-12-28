@@ -41,7 +41,7 @@ Status hc_post_inject_bf16(const TensorView&, const TensorView&, TensorView&, vo
   return Status::error("CUDA disabled");
 }
 Status hc_final_mix_bf16(const TensorView&, const HyperConnectionDesc&, TensorView&, float,
-                         void*, size_t, void*) {
+                         void*, size_t, void*, bool) {
   return Status::error("CUDA disabled");
 }
 Status ple_conv_gate_bf16(const TensorView&, const TensorView&, const QuantLinearDesc&,
