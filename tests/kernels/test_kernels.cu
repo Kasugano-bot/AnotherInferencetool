@@ -3,6 +3,7 @@
 #include "ait/pack_format.h"
 #include "ait/tensor.h"
 #include "fp8_encode.cuh"
+#include "../runtime/frspec_vocab.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -5096,9 +5097,293 @@ void benchmark_long_indexer() {
   std::printf("  [PARITY] QSA fused vs cuBLAS, ten boundary lengths exact PASS\n");
 }
 
+void test_frspec_kernels() {
+  std::printf("\n=== FR-Spec Permutation, Strided Marlin/W8 & Mapped Sampling/Penalty Parity ===\n");
+  CudaStream strm;
+  CHECK_OK(strm.create(0, false));
+  void* cs = strm.native_handle();
+
+  constexpr int32_t V = 512;
+  constexpr int32_t V_half = V / 2;       // 256
+  constexpr int32_t V_draft = 256;
+  constexpr int32_t D_half = V_draft / 2; // 128
+  constexpr int32_t K = 2048;
+
+  // Build non-trivial bijection mixing GPU0 (<256) and GPU1 (>=256) rows across both shards
+  std::vector<int32_t> full_perm(V), full_inv_perm(V), draft_perm(V_draft), draft_inv_perm(V, -1);
+  for (int32_t i = 0; i < V; ++i) {
+    full_perm[i] = (i * 197 + 31) % V;  // gcd(197, 512) == 1 -> exact bijection
+    full_inv_perm[full_perm[i]] = i;
+  }
+  for (int32_t d = 0; d < D_half; ++d) {
+    draft_perm[d] = full_perm[d];
+    draft_perm[D_half + d] = full_perm[V_half + d];
+    draft_inv_perm[draft_perm[d]] = d;
+    draft_inv_perm[draft_perm[D_half + d]] = D_half + d;
+  }
+
+  // 1. W8A16-g128 bit-exact host row permutation & draft prefix slice (M=1 & M=4)
+  {
+    const auto x_f = rand_vec(4 * K, 9101, 0.25f);
+    const auto x_bf = to_bf16_vec(x_f);
+    DevBuf<uint16_t> d_x(x_bf.size());
+    d_x.copy_from(x_bf);
+
+    std::vector<int8_t> qw_orig[2];
+    std::vector<uint16_t> sc_orig[2];
+    std::mt19937 rng(9102);
+    for (int g = 0; g < 2; ++g) {
+      qw_orig[g].resize(static_cast<size_t>(V_half) * K);
+      sc_orig[g].resize(static_cast<size_t>(V_half) * (K / 128));
+      for (auto& v : qw_orig[g]) v = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+      for (auto& s : sc_orig[g]) s = f32_to_f16_bits(0.005f + 0.02f * (static_cast<float>(rng() % 100) / 100.0f));
+    }
+    std::vector<int8_t> qw_perm[2] = {std::vector<int8_t>(qw_orig[0].size()), std::vector<int8_t>(qw_orig[1].size())};
+    std::vector<uint16_t> sc_perm[2] = {std::vector<uint16_t>(sc_orig[0].size()), std::vector<uint16_t>(sc_orig[1].size())};
+    const uint8_t* sqw[2] = {reinterpret_cast<const uint8_t*>(qw_orig[0].data()), reinterpret_cast<const uint8_t*>(qw_orig[1].data())};
+    const uint8_t* ssc[2] = {reinterpret_cast<const uint8_t*>(sc_orig[0].data()), reinterpret_cast<const uint8_t*>(sc_orig[1].data())};
+    uint8_t* dqw[2] = {reinterpret_cast<uint8_t*>(qw_perm[0].data()), reinterpret_cast<uint8_t*>(qw_perm[1].data())};
+    uint8_t* dsc[2] = {reinterpret_cast<uint8_t*>(sc_perm[0].data()), reinterpret_cast<uint8_t*>(sc_perm[1].data())};
+    CHECK_OK(ait::runtime::permute_lm_head_w8_host(sqw, ssc, dqw, dsc, V_half, K, (K / 128) * 2, full_perm));
+
+    DevBuf<int8_t> d_qw_o0(qw_orig[0].size()), d_qw_o1(qw_orig[1].size()), d_qw_p0(qw_perm[0].size()), d_qw_p1(qw_perm[1].size());
+    DevBuf<uint16_t> d_sc_o0(sc_orig[0].size()), d_sc_o1(sc_orig[1].size()), d_sc_p0(sc_perm[0].size()), d_sc_p1(sc_perm[1].size());
+    d_qw_o0.copy_from(qw_orig[0]); d_qw_o1.copy_from(qw_orig[1]);
+    d_qw_p0.copy_from(qw_perm[0]); d_qw_p1.copy_from(qw_perm[1]);
+    d_sc_o0.copy_from(sc_orig[0]); d_sc_o1.copy_from(sc_orig[1]);
+    d_sc_p0.copy_from(sc_perm[0]); d_sc_p1.copy_from(sc_perm[1]);
+
+    auto make_w8 = [&](int8_t* qw, uint16_t* sc, int32_t rows) {
+      QuantLinearDesc desc;
+      desc.scheme = QuantScheme::W8A16_G128;
+      desc.in_features = K;
+      desc.out_features = rows;
+      desc.group_size = 128;
+      desc.qweight = TensorView::make_contiguous(qw, {rows, K}, DType::INT8);
+      desc.scales = TensorView::make_contiguous(sc, {rows, K / 128}, DType::FP16);
+      return desc;
+    };
+
+    DevBuf<uint16_t> d_y_o0(4 * V_half), d_y_o1(4 * V_half), d_y_p0(4 * V_half), d_y_p1(4 * V_half);
+    DevBuf<uint16_t> d_y_d0(4 * D_half), d_y_d1(4 * D_half);
+    DevBuf<uint8_t> d_ws(4ULL << 20);
+    for (int32_t M : {1, 4}) {
+      auto vx = TensorView::make_contiguous(d_x.ptr, {M, K}, DType::BF16);
+      auto vo0 = TensorView::make_contiguous(d_y_o0.ptr, {M, V_half}, DType::BF16);
+      auto vo1 = TensorView::make_contiguous(d_y_o1.ptr, {M, V_half}, DType::BF16);
+      auto vp0 = TensorView::make_contiguous(d_y_p0.ptr, {M, V_half}, DType::BF16);
+      auto vp1 = TensorView::make_contiguous(d_y_p1.ptr, {M, V_half}, DType::BF16);
+      auto vd0 = TensorView::make_contiguous(d_y_d0.ptr, {M, D_half}, DType::BF16);
+      auto vd1 = TensorView::make_contiguous(d_y_d1.ptr, {M, D_half}, DType::BF16);
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_o0.ptr, d_sc_o0.ptr, V_half), vo0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_o1.ptr, d_sc_o1.ptr, V_half), vo1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_p0.ptr, d_sc_p0.ptr, V_half), vp0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_p1.ptr, d_sc_p1.ptr, V_half), vp1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_p0.ptr, d_sc_p0.ptr, D_half), vd0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, make_w8(d_qw_p1.ptr, d_sc_p1.ptr, D_half), vd1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(strm.synchronize());
+
+      auto ho0 = d_y_o0.copy_to(), ho1 = d_y_o1.copy_to();
+      auto hp0 = d_y_p0.copy_to(), hp1 = d_y_p1.copy_to();
+      auto hd0 = d_y_d0.copy_to(), hd1 = d_y_d1.copy_to();
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t p = 0; p < V; ++p) {
+          const int32_t t = full_perm[p];
+          const uint16_t ref = (t < V_half) ? ho0[m * V_half + t] : ho1[m * V_half + (t - V_half)];
+          const uint16_t got = (p < V_half) ? hp0[m * V_half + p] : hp1[m * V_half + (p - V_half)];
+          if (ref != got) {
+            std::fprintf(stderr, "FAIL: FR-Spec W8 full mismatch M=%d m=%d p=%d t=%d ref=%04x got=%04x\n", M, m, p, t, ref, got);
+            std::exit(1);
+          }
+        }
+        for (int32_t d = 0; d < V_draft; ++d) {
+          const int32_t t = draft_perm[d];
+          const uint16_t ref = (t < V_half) ? ho0[m * V_half + t] : ho1[m * V_half + (t - V_half)];
+          const uint16_t got = (d < D_half) ? hd0[m * D_half + d] : hd1[m * D_half + (d - D_half)];
+          if (ref != got) {
+            std::fprintf(stderr, "FAIL: FR-Spec W8 draft prefix mismatch M=%d m=%d d=%d t=%d ref=%04x got=%04x\n", M, m, d, t, ref, got);
+            std::exit(1);
+          }
+        }
+      }
+    }
+    std::printf("  [PARITY] %-44s bit-exact PASS\n", "FR-Spec W8A16-g128 permute + prefix slice");
+  }
+
+  // 2. Marlin W4A16-g64 bit-exact host permutation & zero-VRAM strided prefix slice (M=1 & M=4)
+  {
+    const auto x_f = rand_vec(4 * K, 9201, 0.25f);
+    const auto x_bf = to_bf16_vec(x_f);
+    DevBuf<uint16_t> d_x(x_bf.size());
+    d_x.copy_from(x_bf);
+
+    std::vector<uint32_t> qw_orig[2], qw_perm[2];
+    std::vector<uint16_t> sc_orig[2], sc_perm[2];
+    std::vector<float> dummy_deq;
+    for (int g = 0; g < 2; ++g) {
+      pack_marlin_w4_host(rand_vec(V_half * K, 9210 + g, 0.08f), V_half, K, 64,
+                          qw_orig[g], sc_orig[g], dummy_deq);
+      qw_perm[g].resize(qw_orig[g].size());
+      sc_perm[g].resize(sc_orig[g].size());
+    }
+    const uint32_t* sqw[2] = {qw_orig[0].data(), qw_orig[1].data()};
+    const uint8_t* ssc[2] = {reinterpret_cast<const uint8_t*>(sc_orig[0].data()),
+                             reinterpret_cast<const uint8_t*>(sc_orig[1].data())};
+    uint32_t* dqw[2] = {qw_perm[0].data(), qw_perm[1].data()};
+    uint8_t* dsc[2] = {reinterpret_cast<uint8_t*>(sc_perm[0].data()),
+                       reinterpret_cast<uint8_t*>(sc_perm[1].data())};
+    CHECK_OK(ait::runtime::permute_lm_head_marlin_w4_host(sqw, ssc, dqw, dsc, V_half, K, 64, 2, full_perm));
+
+    DevBuf<uint32_t> d_qw_o0(qw_orig[0].size()), d_qw_o1(qw_orig[1].size()), d_qw_p0(qw_perm[0].size()), d_qw_p1(qw_perm[1].size());
+    DevBuf<uint16_t> d_sc_o0(sc_orig[0].size()), d_sc_o1(sc_orig[1].size()), d_sc_p0(sc_perm[0].size()), d_sc_p1(sc_perm[1].size());
+    d_qw_o0.copy_from(qw_orig[0]); d_qw_o1.copy_from(qw_orig[1]);
+    d_qw_p0.copy_from(qw_perm[0]); d_qw_p1.copy_from(qw_perm[1]);
+    d_sc_o0.copy_from(sc_orig[0]); d_sc_o1.copy_from(sc_orig[1]);
+    d_sc_p0.copy_from(sc_perm[0]); d_sc_p1.copy_from(sc_perm[1]);
+
+    auto make_w4 = [&](uint32_t* qw, uint16_t* sc, int32_t out_n) {
+      QuantLinearDesc desc;
+      desc.scheme = QuantScheme::MarlinW4A16_G64;
+      desc.in_features = K;
+      desc.out_features = out_n;
+      desc.group_size = 64;
+      // Full N_stride = V_half preserved in shape[1] for zero-VRAM strided prefix slice!
+      desc.qweight = TensorView::make_contiguous(qw, {K / 16, V_half * 2}, DType::UINT32);
+      desc.scales = TensorView::make_contiguous(sc, {K / 64, V_half}, DType::FP16);
+      return desc;
+    };
+
+    DevBuf<uint16_t> d_y_o0(4 * V_half), d_y_o1(4 * V_half), d_y_p0(4 * V_half), d_y_p1(4 * V_half);
+    DevBuf<uint16_t> d_y_d0(4 * D_half), d_y_d1(4 * D_half);
+    DevBuf<uint8_t> d_ws(4ULL << 20);
+    for (int32_t M : {1, 4}) {
+      auto vx = TensorView::make_contiguous(d_x.ptr, {M, K}, DType::BF16);
+      auto vo0 = TensorView::make_contiguous(d_y_o0.ptr, {M, V_half}, DType::BF16);
+      auto vo1 = TensorView::make_contiguous(d_y_o1.ptr, {M, V_half}, DType::BF16);
+      auto vp0 = TensorView::make_contiguous(d_y_p0.ptr, {M, V_half}, DType::BF16);
+      auto vp1 = TensorView::make_contiguous(d_y_p1.ptr, {M, V_half}, DType::BF16);
+      auto vd0 = TensorView::make_contiguous(d_y_d0.ptr, {M, D_half}, DType::BF16);
+      auto vd1 = TensorView::make_contiguous(d_y_d1.ptr, {M, D_half}, DType::BF16);
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_o0.ptr, d_sc_o0.ptr, V_half), vo0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_o1.ptr, d_sc_o1.ptr, V_half), vo1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_p0.ptr, d_sc_p0.ptr, V_half), vp0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_p1.ptr, d_sc_p1.ptr, V_half), vp1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_p0.ptr, d_sc_p0.ptr, D_half), vd0, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(kernels::moe::marlin_gemm_w4a16(vx, make_w4(d_qw_p1.ptr, d_sc_p1.ptr, D_half), vd1, false, d_ws.ptr, d_ws.count, cs));
+      CHECK_OK(strm.synchronize());
+
+      auto ho0 = d_y_o0.copy_to(), ho1 = d_y_o1.copy_to();
+      auto hp0 = d_y_p0.copy_to(), hp1 = d_y_p1.copy_to();
+      auto hd0 = d_y_d0.copy_to(), hd1 = d_y_d1.copy_to();
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t p = 0; p < V; ++p) {
+          const int32_t t = full_perm[p];
+          const uint16_t ref = (t < V_half) ? ho0[m * V_half + t] : ho1[m * V_half + (t - V_half)];
+          const uint16_t got = (p < V_half) ? hp0[m * V_half + p] : hp1[m * V_half + (p - V_half)];
+          if (ref != got) {
+            std::fprintf(stderr, "FAIL: FR-Spec Marlin W4 full mismatch M=%d m=%d p=%d t=%d ref=%04x got=%04x\n", M, m, p, t, ref, got);
+            std::exit(1);
+          }
+        }
+        for (int32_t d = 0; d < V_draft; ++d) {
+          const int32_t t = draft_perm[d];
+          const uint16_t ref = (t < V_half) ? ho0[m * V_half + t] : ho1[m * V_half + (t - V_half)];
+          const uint16_t got = (d < D_half) ? hd0[m * D_half + d] : hd1[m * D_half + (d - D_half)];
+          if (ref != got) {
+            std::fprintf(stderr, "FAIL: FR-Spec Marlin W4 strided prefix mismatch M=%d m=%d d=%d t=%d ref=%04x got=%04x\n", M, m, d, t, ref, got);
+            std::exit(1);
+          }
+        }
+      }
+    }
+    std::printf("  [PARITY] %-44s bit-exact PASS\n", "FR-Spec Marlin W4A16-g64 permute + strided");
+  }
+
+  // 3. Mapped greedy_shard_bf16 tie-breaking + high-ID (> V_draft) sampling & penalty mapping
+  {
+    using kernels::ops::GreedyShard;
+    // Construct a small draft shortlist with high original token IDs (e.g. 95726, 248046 > V_draft=256!)
+    constexpr int32_t kBigV = 248320;
+    std::vector<int32_t> big_d_perm(V_draft);
+    std::vector<int32_t> big_d_inv(kBigV, -1);
+    for (int32_t i = 0; i < V_draft; ++i) {
+      int32_t tok = (i == 17) ? 248046 : ((i == 131) ? 95726 : i);
+      big_d_perm[i] = tok;
+      big_d_inv[tok] = i;
+    }
+    DevBuf<int32_t> d_big_perm(big_d_perm.size()), d_big_inv(big_d_inv.size());
+    d_big_perm.copy_from(big_d_perm);
+    d_big_inv.copy_from(big_d_inv);
+
+    // Put exact BF16 tie on 248046 (col 17) and 95726 (col 131): tie-breaker MUST pick smaller orig ID = 95726!
+    std::vector<uint16_t> h_dlog(V_draft, f32_to_bf16_bits(-5.0f));
+    h_dlog[17] = f32_to_bf16_bits(12.0f);   // orig 248046
+    h_dlog[131] = f32_to_bf16_bits(12.0f);  // orig 95726
+    DevBuf<uint16_t> d_dlog(h_dlog.size());
+    d_dlog.copy_from(h_dlog);
+    auto v_dlog = TensorView::make_contiguous(d_dlog.ptr, {1, V_draft}, DType::BF16);
+
+    DevBuf<int32_t> d_out_tok(1);
+    DevBuf<kernels::ops::DeviceSamplingCtrl> d_sctrl(1);
+    kernels::ops::DeviceSamplingCtrl sc{0.0f, 1.0f, 0, 0, 42};
+    CHECK_CUDA(cudaMemcpy(d_sctrl.ptr, &sc, sizeof(sc), cudaMemcpyHostToDevice));
+    CHECK_OK(kernels::ops::sample_token_device_ctrl(v_dlog, d_sctrl.ptr, d_out_tok.ptr,
+                                                    nullptr, nullptr, nullptr, cs, d_big_perm.ptr));
+    CHECK_OK(strm.synchronize());
+    if (d_out_tok.copy_to()[0] != 95726) {
+      std::fprintf(stderr, "FAIL: FR-Spec mapped tie-break expected 95726, got %d\n", d_out_tok.copy_to()[0]);
+      std::exit(1);
+    }
+
+    // Now penalize 95726 (in shortlist) AND 200000 (outside shortlist -> -1, must be safely skipped!)
+    DevBuf<int32_t> d_pids(2), d_pcnts(2);
+    d_pids.copy_from({95726, 200000});
+    d_pcnts.copy_from({2, 5});
+    DevBuf<kernels::ops::DevicePenaltyCtrl> d_pctrl(1);
+    kernels::ops::DevicePenaltyCtrl pc{2, 1.0f, 0.0f, 5.0f, 0};
+    CHECK_CUDA(cudaMemcpy(d_pctrl.ptr, &pc, sizeof(pc), cudaMemcpyHostToDevice));
+    CHECK_OK(kernels::ops::apply_sampling_penalties_device_ctrl(
+        v_dlog, d_pids.ptr, d_pcnts.ptr, d_pctrl.ptr, 2, cs, nullptr, 0, d_big_inv.ptr, kBigV));
+    CHECK_OK(kernels::ops::sample_token_device_ctrl(v_dlog, d_sctrl.ptr, d_out_tok.ptr,
+                                                    nullptr, nullptr, nullptr, cs, d_big_perm.ptr));
+    CHECK_OK(strm.synchronize());
+    if (d_out_tok.copy_to()[0] != 248046) {
+      std::fprintf(stderr, "FAIL: FR-Spec mapped penalty expected 248046 (>V_draft!), got %d\n", d_out_tok.copy_to()[0]);
+      std::exit(1);
+    }
+
+    // Verify greedy_shard_bf16 + merge_greedy_shards(ids_are_global=true) tie-breaking across two shards
+    DevBuf<uint16_t> d_sh0(D_half), d_sh1(D_half);
+    d_sh0.copy_from(std::vector<uint16_t>(h_dlog.begin(), h_dlog.begin() + D_half));
+    d_sh1.copy_from(std::vector<uint16_t>(h_dlog.begin() + D_half, h_dlog.end()));
+    DevBuf<uint8_t> d_scr(sizeof(GreedyShard) * 2);
+    auto v_scr = TensorView::make_contiguous(d_scr.ptr, {static_cast<int64_t>(d_scr.count)}, DType::UINT8);
+    GreedyShard* h_sh = nullptr;
+    CHECK_CUDA(cudaMallocHost(&h_sh, 2 * sizeof(GreedyShard)));
+    CHECK_OK(kernels::ops::greedy_shard_bf16(
+        TensorView::make_contiguous(d_sh0.ptr, {1, D_half}, DType::BF16), v_scr, h_sh + 0, cs,
+        d_big_perm.ptr));
+    CHECK_OK(kernels::ops::greedy_shard_bf16(
+        TensorView::make_contiguous(d_sh1.ptr, {1, D_half}, DType::BF16), v_scr, h_sh + 1, cs,
+        d_big_perm.ptr + D_half));
+    CHECK_OK(strm.synchronize());
+    const int32_t merged = kernels::ops::merge_greedy_shards(h_sh, kBigV / 2, 1, /*ids_are_global=*/true);
+    CHECK_CUDA(cudaFreeHost(h_sh));
+    if (merged != 95726) {
+      std::fprintf(stderr, "FAIL: FR-Spec greedy_shard global merge expected 95726, got %d\n", merged);
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s exact high-ID & tie-break PASS\n", "FR-Spec mapped sampling/penalties/shards");
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--frspec-only") == 0) {
+    test_frspec_kernels();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--greedy-only") == 0) {
     test_greedy_shards();
     return 0;
@@ -5150,6 +5435,7 @@ int main(int argc, char** argv) {
   test_qsa_norm_mrope();
   test_continuous_batching_b1_b4();
   test_greedy_shards();
+  test_frspec_kernels();
   test_decode_turbo_kernels();
   test_v2_comm_and_w8a16_tc();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");

@@ -192,6 +192,8 @@ struct RuntimeConfig {
   static constexpr uint32_t kMaxSupportedBatchSize = 16;
 
   uint32_t mtp_steps = 3;
+  uint32_t draft_vocab_size = 131072;  // FR-Spec MTP draft shortlist size (default 128K; 0 = full vocab, else multiple of 128)
+  bool draft_vocab_size_explicit = false;
   uint32_t prefill_chunk_size = 2048;
   uint32_t max_batch_size = 16;  // Concurrent continuous-batching slots (clamped 1..16)
 

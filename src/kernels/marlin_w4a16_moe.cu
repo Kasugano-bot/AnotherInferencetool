@@ -123,6 +123,7 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
     __nv_bfloat16* __restrict__ C,              // [kM, N]
     float* __restrict__ split_k_buf,            // optional [kM, N] FP32 when gridDim.y > 1
     int32_t N,
+    int32_t N_stride,
     int32_t K,
     int32_t group_size) {
   const int32_t tn = blockIdx.x;
@@ -138,7 +139,7 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
   const int32_t tk_start = sk_id * tiles_per_sk;
   const int32_t tk_end = min(tk_start + tiles_per_sk, num_k_tiles);
 
-  const int32_t q_row_stride = N * 2;
+  const int32_t q_row_stride = N_stride * 2;
   const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
@@ -157,7 +158,7 @@ __global__ void marlin_w4a16_gemv_m1_m4_kernel(
     if (g != cached_g) {
       cached_g = g;
       const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
-                             static_cast<int64_t>(g) * N * s_elem_bytes;
+                             static_cast<int64_t>(g) * N_stride * s_elem_bytes;
       load_marlin_scales_8(s_row, scale_dtype, tn, col, s_reg);
     }
 
@@ -403,6 +404,7 @@ __global__ void marlin_w4a16_small_m_kernel(
     float* __restrict__ split_k_buf,            // optional [M, N] FP32 when gridDim.y > 1
     int32_t M,
     int32_t N,
+    int32_t N_stride,
     int32_t K,
     int32_t group_size) {
   const int32_t tn = blockIdx.x;                // N-tile index (64 cols)
@@ -418,7 +420,7 @@ __global__ void marlin_w4a16_small_m_kernel(
   const int32_t tk_start = sk_id * tiles_per_sk;
   const int32_t tk_end = min(tk_start + tiles_per_sk, num_k_tiles);
 
-  const int32_t q_row_stride = N * 2;           // uint32s per K-tile row
+  const int32_t q_row_stride = N_stride * 2;    // uint32s per K-tile row
   const int32_t k_tiles_per_group = group_size >> 4;  // 8 for g=128, 4 for g=64
 
   // 8 blocks of m16n8k16 covering N=64 -> 8 x 4 FP32 accumulators per lane!
@@ -440,7 +442,7 @@ __global__ void marlin_w4a16_small_m_kernel(
     if (g != cached_g) {
       cached_g = g;
       const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
-                             static_cast<int64_t>(g) * N * ((scale_dtype == DType::FP32) ? 4 : 2);
+                             static_cast<int64_t>(g) * N_stride * ((scale_dtype == DType::FP32) ? 4 : 2);
       load_marlin_scales_8(s_row, scale_dtype, tn, group_id, s_reg);
     }
 
@@ -744,6 +746,7 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
     __nv_bfloat16* __restrict__ C,              // [M, N]
     int32_t M,
     int32_t N,
+    int32_t N_stride,
     int32_t K,
     int32_t group_size) {
   constexpr int kBM = 64;
@@ -765,7 +768,7 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
   __shared__ __align__(16) uint32_t sB[2][2][128];
 
   const int32_t num_k_stages = K / kBK;
-  const int32_t q_row_stride = N * 2;
+  const int32_t q_row_stride = N_stride * 2;
   const int32_t k_tiles_per_group = group_size >> 4;
   const int32_t s_elem_bytes = (scale_dtype == DType::FP32) ? 4 : 2;
 
@@ -830,7 +833,7 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
         if (g != cached_g) {
           cached_g = g;
           const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
-                                 static_cast<int64_t>(g) * N * s_elem_bytes;
+                                 static_cast<int64_t>(g) * N_stride * s_elem_bytes;
           load_marlin_scales_8(s_row, scale_dtype, tn, group_id, s_reg);
         }
 
@@ -926,7 +929,7 @@ __global__ void __launch_bounds__(128, 4) marlin_w4a16_large_m_kernel(
         if (g != cached_g) {
           cached_g = g;
           const uint8_t* s_row = reinterpret_cast<const uint8_t*>(B_scales) +
-                                 static_cast<int64_t>(g) * N * s_elem_bytes;
+                                 static_cast<int64_t>(g) * N_stride * s_elem_bytes;
           load_marlin_scales_8(s_row, scale_dtype, tn, group_id, s_reg);
         }
 
@@ -4159,11 +4162,16 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
   const int32_t M = static_cast<int32_t>(tensor_rows(a_bf16));
   const int32_t K = b_marlin.in_features;
   const int32_t N = b_marlin.out_features;
+  const int32_t N_stride =
+      (b_marlin.qweight.ndim >= 2 && b_marlin.qweight.shape[1] >= static_cast<int64_t>(N) * 2)
+          ? static_cast<int32_t>(b_marlin.qweight.shape[1] / 2)
+          : N;
   const int32_t group_size = (b_marlin.group_size > 0)
                                  ? b_marlin.group_size
                                  : ((b_marlin.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
   if (M == 0 || N == 0 || K == 0) return Status::ok();
-  if ((K % 16) != 0 || (N % 64) != 0 || (K % group_size) != 0) {
+  if ((K % 16) != 0 || (N % 64) != 0 || (N_stride % 64) != 0 || N > N_stride ||
+      (K % group_size) != 0) {
     return Status::error("moe::marlin_gemm_w4a16: requires K%16==0, N%64==0, K%group_size==0");
   }
 
@@ -4188,7 +4196,8 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
 
     float* sk_buf = (split_k > 1) ? reinterpret_cast<float*>(workspace) : nullptr;
 
-    if (M <= kDecodeTileRows && K == 2048 && group_size == 64 && b_marlin.scales.dtype == DType::FP16 &&
+    if (N == N_stride && M <= kDecodeTileRows && K == 2048 && group_size == 64 &&
+        b_marlin.scales.dtype == DType::FP16 &&
         ((reinterpret_cast<uintptr_t>(A) | reinterpret_cast<uintptr_t>(Bq) |
           reinterpret_cast<uintptr_t>(b_marlin.scales.data)) & 15u) == 0) {
       const void* scales = b_marlin.scales.data;
@@ -4206,31 +4215,31 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
     dim3 grid(num_n_tiles, split_k);
     if (M == 1) {
       marlin_w4a16_gemv_m1_m4_kernel<1, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 2) {
       marlin_w4a16_gemv_m1_m4_kernel<2, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 3) {
       marlin_w4a16_gemv_m1_m4_kernel<3, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 4) {
       marlin_w4a16_gemv_m1_m4_kernel<4, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 5) {
       marlin_w4a16_gemv_m1_m4_kernel<5, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 6) {
       marlin_w4a16_gemv_m1_m4_kernel<6, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 7) {
       marlin_w4a16_gemv_m1_m4_kernel<7, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else if (M == 8) {
       marlin_w4a16_gemv_m1_m4_kernel<8, 8><<<grid, 256, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, N, N_stride, K, group_size);
     } else {
       marlin_w4a16_small_m_kernel<4><<<grid, 128, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, M, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, sk_buf, M, N, N_stride, K, group_size);
     }
     auto st = cuda_status(cudaGetLastError(), "marlin_w4a16_small_m_kernel");
     if (!st) return st;
@@ -4249,10 +4258,10 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
     dim3 grid(num_n_tiles, (M + 63) / 64);
     if (use_fp16_acc) {
       marlin_w4a16_large_m_kernel<true><<<grid, 128, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, M, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, M, N, N_stride, K, group_size);
     } else {
       marlin_w4a16_large_m_kernel<false><<<grid, 128, 0, stream>>>(
-          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, M, N, K, group_size);
+          A, Bq, b_marlin.scales.data, b_marlin.scales.dtype, bias, C, M, N, N_stride, K, group_size);
     }
     return cuda_status(cudaGetLastError(), "marlin_w4a16_large_m_kernel");
   }
@@ -4263,7 +4272,7 @@ Status marlin_gemm_w4a16(const TensorView& a_bf16,
     dim3 grid(num_n_tiles, 1);
     marlin_w4a16_small_m_kernel<4><<<grid, 128, 0, stream>>>(
         A + static_cast<int64_t>(m0) * K, Bq, b_marlin.scales.data, b_marlin.scales.dtype,
-        bias, C + static_cast<int64_t>(m0) * N, nullptr, ms, N, K, group_size);
+        bias, C + static_cast<int64_t>(m0) * N, nullptr, ms, N, N_stride, K, group_size);
   }
   return cuda_status(cudaGetLastError(), "marlin_w4a16_fallback_kernel");
 }
@@ -5043,28 +5052,28 @@ Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
   dim3 grid(num_n_tiles, split_k);
   if (M == 1) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<1, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 2) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<2, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 3) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<3, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 4) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<4, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 5) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<5, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 6) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<6, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else if (M == 7) {
     moe::marlin_w4a16_gemv_m1_m4_kernel<7, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   } else {
     moe::marlin_w4a16_gemv_m1_m4_kernel<8, 8><<<grid, 256, 0, stream>>>(
-        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, K, group_size);
+        A, Bq, w_down.scales.data, w_down.scales.dtype, bias, C, sk_buf, N, N, K, group_size);
   }
   auto st = detail::cuda_status(cudaGetLastError(), "hc_w4a16_down_silu_gemv");
   if (!st) return st;

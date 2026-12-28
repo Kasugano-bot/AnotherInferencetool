@@ -326,6 +326,7 @@ Status gather_embed_from_uva_bf16(const int32_t* d_token_id,
                                   void* cuda_stream);
 
 // Apply repetition / frequency / presence penalties in-place to logits [batch, vocab].
+// Optional d_tok_to_idx[tok_map_size] maps original token IDs -> logit column index (or -1 if absent).
 Status apply_sampling_penalties(TensorView& logits,
                                 const int32_t* d_seen_ids,
                                 const int32_t* d_seen_counts,
@@ -333,10 +334,13 @@ Status apply_sampling_penalties(TensorView& logits,
                                 float repetition_penalty,
                                 float frequency_penalty,
                                 float presence_penalty,
-                                void* cuda_stream);
+                                void* cuda_stream,
+                                const int32_t* d_tok_to_idx = nullptr,
+                                int32_t tok_map_size = 0);
 
 // CUDA Graph replay reads history and coefficients from device memory. For MTP,
 // d_prior_drafts contains the already sampled draft prefix, excluding the seed.
+// Optional d_tok_to_idx[tok_map_size] maps original token IDs -> logit column index (or -1 if absent).
 Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             const int32_t* d_seen_ids,
                                             const int32_t* d_seen_counts,
@@ -344,7 +348,9 @@ Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             int32_t max_unique,
                                             void* cuda_stream,
                                             const int32_t* d_prior_drafts = nullptr,
-                                            int32_t num_prior_drafts = 0);
+                                            int32_t num_prior_drafts = 0,
+                                            const int32_t* d_tok_to_idx = nullptr,
+                                            int32_t tok_map_size = 0);
 
 // Scatter active pre-mixer rows directly into the per-slot MTP state.
 // slot_ids is the device-side batch map, length rows.shape[0], with unique IDs.
@@ -352,7 +358,7 @@ Status scatter_h39_bf16(const TensorView& rows, const int32_t* slot_ids,
                          TensorView& pool, void* cuda_stream);
 
 // For unpenalized greedy decode the two vocab shards need only exchange
-// their maxima. Each CTA reports its score and a shard-relative id.
+// their maxima. Each CTA reports its score and a shard-relative (or mapped global) id.
 struct GreedyShard {
   static constexpr int kBlocks = 64;
   float scores[kBlocks];
@@ -360,19 +366,23 @@ struct GreedyShard {
 };
 
 Status greedy_shard_bf16(const TensorView& local_logits, const TensorView& scratch,
-                         GreedyShard* pinned_result, void* cuda_stream);
+                         GreedyShard* pinned_result, void* cuda_stream,
+                         const int32_t* d_idx_to_tok = nullptr);
 
 // Each rank writes one result per row to its own contiguous host range.
+// When ids_are_global is true (FR-Spec permuted lm_head), shard.ids already contain
+// original global token IDs in [0 .. 2*local_vocab - 1].
 inline int32_t merge_greedy_shards(const GreedyShard* shards, int32_t local_vocab,
-                                    int32_t rank_stride = 1) {
+                                    int32_t rank_stride = 1, bool ids_are_global = false) {
   int32_t best = -1;
   float score = 0;
+  const int32_t id_cap = ids_are_global ? (2 * local_vocab) : local_vocab;
   for (int rank = 0; rank < 2; ++rank) {
     const auto& shard = shards[rank * rank_stride];
     for (int i = 0; i < GreedyShard::kBlocks; ++i) {
       const int32_t id = shard.ids[i];
-      if (id < 0 || id >= local_vocab) continue;
-      const int32_t token = rank * local_vocab + id;
+      if (id < 0 || id >= id_cap) continue;
+      const int32_t token = ids_are_global ? id : (rank * local_vocab + id);
       const float value = shard.scores[i];
       // Mirror the CUDA comparator, including first-index wins for ties.
       if (best < 0 || value > score || (value == score && token < best)) {
@@ -385,10 +395,12 @@ inline int32_t merge_greedy_shards(const GreedyShard* shards, int32_t local_voca
 }
 
 // 28-SM 2-stage parallel Top-K / Top-P / Argmax sampling from BF16/FP16/FP32 logits [batch, vocab].
+// Optional d_idx_to_tok[vocab] maps logit column indices -> original token IDs (preserving tie-breaking).
 Status sample_tokens(const TensorView& logits,
                      const SamplingParams& params,
                      TensorView& out_token_ids,  // int32 [batch]
-                     void* cuda_stream);
+                     void* cuda_stream,
+                     const int32_t* d_idx_to_tok = nullptr);
 
 // Device-controlled 28-SM 2-stage sampling for 1 row (100% CUDA-Graph capturable).
 // When out_dist_ids/probs/len are non-null and stochastic (temp > 1e-6 && top_k != 1), also stores
@@ -399,7 +411,8 @@ Status sample_token_device_ctrl(const TensorView& logits_1row,
                                 int32_t* d_out_dist_ids,
                                 float* d_out_dist_probs,
                                 int32_t* d_out_dist_len,
-                                void* cuda_stream);
+                                void* cuda_stream,
+                                const int32_t* d_idx_to_tok = nullptr);
 
 // Verify K speculative draft tokens against target logits in a single GPU step.
 Status mtp_verify_tokens(const TensorView& target_logits,   // [K+1, vocab]
@@ -407,7 +420,8 @@ Status mtp_verify_tokens(const TensorView& target_logits,   // [K+1, vocab]
                          const SamplingParams& params,
                          TensorView& accepted_tokens,       // int32 [K+1]
                          TensorView& num_accepted_out,      // int32 [1]
-                         void* cuda_stream);
+                         void* cuda_stream,
+                         const int32_t* d_idx_to_tok = nullptr);
 
 // Lossless Leviathan et al. speculative rejection sampling verification:
 //   - Greedy (temperature <= 1e-6 || top_k == 1): exact zero-overhead argmax equality path.
@@ -422,7 +436,8 @@ Status mtp_verify_tokens_rejection(const TensorView& target_logits,      // [K+1
                                    const SamplingParams& params,
                                    TensorView& accepted_tokens,          // int32 [K+1]
                                    TensorView& num_accepted_out,         // int32 [1]
-                                   void* cuda_stream);
+                                   void* cuda_stream,
+                                   const int32_t* d_idx_to_tok = nullptr);
 
 }  // namespace ops
 
