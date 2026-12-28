@@ -10479,26 +10479,27 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
   }
 
-  if (impl_->rt_cfg.draft_vocab_size == 0) {
+  if (!impl_->rt_cfg.draft_vocab_size_explicit) {
     if (const char* dv = std::getenv("AIT_DRAFT_VOCAB_SIZE"); dv && dv[0] != '\0') {
       char* end = nullptr;
       unsigned long parsed = std::strtoul(dv, &end, 10);
-      if (end && *end == '\0') {
+      if (dv[0] >= '0' && dv[0] <= '9' && end && *end == '\0' && parsed <= 0xFFFFFFFFUL) {
         impl_->rt_cfg.draft_vocab_size = static_cast<uint32_t>(parsed);
       }
     }
   }
   if (impl_->rt_cfg.draft_vocab_size > 0) {
-    const int32_t V = impl_->model_cfg.vocab_size;
-    const int32_t dv = static_cast<int32_t>(impl_->rt_cfg.draft_vocab_size);
-    if (dv >= V || (dv % 128) != 0) {
+    const uint32_t V = static_cast<uint32_t>(std::max<int32_t>(0, impl_->model_cfg.vocab_size));
+    const uint32_t dv = impl_->rt_cfg.draft_vocab_size;
+    if (dv >= V || (dv % 128u) != 0u) {
       impl_->log_diag("ait-warn",
                       "ignoring invalid draft_vocab_size=" + std::to_string(dv) +
                           " (require multiple of 128 in (0, " + std::to_string(V) + "))",
                       true);
       impl_->rt_cfg.draft_vocab_size = 0;
     } else {
-      st = build_frspec_vocab_tables(V, dv, rt_cfg.pack_dir, impl_->frspec_vocab);
+      st = build_frspec_vocab_tables(static_cast<int32_t>(V), static_cast<int32_t>(dv),
+                                     rt_cfg.pack_dir, impl_->frspec_vocab);
       if (!st) return st;
     }
   }

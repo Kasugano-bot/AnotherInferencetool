@@ -2594,7 +2594,7 @@ void test_web_search_parsers_and_ssrf() {
 }
 
 void test_frspec_vocab_tables() {
-  for (int32_t dv : {32768, 65536}) {
+  for (int32_t dv : {32768, 65536, 131072}) {
     constexpr int32_t V = 248320;
     constexpr int32_t V_half = V / 2;
     ait::runtime::FrSpecVocabTables tab;
@@ -2641,13 +2641,24 @@ void test_frspec_vocab_tables() {
     }
   }
 
-  // CLI flag parsing check
+  // Default & CLI flag parsing checks
   {
-    const char* argv[] = {"ait-server", "--draft-vocab-size", "65536"};
-    ait::RuntimeConfig cfg;
+    ait::RuntimeConfig def_cfg;
+    CHECK(def_cfg.draft_vocab_size == 131072u);
+    CHECK(!def_cfg.draft_vocab_size_explicit);
+
+    const char* argv_zero[] = {"ait-server", "--draft-vocab-size", "0"};
+    ait::RuntimeConfig cfg_zero;
     std::string err;
-    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv), cfg, err));
-    CHECK(cfg.draft_vocab_size == 65536u);
+    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv_zero), cfg_zero, err));
+    CHECK(cfg_zero.draft_vocab_size == 0u);
+    CHECK(cfg_zero.draft_vocab_size_explicit);
+
+    const char* argv_64k[] = {"ait-server", "--draft-vocab-size", "65536"};
+    ait::RuntimeConfig cfg_64k;
+    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv_64k), cfg_64k, err));
+    CHECK(cfg_64k.draft_vocab_size == 65536u);
+    CHECK(cfg_64k.draft_vocab_size_explicit);
   }
   std::cout << "[PASS] FR-Spec vocabulary bijection, prefix balance, CJK/special coverage & CLI\n";
 }

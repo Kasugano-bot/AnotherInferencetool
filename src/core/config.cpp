@@ -248,6 +248,7 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
         error_msg = "Invalid --draft-vocab-size: " + v;
         return false;
       }
+      out.draft_vocab_size_explicit = true;
     } else if (arg == "--prefill-chunk") {
       std::string v;
       if (!need_val(v) || !parse_u32(v, out.prefill_chunk_size)) {
