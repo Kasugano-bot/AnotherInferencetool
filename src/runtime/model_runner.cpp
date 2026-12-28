@@ -2482,6 +2482,38 @@ struct ModelRunner::Impl {
                     : dev.arena.alloc_tensor({1, num_tokens, idx_hkv, idx_hd}, DType::BF16);
     }
 
+    auto int8_linear_mode = [](const QuantLinearDesc& w, const Int8PrefillPolicy& pol,
+                               int32_t& out_gsize, bool& out_marlin_perm) -> bool {
+      if (!pol.enabled) return false;
+      if ((w.scheme == QuantScheme::W8A16_G128 || w.scheme == QuantScheme::W8A16_PerChannel) &&
+          w.qweight.dtype == DType::INT8 && pol.dense_w8) {
+        const int32_t wg = (w.scheme == QuantScheme::W8A16_PerChannel || w.group_size <= 0 ||
+                            w.group_size >= w.in_features)
+                               ? 128
+                               : w.group_size;
+        if (wg == 128 && (w.in_features % 128) == 0 && (w.out_features & 1) == 0) {
+          out_gsize = 128;
+          out_marlin_perm = false;
+          return true;
+        }
+      }
+      if ((w.scheme == QuantScheme::MarlinW4A16_G64 || w.scheme == QuantScheme::MarlinW4A16_G128) &&
+          pol.dense_w4) {
+        const int32_t wg = (w.group_size > 0)
+                               ? w.group_size
+                               : ((w.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+        if ((wg == 64 || wg == 128) && (w.in_features % wg) == 0 && (w.out_features % 64) == 0) {
+          out_gsize = wg;
+          out_marlin_perm = true;
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const auto i8_pol = get_int8_prefill_policy();
+    const bool use_int8_qsa = is_prefill && (num_tokens >= 64) && !match_solo && i8_pol.enabled;
+
     Status st;
     bool projected = false;
     if (use_fixed && !kv_only && num_tokens == 1 && qsa_hd == 256 && idx_hd == 128) {
@@ -2491,21 +2523,55 @@ struct ModelRunner::Impl {
       if (!st) return st;
     }
     if (!projected) {
+      int32_t x_gsize = 0;
+      bool x_mperm = false;
+      bool shared_xi8 = false;
+      TensorView d_x_i8, d_x_sc;
+      void* rem_ws = ws;
+      size_t rem_ws_bytes = ws_bytes;
+      if (use_int8_qsa && int8_linear_mode(lw.qsa_k_proj, i8_pol, x_gsize, x_mperm) &&
+          ws != nullptr) {
+        const int32_t K = lw.qsa_k_proj.in_features;
+        const size_t xi8_b = (static_cast<size_t>(num_tokens) * K + 255ULL) & ~255ULL;
+        const size_t xsc_b =
+            (static_cast<size_t>(K / x_gsize) * num_tokens * sizeof(float) + 255ULL) & ~255ULL;
+        if (ws_bytes >= xi8_b + xsc_b + (4ULL << 20)) {
+          uint8_t* pws = reinterpret_cast<uint8_t*>(ws);
+          d_x_i8 = TensorView::make_contiguous(pws, {num_tokens, K}, DType::INT8,
+                                               MemorySpace::Device, dev_id);
+          d_x_sc = TensorView::make_contiguous(pws + xi8_b, {K / x_gsize, num_tokens}, DType::FP32,
+                                               MemorySpace::Device, dev_id);
+          st = kernels::ops::quant_bf16_to_int8_groupwise(d_x, d_x_i8, d_x_sc, x_gsize, x_mperm, cs);
+          if (!st) return st;
+          shared_xi8 = true;
+          rem_ws = pws + xi8_b + xsc_b;
+          rem_ws_bytes = ws_bytes - (xi8_b + xsc_b);
+        }
+      }
+
+      auto run_qsa_sibling = [&](const QuantLinearDesc& w, TensorView& out, bool allow_i8,
+                                 bool fallback_fp16) -> Status {
+        int32_t wg = 0;
+        bool wm = false;
+        if (shared_xi8 && allow_i8 && int8_linear_mode(w, i8_pol, wg, wm) &&
+            wg == x_gsize && wm == x_mperm) {
+          return kernels::ops::quant_linear_int8_bf16(d_x_i8, d_x_sc, x_gsize, x_mperm, w, out, cs);
+        }
+        return kernels::ops::quant_linear_bf16(d_x, w, out, fallback_fp16, rem_ws, rem_ws_bytes,
+                                               cs, match_solo);
+      };
+
       if (!kv_only) {
-        st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, use_fp16_acc, ws, ws_bytes,
-                                             cs, match_solo);
+        st = run_qsa_sibling(lw.qsa_q_proj, d_qgate, true, use_fp16_acc);
         if (!st) return st;
         st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
         if (!st) return st;
       }
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, use_fp16_acc, ws, ws_bytes, cs,
-                                           match_solo);
+      st = run_qsa_sibling(lw.qsa_k_proj, d_k, true, use_fp16_acc);
       if (!st) return st;
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, use_fp16_acc, ws, ws_bytes, cs,
-                                           match_solo);
+      st = run_qsa_sibling(lw.qsa_v_proj, d_v, true, use_fp16_acc);
       if (!st) return st;
-      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes,
-                                           cs, match_solo);
+      st = run_qsa_sibling(lw.qsa_index_qk_proj, d_idx_qk, i8_pol.index_qk, false);
       if (!st) return st;
 
       const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
@@ -2912,6 +2978,27 @@ struct ModelRunner::Impl {
     TensorView d_attn_flat = TensorView::make_contiguous(
         d_attn_out.data, {num_tokens, qsa_hq_local * qsa_hd}, DType::BF16, MemorySpace::Device,
         dev_id);
+    if (use_int8_qsa && ws != nullptr) {
+      int32_t og = 0;
+      bool om = false;
+      if (int8_linear_mode(lw.qsa_o_proj, i8_pol, og, om)) {
+        const int32_t K = lw.qsa_o_proj.in_features;
+        const size_t ai8_b = (static_cast<size_t>(num_tokens) * K + 255ULL) & ~255ULL;
+        const size_t asc_b =
+            (static_cast<size_t>(K / og) * num_tokens * sizeof(float) + 255ULL) & ~255ULL;
+        if (ws_bytes >= ai8_b + asc_b) {
+          uint8_t* pws = reinterpret_cast<uint8_t*>(ws);
+          TensorView d_ai8 = TensorView::make_contiguous(pws, {num_tokens, K}, DType::INT8,
+                                                         MemorySpace::Device, dev_id);
+          TensorView d_asc = TensorView::make_contiguous(pws + ai8_b, {K / og, num_tokens},
+                                                         DType::FP32, MemorySpace::Device, dev_id);
+          st = kernels::ops::quant_bf16_to_int8_groupwise(d_attn_flat, d_ai8, d_asc, og, om, cs);
+          if (!st) return st;
+          return kernels::ops::quant_linear_int8_bf16(d_ai8, d_asc, og, om, lw.qsa_o_proj,
+                                                      d_partial, cs);
+        }
+      }
+    }
     return kernels::ops::quant_linear_bf16(d_attn_flat, lw.qsa_o_proj, d_partial, use_fp16_acc, ws,
                                            ws_bytes, cs, match_solo);
   }
@@ -3053,6 +3140,37 @@ struct ModelRunner::Impl {
                     : dev.arena.alloc_tensor({out_rows, H}, DType::BF16);
     }
 
+    const auto i8_pol = get_int8_prefill_policy();
+    const bool use_int8_prefill = is_prefill && (num_tokens >= 64) && !match_solo && i8_pol.enabled;
+    auto int8_linear_mode = [](const QuantLinearDesc& w, const Int8PrefillPolicy& pol,
+                               int32_t& out_gsize, bool& out_marlin_perm) -> bool {
+      if (!pol.enabled) return false;
+      if ((w.scheme == QuantScheme::W8A16_G128 || w.scheme == QuantScheme::W8A16_PerChannel) &&
+          w.qweight.dtype == DType::INT8 && pol.dense_w8) {
+        const int32_t wg = (w.scheme == QuantScheme::W8A16_PerChannel || w.group_size <= 0 ||
+                            w.group_size >= w.in_features)
+                               ? 128
+                               : w.group_size;
+        if (wg == 128 && (w.in_features % 128) == 0 && (w.out_features & 1) == 0) {
+          out_gsize = 128;
+          out_marlin_perm = false;
+          return true;
+        }
+      }
+      if ((w.scheme == QuantScheme::MarlinW4A16_G64 || w.scheme == QuantScheme::MarlinW4A16_G128) &&
+          pol.dense_w4) {
+        const int32_t wg = (w.group_size > 0)
+                               ? w.group_size
+                               : ((w.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+        if ((wg == 64 || wg == 128) && (w.in_features % wg) == 0 && (w.out_features % 64) == 0) {
+          out_gsize = wg;
+          out_marlin_perm = true;
+          return true;
+        }
+      }
+      return false;
+    };
+
     bool attn_premixed = false;
     for (int32_t l = 0; l < model_cfg.num_hidden_layers; ++l) {
       const auto& lw = dev.layers[static_cast<size_t>(l)];
@@ -3102,8 +3220,19 @@ struct ModelRunner::Impl {
       }
 
       if (!attn_premixed) {
-        st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
-                                           ws, ws_bytes, cs, match_solo);
+        const bool hc_i8_ok =
+            use_int8_prefill &&
+            (((lw.attn_hc.input_mix_down.scheme == QuantScheme::W8A16_G128 ||
+               lw.attn_hc.input_mix_down.scheme == QuantScheme::W8A16_PerChannel) &&
+              lw.attn_hc.input_mix_down.qweight.dtype == DType::INT8 && i8_pol.dense_w8) ||
+             (lw.attn_hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G64 && i8_pol.dense_w4));
+        if (hc_i8_ok) {
+          st = kernels::ops::hc_pre_mix_prefill_int8_bf16(
+              d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps, ws, ws_bytes, cs);
+        } else {
+          st = kernels::ops::hc_pre_mix_bf16(d_hc, lw.attn_hc, d_x, d_inj, model_cfg.rms_norm_eps,
+                                             ws, ws_bytes, cs, match_solo);
+        }
         if (!st) return st;
         mark_ev(2);
       }
@@ -3168,12 +3297,43 @@ struct ModelRunner::Impl {
               d_a.data, {num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
           TensorView d_b_2d = TensorView::make_contiguous(
               d_b.data, {num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv_2d, use_fp16_acc, ws,
-                                               ws_bytes, cs, match_solo);
-          if (!st) return st;
-          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z_2d, use_fp16_acc, ws, ws_bytes,
-                                               cs, match_solo);
-          if (!st) return st;
+          // Shared X_i8 reuse across DeltaNet sibling projections (dn_in_qkv + dn_in_z)!
+          int32_t qkv_g = 0, z_g = 0;
+          bool qkv_m = false, z_m = false;
+          bool dn_i8_done = false;
+          if (use_int8_prefill && ws != nullptr &&
+              int8_linear_mode(lw.dn_in_qkv, i8_pol, qkv_g, qkv_m) &&
+              int8_linear_mode(lw.dn_in_z, i8_pol, z_g, z_m) &&
+              qkv_g == z_g && qkv_m == z_m) {
+            const int32_t K = lw.dn_in_qkv.in_features;
+            const size_t xi8_b = (static_cast<size_t>(num_tokens) * K + 255ULL) & ~255ULL;
+            const size_t xsc_b =
+                (static_cast<size_t>(K / qkv_g) * num_tokens * sizeof(float) + 255ULL) & ~255ULL;
+            if (ws_bytes >= xi8_b + xsc_b) {
+              uint8_t* pws = reinterpret_cast<uint8_t*>(ws);
+              TensorView d_xi8 = TensorView::make_contiguous(pws, {num_tokens, K}, DType::INT8,
+                                                             MemorySpace::Device, dev_id);
+              TensorView d_xsc = TensorView::make_contiguous(
+                  pws + xi8_b, {K / qkv_g, num_tokens}, DType::FP32, MemorySpace::Device, dev_id);
+              st = kernels::ops::quant_bf16_to_int8_groupwise(d_x, d_xi8, d_xsc, qkv_g, qkv_m, cs);
+              if (!st) return st;
+              st = kernels::ops::quant_linear_int8_bf16(d_xi8, d_xsc, qkv_g, qkv_m,
+                                                        lw.dn_in_qkv, d_qkv_2d, cs);
+              if (!st) return st;
+              st = kernels::ops::quant_linear_int8_bf16(d_xi8, d_xsc, qkv_g, qkv_m,
+                                                        lw.dn_in_z, d_z_2d, cs);
+              if (!st) return st;
+              dn_i8_done = true;
+            }
+          }
+          if (!dn_i8_done) {
+            st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv_2d, use_fp16_acc, ws,
+                                                 ws_bytes, cs, match_solo);
+            if (!st) return st;
+            st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z_2d, use_fp16_acc, ws, ws_bytes,
+                                                 cs, match_solo);
+            if (!st) return st;
+          }
           st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a_2d, false, ws, ws_bytes, cs,
                                                match_solo);
           if (!st) return st;
@@ -3204,9 +3364,35 @@ struct ModelRunner::Impl {
         TensorView d_dn_flat = TensorView::make_contiguous(
             d_dn_out.data, {num_tokens, dn_params.num_v_heads_local * dn_params.val_head_dim},
             DType::BF16, MemorySpace::Device, dev_id);
-        st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, use_fp16_acc,
-                                             ws, ws_bytes, cs, match_solo);
-        if (!st) return st;
+        bool dn_out_i8_done = false;
+        if (use_int8_prefill && ws != nullptr) {
+          int32_t og = 0;
+          bool om = false;
+          if (int8_linear_mode(lw.dn_out_proj, i8_pol, og, om)) {
+            const int32_t K = lw.dn_out_proj.in_features;
+            const size_t oi8_b = (static_cast<size_t>(num_tokens) * K + 255ULL) & ~255ULL;
+            const size_t osc_b =
+                (static_cast<size_t>(K / og) * num_tokens * sizeof(float) + 255ULL) & ~255ULL;
+            if (ws_bytes >= oi8_b + osc_b) {
+              uint8_t* pws = reinterpret_cast<uint8_t*>(ws);
+              TensorView d_oi8 = TensorView::make_contiguous(pws, {num_tokens, K}, DType::INT8,
+                                                             MemorySpace::Device, dev_id);
+              TensorView d_osc = TensorView::make_contiguous(
+                  pws + oi8_b, {K / og, num_tokens}, DType::FP32, MemorySpace::Device, dev_id);
+              st = kernels::ops::quant_bf16_to_int8_groupwise(d_dn_flat, d_oi8, d_osc, og, om, cs);
+              if (!st) return st;
+              st = kernels::ops::quant_linear_int8_bf16(d_oi8, d_osc, og, om,
+                                                        lw.dn_out_proj, d_partial, cs);
+              if (!st) return st;
+              dn_out_i8_done = true;
+            }
+          }
+        }
+        if (!dn_out_i8_done) {
+          st = kernels::ops::quant_linear_bf16(d_dn_flat, lw.dn_out_proj, d_partial, use_fp16_acc,
+                                               ws, ws_bytes, cs, match_solo);
+          if (!st) return st;
+        }
         mark_ev(3);
       } else {
         const int32_t qsa_idx = model_cfg.qsa_sub_index(l);
@@ -3234,6 +3420,9 @@ struct ModelRunner::Impl {
       if (num_tokens <= 8 || match_solo) {
         st = kernels::moe::marlin_moe_decode_fused(d_x, lw.moe, d_topk_ids, d_topk_w, d_partial,
                                                    ws, ws_bytes, cs, match_solo);
+      } else if (use_int8_prefill && i8_pol.moe_w4) {
+        st = kernels::moe::marlin_moe_prefill_grouped_w4a8(d_x, lw.moe, d_topk_ids, d_topk_w,
+                                                           d_partial, ws, ws_bytes, cs);
       } else {
         st = kernels::moe::marlin_moe_prefill_grouped(d_x, lw.moe, d_topk_ids, d_topk_w,
                                                       d_partial, use_fp16_acc, ws, ws_bytes, cs);
@@ -10703,6 +10892,20 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
         std::string("CPU SuffixDecoding hybrid drafter: enabled=") +
             (scfg.enabled ? "1" : "0") + " max_draft=" + std::to_string(scfg.max_draft) +
             " corpus_cap=" + std::to_string(impl_->suffix_drafter.corpus().capacity()),
+        true);
+  }
+  {
+    const auto i8_pol = resolve_int8_prefill_policy(impl_->rt_cfg);
+    impl_->rt_cfg.enable_int8_prefill = i8_pol.enabled;
+    set_int8_prefill_policy(i8_pol);
+    impl_->log_diag(
+        "ait-int8",
+        std::string("Ampere sm_86 INT8 TC Prefill: enabled=") + (i8_pol.enabled ? "1" : "0") +
+            " dense_w8=" + (i8_pol.dense_w8 ? "1" : "0") +
+            " dense_w4=" + (i8_pol.dense_w4 ? "1" : "0") +
+            " moe_w4=" + (i8_pol.moe_w4 ? "1" : "0") +
+            " index_qk=" + (i8_pol.index_qk ? "1" : "0") +
+            " fused_ar_hc=" + (i8_pol.fused_ar_hc ? "1" : "0"),
         true);
   }
 

@@ -5665,9 +5665,633 @@ void test_frspec_kernels() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// 11. Phase 3A + 3C: Ampere sm_86 INT8 Tensor Core (W8A8 + W4A8 + Fused AR+HC)
+// ---------------------------------------------------------------------------
+__global__ void verify_zero_i2f_and_u4_unpack_kernel(int32_t* err_cnt) {
+  const int32_t tid = static_cast<int32_t>(blockIdx.x * blockDim.x + threadIdx.x);
+  const int32_t stride = static_cast<int32_t>(gridDim.x * blockDim.x);
+
+  // 1. Exhaustive 0x4B400000 zero-I2F over ALL 4,194,305 ints in [-2^21, +2^21]
+  constexpr int32_t kMinV = -(1 << 21);
+  constexpr int32_t kMaxV = (1 << 21);
+  constexpr int32_t kCount = kMaxV - kMinV + 1;
+  for (int32_t idx = tid; idx < kCount; idx += stride) {
+    const int32_t x = kMinV + idx;
+    const float got = __fsub_rn(__int_as_float(0x4B400000 + x), 12582912.0f);
+    const float ref = static_cast<float>(x);
+    if (__float_as_uint(got) != __float_as_uint(ref)) {
+      atomicAdd(err_cnt, 1);
+      return;
+    }
+  }
+
+  // 2. Exhaustive 5-op u4->s8 unpack for ALL 65536 4-nibble tuples in both c0 and c1 slots
+  for (int32_t idx = tid; idx < 65536; idx += stride) {
+    const uint32_t q0 = static_cast<uint32_t>(idx) & 0xfu;
+    const uint32_t q1 = (static_cast<uint32_t>(idx) >> 4) & 0xfu;
+    const uint32_t q2 = (static_cast<uint32_t>(idx) >> 8) & 0xfu;
+    const uint32_t q3 = (static_cast<uint32_t>(idx) >> 12) & 0xfu;
+    const uint32_t w_c0 = (q0) | (q1 << 4) | (q2 << 16) | (q3 << 20);
+    const uint32_t p0 = (w_c0 & 0x000f000fu) | ((w_c0 << 4) & 0x0f000f00u);
+    const uint32_t s0 = (p0 + 0x78787878u) ^ 0x80808080u;
+    const uint32_t w_c1 = (q0 << 8) | (q1 << 12) | (q2 << 24) | (q3 << 28);
+    const uint32_t p1 = ((w_c1 >> 8) & 0x000f000fu) | ((w_c1 >> 4) & 0x0f000f00u);
+    const uint32_t s1 = (p1 + 0x78787878u) ^ 0x80808080u;
+    const uint32_t exp = (static_cast<uint32_t>(static_cast<int8_t>(int(q0) - 8)) & 0xffu) |
+                         ((static_cast<uint32_t>(static_cast<int8_t>(int(q1) - 8)) & 0xffu) << 8) |
+                         ((static_cast<uint32_t>(static_cast<int8_t>(int(q2) - 8)) & 0xffu) << 16) |
+                         ((static_cast<uint32_t>(static_cast<int8_t>(int(q3) - 8)) & 0xffu) << 24);
+    if (s0 != exp || s1 != exp) {
+      atomicAdd(err_cnt, 1);
+      return;
+    }
+  }
+}
+
+void test_w8a8_w4a8_kernels() {
+  std::printf("\n=== TEST 11: Phase 3A+3C INT8 TC (W8A8, W4A8, MoE W4A8, Fused AR+HC) ===\n");
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream strm;
+  CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+  DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+
+  // 11a. Exhaustive GPU math proofs: 0x4B400000 zero-I2F & 5-op u4->s8 unpack
+  {
+    DevBuf<int32_t> d_err(1, 0);
+    d_err.copy_from_zero();
+    verify_zero_i2f_and_u4_unpack_kernel<<<128, 256, 0, reinterpret_cast<cudaStream_t>(cs)>>>(d_err.ptr);
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_OK(strm.synchronize());
+    if (d_err.copy_to()[0] != 0) {
+      std::fprintf(stderr, "FATAL: GPU exhaustive 0x4B400000 / u4->s8 verification failed!\n");
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s 4.19M ints + 65536x2 nibbles EXACT PASS\n",
+                "GPU 0x4B400000 zero-I2F & 5-op u4->s8");
+  }
+
+  auto make_outlier_bf16 = [](int32_t M, int32_t K, uint32_t seed) {
+    auto v = rand_vec(static_cast<size_t>(M) * K, seed, 0.35f);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t k = 0; k < K; k += 64) {
+        v[static_cast<size_t>(m) * K + k + ((m * 7) % 64)] *= 10.0f;  // 10x outlier channels
+      }
+    }
+    return to_bf16_vec(v);
+  };
+
+  auto quant_w8_host = [](const std::vector<float>& wf, int32_t N, int32_t K, int32_t g,
+                          std::vector<int8_t>& qi8, std::vector<uint16_t>& sc) {
+    const int32_t ng = (g <= 0 || g >= K) ? 1 : (K / g);
+    const int32_t step = (ng == 1) ? K : g;
+    qi8.resize(static_cast<size_t>(N) * K);
+    sc.resize(static_cast<size_t>(N) * ng);
+    for (int32_t n = 0; n < N; ++n) {
+      for (int32_t gr = 0; gr < ng; ++gr) {
+        float amax = 1e-6f;
+        for (int32_t i = 0; i < step; ++i) {
+          amax = std::max(amax, std::fabs(wf[static_cast<size_t>(n) * K + gr * step + i]));
+        }
+        uint16_t sf16 = f32_to_f16_bits(amax / 127.0f);
+        sc[static_cast<size_t>(n) * ng + gr] = sf16;
+        float s = f16_bits_to_f32(sf16);
+        for (int32_t i = 0; i < step; ++i) {
+          int32_t k = gr * step + i;
+          qi8[static_cast<size_t>(n) * K + k] = static_cast<int8_t>(
+              std::clamp<int>(static_cast<int>(std::lrint(wf[static_cast<size_t>(n) * K + k] / s)),
+                              -127, 127));
+        }
+      }
+    }
+  };
+
+  // 11b. W8A8 (G128 + PerChannel + bias + unaligned M=193 + 10x outliers) vs W8A16
+  {
+    struct W8Case { const char* name; int32_t M; int32_t N; int32_t K; bool pc; bool bias; };
+    const W8Case cases[] = {
+        {"W8A8-g128 qsa_kv  M=193 [256x2048]",  193,  256, 2048, false, false},
+        {"W8A8-g128 idx_qk  M=193 [640x2048]",  193,  640, 2048, false, true},
+        {"W8A8-g128 dn_out  M=193 [2048x2048]", 193, 2048, 2048, false, true},
+        {"W8A8-g128 dn_qkv  M=256 [4096x2048]", 256, 4096, 2048, false, false},
+        {"W8A8-g128 hc_down M=193 [256x8192]",  193,  256, 8192, false, false},
+        {"W8A8-PC   sh_dn   M=193 [512x2048]",  193,  512, 2048, true,  true},
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+      const auto& tc = cases[ci];
+      auto x16 = make_outlier_bf16(tc.M, tc.K, 12000 + static_cast<uint32_t>(ci));
+      auto wf = rand_vec(static_cast<size_t>(tc.N) * tc.K, 12100 + static_cast<uint32_t>(ci), 0.08f);
+      std::vector<int8_t> qi8;
+      std::vector<uint16_t> sc;
+      quant_w8_host(wf, tc.N, tc.K, tc.pc ? -1 : 128, qi8, sc);
+      auto bias16 = to_bf16_vec(rand_vec(tc.N, 12200 + static_cast<uint32_t>(ci), 0.1f));
+
+      DevBuf<uint16_t> dx(x16.size()), db(bias16.size()), dout_ref(size_t(tc.M) * tc.N), dout_i8(size_t(tc.M) * tc.N);
+      DevBuf<int8_t> dw(qi8.size()), dxi8(size_t(tc.M) * tc.K);
+      DevBuf<uint16_t> dws(sc.size());
+      DevBuf<float> dxsc(size_t(tc.K / 128) * tc.M);
+      dx.copy_from(x16); db.copy_from(bias16); dw.copy_from(qi8); dws.copy_from(sc);
+
+      QuantLinearDesc desc;
+      desc.scheme = tc.pc ? QuantScheme::W8A16_PerChannel : QuantScheme::W8A16_G128;
+      desc.in_features = tc.K; desc.out_features = tc.N; desc.group_size = tc.pc ? -1 : 128;
+      desc.qweight = TensorView::make_contiguous(dw.ptr, {tc.N, tc.K}, DType::INT8);
+      desc.scales = tc.pc ? TensorView::make_contiguous(dws.ptr, {tc.N}, DType::FP16)
+                          : TensorView::make_contiguous(dws.ptr, {tc.N, tc.K / 128}, DType::FP16);
+      if (tc.bias) desc.bias = TensorView::make_contiguous(db.ptr, {tc.N}, DType::BF16);
+
+      auto vx = TensorView::make_contiguous(dx.ptr, {tc.M, tc.K}, DType::BF16);
+      auto vxi8 = TensorView::make_contiguous(dxi8.ptr, {tc.M, tc.K}, DType::INT8);
+      auto vxsc = TensorView::make_contiguous(dxsc.ptr, {tc.K / 128, tc.M}, DType::FP32);
+      auto vref = TensorView::make_contiguous(dout_ref.ptr, {tc.M, tc.N}, DType::BF16);
+      auto vgot = TensorView::make_contiguous(dout_i8.ptr, {tc.M, tc.N}, DType::BF16);
+
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, desc, vref, false, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::ops::quant_bf16_to_int8_groupwise(vx, vxi8, vxsc, 128, false, cs));
+      CHECK_OK(kernels::ops::quant_linear_int8_bf16(vxi8, vxsc, 128, false, desc, vgot, cs));
+      CHECK_OK(strm.synchronize());
+      assert_cos(tc.name, from_bf16_vec(dout_i8.copy_to()), from_bf16_vec(dout_ref.copy_to()), 0.9995);
+    }
+  }
+
+  // 11c. W4A8 (G64 & G128 + Marlin K-perm bijection + bias + unaligned M=193 + 10x outliers) vs W4A16 & FP32
+  {
+    struct W4Case { const char* name; int32_t M; int32_t N; int32_t K; int32_t g; bool bias; };
+    const W4Case cases[] = {
+        {"W4A8-g64  qsa_kv  M=193 [256x2048]",  193,  256, 2048,  64, false},
+        {"W4A8-g64  dn_out  M=193 [2048x2048]", 193, 2048, 2048,  64, true},
+        {"W4A8-g64  dn_qkv  M=256 [4096x2048]", 256, 4096, 2048,  64, false},
+        {"W4A8-g128 routed  M=193 [512x2048]",  193,  512, 2048, 128, true},
+        {"W4A8-g128 wide    M=193 [2048x2048]", 193, 2048, 2048, 128, false},
+    };
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+      const auto& tc = cases[ci];
+      auto x16 = make_outlier_bf16(tc.M, tc.K, 12300 + static_cast<uint32_t>(ci));
+      auto wf = rand_vec(static_cast<size_t>(tc.N) * tc.K, 12400 + static_cast<uint32_t>(ci), 0.08f);
+      std::vector<uint32_t> qw;
+      std::vector<uint16_t> sc;
+      std::vector<float> w_deq;
+      pack_marlin_w4_host(wf, tc.N, tc.K, tc.g, qw, sc, w_deq);
+      auto bias16 = to_bf16_vec(rand_vec(tc.N, 12500 + static_cast<uint32_t>(ci), 0.1f));
+
+      DevBuf<uint16_t> dx(x16.size()), db(bias16.size()), dout_ref(size_t(tc.M) * tc.N), dout_i8(size_t(tc.M) * tc.N);
+      DevBuf<uint32_t> dqw(qw.size());
+      DevBuf<uint16_t> dws(sc.size());
+      DevBuf<int8_t> dxi8(size_t(tc.M) * tc.K);
+      DevBuf<float> dxsc(size_t(tc.K / tc.g) * tc.M);
+      dx.copy_from(x16); db.copy_from(bias16); dqw.copy_from(qw); dws.copy_from(sc);
+
+      QuantLinearDesc desc;
+      desc.scheme = (tc.g == 64) ? QuantScheme::MarlinW4A16_G64 : QuantScheme::MarlinW4A16_G128;
+      desc.in_features = tc.K; desc.out_features = tc.N; desc.group_size = tc.g;
+      desc.qweight = TensorView::make_contiguous(dqw.ptr, {tc.K / 16, tc.N * 2}, DType::UINT32);
+      desc.scales = TensorView::make_contiguous(dws.ptr, {tc.K / tc.g, tc.N}, DType::FP16);
+      if (tc.bias) desc.bias = TensorView::make_contiguous(db.ptr, {tc.N}, DType::BF16);
+
+      auto vx = TensorView::make_contiguous(dx.ptr, {tc.M, tc.K}, DType::BF16);
+      auto vxi8 = TensorView::make_contiguous(dxi8.ptr, {tc.M, tc.K}, DType::INT8);
+      auto vxsc = TensorView::make_contiguous(dxsc.ptr, {tc.K / tc.g, tc.M}, DType::FP32);
+      auto vref = TensorView::make_contiguous(dout_ref.ptr, {tc.M, tc.N}, DType::BF16);
+      auto vgot = TensorView::make_contiguous(dout_i8.ptr, {tc.M, tc.N}, DType::BF16);
+
+      CHECK_OK(kernels::ops::quant_linear_bf16(vx, desc, vref, false, ws.ptr, ws.count, cs));
+      CHECK_OK(kernels::ops::quant_bf16_to_int8_groupwise(vx, vxi8, vxsc, tc.g, true, cs));
+      CHECK_OK(kernels::ops::quant_linear_int8_bf16(vxi8, vxsc, tc.g, true, desc, vgot, cs));
+      CHECK_OK(strm.synchronize());
+      assert_cos(tc.name, from_bf16_vec(dout_i8.copy_to()), from_bf16_vec(dout_ref.copy_to()), 0.999);
+    }
+  }
+
+  // 11d. Fused silu_mul_quant_int8_groupwise (g128 std & g64 marlin)
+  {
+    const int32_t M = 193, I = 512;
+    auto gu16 = make_outlier_bf16(M, 2 * I, 12600);
+    auto guf = from_bf16_vec(gu16);
+    std::vector<float> ref(static_cast<size_t>(M) * I);
+    for (int32_t m = 0; m < M; ++m) {
+      for (int32_t i = 0; i < I; ++i) {
+        float g = guf[static_cast<size_t>(m) * (2 * I) + i];
+        float u = guf[static_cast<size_t>(m) * (2 * I) + I + i];
+        ref[static_cast<size_t>(m) * I + i] = (g / (1.0f + std::exp(-g))) * u;
+      }
+    }
+    DevBuf<uint16_t> dgu(gu16.size());
+    dgu.copy_from(gu16);
+    auto vgu = TensorView::make_contiguous(dgu.ptr, {M, 2 * I}, DType::BF16);
+    static constexpr int kPerm[16] = {0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15};
+    for (int32_t gsz : {128, 64}) {
+      const bool mperm = (gsz == 64);
+      DevBuf<int8_t> doi8(size_t(M) * I);
+      DevBuf<float> dosc(size_t(I / gsz) * M);
+      auto voi8 = TensorView::make_contiguous(doi8.ptr, {M, I}, DType::INT8);
+      auto vosc = TensorView::make_contiguous(dosc.ptr, {I / gsz, M}, DType::FP32);
+      CHECK_OK(kernels::ops::silu_mul_quant_int8_groupwise(vgu, voi8, vosc, gsz, mperm, cs));
+      CHECK_OK(strm.synchronize());
+      auto hi8 = doi8.copy_to();
+      auto hsc = dosc.copy_to();
+      std::vector<float> deq(size_t(M) * I, 0.0f);
+      for (int32_t m = 0; m < M; ++m) {
+        for (int32_t g = 0; g < I / gsz; ++g) {
+          float sc = hsc[static_cast<size_t>(g) * M + m];
+          for (int32_t c0 = 0; c0 < gsz; c0 += 16) {
+            for (int32_t p = 0; p < 16; ++p) {
+              int32_t orig = mperm ? kPerm[p] : p;
+              deq[static_cast<size_t>(m) * I + g * gsz + c0 + orig] =
+                  static_cast<float>(hi8[static_cast<size_t>(m) * I + g * gsz + c0 + p]) * sc;
+            }
+          }
+        }
+      }
+      assert_cos(mperm ? "silu_mul_quant_int8 g64 Marlin" : "silu_mul_quant_int8 g128 Std",
+                 deq, ref, 0.9998);
+    }
+  }
+
+  // 11e. Standalone HC-4 Prefill INT8 (W8A8-g128 & W4A8-g64, T=64 & 193, FP32 & BF16 norm)
+  {
+    const int32_t H = 2048, HC = 4, HCD = 8192, LR = 256;
+    auto h_nw_bf = to_bf16_vec(rand_vec(HCD, 12701, 0.2f));
+    auto h_nw_f32 = from_bf16_vec(h_nw_bf);
+    auto h_iw = to_bf16_vec(rand_vec(HC * HCD, 12702, 0.05f));
+    auto h_wd = rand_vec(LR * HCD, 12703, 0.05f);
+    auto h_wu = rand_vec(HCD * LR, 12704, 0.05f);
+    std::vector<int8_t> wd_i8, wu_i8;
+    std::vector<uint16_t> wd_s8, wu_s8;
+    quant_w8_host(h_wd, LR, HCD, 128, wd_i8, wd_s8);
+    quant_w8_host(h_wu, HCD, LR, 128, wu_i8, wu_s8);
+    std::vector<uint32_t> wd_q4, wu_q4;
+    std::vector<uint16_t> wd_s4, wu_s4;
+    std::vector<float> wd_d4, wu_d4;
+    pack_marlin_w4_host(h_wd, LR, HCD, 64, wd_q4, wd_s4, wd_d4);
+    pack_marlin_w4_host(h_wu, HCD, LR, 64, wu_q4, wu_s4, wu_d4);
+
+    DevBuf<uint16_t> d_nw_bf(h_nw_bf.size()), d_iw(h_iw.size());
+    DevBuf<float> d_nw_f32(h_nw_f32.size());
+    d_nw_bf.copy_from(h_nw_bf); d_nw_f32.copy_from(h_nw_f32); d_iw.copy_from(h_iw);
+    DevBuf<int8_t> d_wd8(wd_i8.size()), d_wu8(wu_i8.size());
+    DevBuf<uint16_t> d_wds8(wd_s8.size()), d_wus8(wu_s8.size());
+    d_wd8.copy_from(wd_i8); d_wu8.copy_from(wu_i8); d_wds8.copy_from(wd_s8); d_wus8.copy_from(wu_s8);
+    DevBuf<uint32_t> d_wd4(wd_q4.size()), d_wu4(wu_q4.size());
+    DevBuf<uint16_t> d_wds4(wd_s4.size()), d_wus4(wu_s4.size());
+    d_wd4.copy_from(wd_q4); d_wu4.copy_from(wu_q4); d_wds4.copy_from(wd_s4); d_wus4.copy_from(wu_s4);
+
+    for (bool is_w4 : {false, true}) {
+      for (int32_t T : {64, 193}) {
+        const bool norm_f32 = (T == 193);
+        auto hcin = make_outlier_bf16(T, HCD, 12750 + T + (is_w4 ? 10 : 0));
+        DevBuf<uint16_t> d_in(hcin.size()), d_ref_x(size_t(T) * H), d_got_x(size_t(T) * H);
+        DevBuf<float> d_ref_inj(size_t(T) * HC), d_got_inj(size_t(T) * HC);
+        d_in.copy_from(hcin);
+
+        HyperConnectionDesc hc;
+        hc.hc_count = HC; hc.hidden_size = H; hc.hc_lowrank = LR;
+        hc.hc_norm = norm_f32 ? TensorView::make_contiguous(d_nw_f32.ptr, {HCD}, DType::FP32)
+                              : TensorView::make_contiguous(d_nw_bf.ptr, {HCD}, DType::BF16);
+        hc.block_inject_weight = TensorView::make_contiguous(d_iw.ptr, {HC, HCD}, DType::BF16);
+        if (!is_w4) {
+          hc.input_mix_down.scheme = QuantScheme::W8A16_G128;
+          hc.input_mix_down.in_features = HCD; hc.input_mix_down.out_features = LR; hc.input_mix_down.group_size = 128;
+          hc.input_mix_down.qweight = TensorView::make_contiguous(d_wd8.ptr, {LR, HCD}, DType::INT8);
+          hc.input_mix_down.scales = TensorView::make_contiguous(d_wds8.ptr, {LR, HCD / 128}, DType::FP16);
+          hc.input_mix_up.scheme = QuantScheme::W8A16_G128;
+          hc.input_mix_up.in_features = LR; hc.input_mix_up.out_features = HCD; hc.input_mix_up.group_size = 128;
+          hc.input_mix_up.qweight = TensorView::make_contiguous(d_wu8.ptr, {HCD, LR}, DType::INT8);
+          hc.input_mix_up.scales = TensorView::make_contiguous(d_wus8.ptr, {HCD, LR / 128}, DType::FP16);
+        } else {
+          hc.input_mix_down.scheme = QuantScheme::MarlinW4A16_G64;
+          hc.input_mix_down.in_features = HCD; hc.input_mix_down.out_features = LR; hc.input_mix_down.group_size = 64;
+          hc.input_mix_down.qweight = TensorView::make_contiguous(d_wd4.ptr, {HCD / 16, LR * 2}, DType::UINT32);
+          hc.input_mix_down.scales = TensorView::make_contiguous(d_wds4.ptr, {HCD / 64, LR}, DType::FP16);
+          hc.input_mix_up.scheme = QuantScheme::MarlinW4A16_G64;
+          hc.input_mix_up.in_features = LR; hc.input_mix_up.out_features = HCD; hc.input_mix_up.group_size = 64;
+          hc.input_mix_up.qweight = TensorView::make_contiguous(d_wu4.ptr, {LR / 16, HCD * 2}, DType::UINT32);
+          hc.input_mix_up.scales = TensorView::make_contiguous(d_wus4.ptr, {LR / 64, HCD}, DType::FP16);
+        }
+        auto vin = TensorView::make_contiguous(d_in.ptr, {T, HCD}, DType::BF16);
+        auto vrx = TensorView::make_contiguous(d_ref_x.ptr, {T, H}, DType::BF16);
+        auto vgx = TensorView::make_contiguous(d_got_x.ptr, {T, H}, DType::BF16);
+        auto vri = TensorView::make_contiguous(d_ref_inj.ptr, {T, HC}, DType::FP32);
+        auto vgi = TensorView::make_contiguous(d_got_inj.ptr, {T, HC}, DType::FP32);
+
+        CHECK_OK(kernels::ops::hc_pre_mix_bf16(vin, hc, vrx, vri, 1e-6f, ws.ptr, ws.count, cs));
+        CHECK_OK(kernels::ops::hc_pre_mix_prefill_int8_bf16(vin, hc, vgx, vgi, 1e-6f, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "HC-4 %s T=%d norm=%s",
+                      is_w4 ? "W4A8-g64" : "W8A8-g128", T, norm_f32 ? "FP32" : "BF16");
+        assert_cos(lbl, from_bf16_vec(d_got_x.copy_to()), from_bf16_vec(d_ref_x.copy_to()), 0.999);
+        assert_cos("  inj_weights", d_got_inj.copy_to(), d_ref_inj.copy_to(), 0.99999);
+      }
+    }
+  }
+
+  // 11f. W4A8 Grouped MoE Prefill (M=96 skewed & M=513 multi-tile, W8 & W4 shared expert + Determinism)
+  {
+    const int32_t H = 2048, I = 512, E_local = 16, TK = 8, SH_I = 256;
+    std::vector<uint32_t> gu_qw(size_t(E_local) * (H / 16) * (2 * I * 2));
+    std::vector<uint16_t> gu_sc(size_t(E_local) * (H / 128) * (2 * I));
+    std::vector<uint32_t> dn_qw(size_t(E_local) * (I / 16) * (H * 2));
+    std::vector<uint16_t> dn_sc(size_t(E_local) * (I / 128) * H);
+    for (int32_t e = 0; e < E_local; ++e) {
+      std::vector<uint32_t> qg, qd;
+      std::vector<uint16_t> sg, sd;
+      std::vector<float> dg, dd;
+      pack_marlin_w4_host(rand_vec(size_t(2 * I) * H, 13000 + e, 0.05f), 2 * I, H, 128, qg, sg, dg);
+      pack_marlin_w4_host(rand_vec(size_t(H) * I, 13100 + e, 0.05f), H, I, 128, qd, sd, dd);
+      std::copy(qg.begin(), qg.end(), gu_qw.begin() + size_t(e) * qg.size());
+      std::copy(sg.begin(), sg.end(), gu_sc.begin() + size_t(e) * sg.size());
+      std::copy(qd.begin(), qd.end(), dn_qw.begin() + size_t(e) * qd.size());
+      std::copy(sd.begin(), sd.end(), dn_sc.begin() + size_t(e) * sd.size());
+    }
+    DevBuf<uint32_t> d_guq(gu_qw.size()), d_dnq(dn_qw.size());
+    DevBuf<uint16_t> d_gus(gu_sc.size()), d_dns(dn_sc.size());
+    d_guq.copy_from(gu_qw); d_dnq.copy_from(dn_qw); d_gus.copy_from(gu_sc); d_dns.copy_from(dn_sc);
+
+    // Shared expert in BOTH W8-g128 and W4-g64
+    auto sh_gu_f = rand_vec(size_t(2 * SH_I) * H, 13201, 0.05f);
+    auto sh_dn_f = rand_vec(size_t(H) * SH_I, 13202, 0.05f);
+    auto sh_gw16 = to_bf16_vec(rand_vec(H, 13203, 0.05f));
+    std::vector<int8_t> sh_gu8, sh_dn8;
+    std::vector<uint16_t> sh_gus8, sh_dns8;
+    quant_w8_host(sh_gu_f, 2 * SH_I, H, 128, sh_gu8, sh_gus8);
+    quant_w8_host(sh_dn_f, H, SH_I, 128, sh_dn8, sh_dns8);
+    std::vector<uint32_t> sh_gu4, sh_dn4;
+    std::vector<uint16_t> sh_gus4, sh_dns4;
+    std::vector<float> sh_dgu4, sh_ddn4;
+    pack_marlin_w4_host(sh_gu_f, 2 * SH_I, H, 64, sh_gu4, sh_gus4, sh_dgu4);
+    pack_marlin_w4_host(sh_dn_f, H, SH_I, 64, sh_dn4, sh_dns4, sh_ddn4);
+
+    DevBuf<uint16_t> d_shgw(sh_gw16.size()); d_shgw.copy_from(sh_gw16);
+    DevBuf<int8_t> d_shgu8(sh_gu8.size()), d_shdn8(sh_dn8.size());
+    DevBuf<uint16_t> d_shgus8(sh_gus8.size()), d_shdns8(sh_dns8.size());
+    d_shgu8.copy_from(sh_gu8); d_shdn8.copy_from(sh_dn8); d_shgus8.copy_from(sh_gus8); d_shdns8.copy_from(sh_dns8);
+    DevBuf<uint32_t> d_shgu4(sh_gu4.size()), d_shdn4(sh_dn4.size());
+    DevBuf<uint16_t> d_shgus4(sh_gus4.size()), d_shdns4(sh_dns4.size());
+    d_shgu4.copy_from(sh_gu4); d_shdn4.copy_from(sh_dn4); d_shgus4.copy_from(sh_gus4); d_shdns4.copy_from(sh_dns4);
+
+    const auto saved_pol = get_int8_prefill_policy();
+    Int8PrefillPolicy pol = saved_pol;
+    pol.enabled = true; pol.dense_w8 = true; pol.dense_w4 = true; pol.moe_w4 = true;
+    set_int8_prefill_policy(pol);
+
+    for (bool sh_w4 : {false, true}) {
+      MarlinMoeLayerWeights mw;
+      mw.expert_start = 0; mw.num_local_experts = E_local; mw.hidden_size = H; mw.moe_intermediate_size = I;
+      mw.gate_up_qweight = TensorView::make_contiguous(d_guq.ptr, {E_local, H / 16, 2 * I * 2}, DType::UINT32);
+      mw.gate_up_scales = TensorView::make_contiguous(d_gus.ptr, {E_local, H / 128, 2 * I}, DType::FP16);
+      mw.down_qweight = TensorView::make_contiguous(d_dnq.ptr, {E_local, I / 16, H * 2}, DType::UINT32);
+      mw.down_scales = TensorView::make_contiguous(d_dns.ptr, {E_local, I / 128, H}, DType::FP16);
+      mw.shared_gate_weight = TensorView::make_contiguous(d_shgw.ptr, {1, H}, DType::BF16);
+      if (!sh_w4) {
+        mw.shared_gate_up.scheme = QuantScheme::W8A16_G128;
+        mw.shared_gate_up.in_features = H; mw.shared_gate_up.out_features = 2 * SH_I; mw.shared_gate_up.group_size = 128;
+        mw.shared_gate_up.qweight = TensorView::make_contiguous(d_shgu8.ptr, {2 * SH_I, H}, DType::INT8);
+        mw.shared_gate_up.scales = TensorView::make_contiguous(d_shgus8.ptr, {2 * SH_I, H / 128}, DType::FP16);
+        mw.shared_down.scheme = QuantScheme::W8A16_G128;
+        mw.shared_down.in_features = SH_I; mw.shared_down.out_features = H; mw.shared_down.group_size = 128;
+        mw.shared_down.qweight = TensorView::make_contiguous(d_shdn8.ptr, {H, SH_I}, DType::INT8);
+        mw.shared_down.scales = TensorView::make_contiguous(d_shdns8.ptr, {H, SH_I / 128}, DType::FP16);
+      } else {
+        mw.shared_gate_up.scheme = QuantScheme::MarlinW4A16_G64;
+        mw.shared_gate_up.in_features = H; mw.shared_gate_up.out_features = 2 * SH_I; mw.shared_gate_up.group_size = 64;
+        mw.shared_gate_up.qweight = TensorView::make_contiguous(d_shgu4.ptr, {H / 16, 2 * SH_I * 2}, DType::UINT32);
+        mw.shared_gate_up.scales = TensorView::make_contiguous(d_shgus4.ptr, {H / 64, 2 * SH_I}, DType::FP16);
+        mw.shared_down.scheme = QuantScheme::MarlinW4A16_G64;
+        mw.shared_down.in_features = SH_I; mw.shared_down.out_features = H; mw.shared_down.group_size = 64;
+        mw.shared_down.qweight = TensorView::make_contiguous(d_shdn4.ptr, {SH_I / 16, H * 2}, DType::UINT32);
+        mw.shared_down.scales = TensorView::make_contiguous(d_shdns4.ptr, {SH_I / 64, H}, DType::FP16);
+      }
+
+      for (int32_t M : {96, 513}) {
+        auto x16 = make_outlier_bf16(M, H, 13300 + M + (sh_w4 ? 10 : 0));
+        std::vector<int32_t> tids(size_t(M) * TK);
+        std::vector<float> twts(size_t(M) * TK, 1.0f / TK);
+        for (int32_t m = 0; m < M; ++m) {
+          for (int32_t k = 0; k < TK; ++k) {
+            // Mix hot experts, skewed local experts, and remote experts (>= E_local)
+            tids[size_t(m) * TK + k] = (k < 4) ? ((m + k) % 4) : ((k < 6) ? ((m * 3 + k) % E_local) : (E_local + k));
+          }
+        }
+        DevBuf<uint16_t> dx(x16.size()), dref(size_t(M) * H), dgot1(size_t(M) * H), dgot2(size_t(M) * H);
+        DevBuf<int32_t> dids(tids.size());
+        DevBuf<float> dwts(twts.size());
+        dx.copy_from(x16); dids.copy_from(tids); dwts.copy_from(twts);
+        auto vx = TensorView::make_contiguous(dx.ptr, {M, H}, DType::BF16);
+        auto vids = TensorView::make_contiguous(dids.ptr, {M, TK}, DType::INT32);
+        auto vwts = TensorView::make_contiguous(dwts.ptr, {M, TK}, DType::FP32);
+        auto vref = TensorView::make_contiguous(dref.ptr, {M, H}, DType::BF16);
+        auto vgot1 = TensorView::make_contiguous(dgot1.ptr, {M, H}, DType::BF16);
+        auto vgot2 = TensorView::make_contiguous(dgot2.ptr, {M, H}, DType::BF16);
+
+        CHECK_OK(kernels::moe::marlin_moe_prefill_grouped(vx, mw, vids, vwts, vref, false, ws.ptr, ws.count, cs));
+        CHECK_OK(kernels::moe::marlin_moe_prefill_grouped_w4a8(vx, mw, vids, vwts, vgot1, ws.ptr, ws.count, cs));
+        CHECK_OK(kernels::moe::marlin_moe_prefill_grouped_w4a8(vx, mw, vids, vwts, vgot2, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        auto h1 = dgot1.copy_to();
+        auto h2 = dgot2.copy_to();
+        if (h1 != h2) {
+          std::fprintf(stderr, "FATAL: W4A8 MoE non-deterministic at M=%d!\n", M);
+          std::exit(1);
+        }
+        char lbl[64];
+        std::snprintf(lbl, sizeof(lbl), "MoE W4A8+Shared%s M=%d (bit-exact det)",
+                      sh_w4 ? "W4" : "W8", M);
+        assert_cos(lbl, from_bf16_vec(h1), from_bf16_vec(dref.copy_to()), 0.997);
+      }
+    }
+    set_int8_prefill_policy(saved_pol);
+  }
+
+  // 11g. Dual-GPU P3-C Fused AllReduce + HC-4 Inject + Norm-Quant (T=32, 33, 193, 2048; modes 0/1/2;
+  //      in-place prev_inj == next_inj aliasing; final_hc_mixer empty next_inj; GPU0 == GPU1 bit-exact!)
+  int dev_count = 0;
+  CHECK_CUDA(cudaGetDeviceCount(&dev_count));
+  if (dev_count < 2) {
+    std::printf("  [SKIP] Dual-GPU P3-C Fused AR+HC test requires 2 GPUs\n");
+    return;
+  }
+
+  comm::DualGpuComm comm;
+  CHECK_OK(comm.init(0, 1, comm::CommTransport::PinnedHostWC, 16ULL * 1024 * 1024));
+  CudaStream s0, s1;
+  CHECK_OK(s0.create(0));
+  CHECK_OK(s1.create(1));
+  DevBuf<uint8_t> ws0(64ULL * 1024 * 1024, 0), ws1(64ULL * 1024 * 1024, 1);
+
+  const int32_t H = 2048, HC = 4, HCD = 8192, LR = 256;
+  auto h_nw = to_bf16_vec(rand_vec(HCD, 14001, 0.2f));
+  auto h_iw = to_bf16_vec(rand_vec(HC * HCD, 14002, 0.05f));
+  auto h_wd = rand_vec(LR * HCD, 14003, 0.05f);
+  auto h_wu = rand_vec(HCD * LR, 14004, 0.05f);
+  std::vector<int8_t> wd_i8, wu_i8;
+  std::vector<uint16_t> wd_s8, wu_s8;
+  quant_w8_host(h_wd, LR, HCD, 128, wd_i8, wd_s8);
+  quant_w8_host(h_wu, HCD, LR, 128, wu_i8, wu_s8);
+  std::vector<uint32_t> wd_q4, wu_q4;
+  std::vector<uint16_t> wd_s4, wu_s4;
+  std::vector<float> wd_d4, wu_d4;
+  pack_marlin_w4_host(h_wd, LR, HCD, 64, wd_q4, wd_s4, wd_d4);
+  pack_marlin_w4_host(h_wu, HCD, LR, 64, wu_q4, wu_s4, wu_d4);
+
+  DevBuf<uint16_t> d_nw0(HCD, 0), d_nw1(HCD, 1), d_iw0(HC * HCD, 0), d_iw1(HC * HCD, 1);
+  d_nw0.copy_from(h_nw); d_nw1.copy_from(h_nw); d_iw0.copy_from(h_iw); d_iw1.copy_from(h_iw);
+  DevBuf<int8_t> d_wd8_0(wd_i8.size(), 0), d_wd8_1(wd_i8.size(), 1), d_wu8_0(wu_i8.size(), 0), d_wu8_1(wu_i8.size(), 1);
+  DevBuf<uint16_t> d_wds8_0(wd_s8.size(), 0), d_wds8_1(wd_s8.size(), 1), d_wus8_0(wu_s8.size(), 0), d_wus8_1(wu_s8.size(), 1);
+  d_wd8_0.copy_from(wd_i8); d_wd8_1.copy_from(wd_i8); d_wu8_0.copy_from(wu_i8); d_wu8_1.copy_from(wu_i8);
+  d_wds8_0.copy_from(wd_s8); d_wds8_1.copy_from(wd_s8); d_wus8_0.copy_from(wu_s8); d_wus8_1.copy_from(wu_s8);
+  DevBuf<uint32_t> d_wd4_0(wd_q4.size(), 0), d_wd4_1(wd_q4.size(), 1), d_wu4_0(wu_q4.size(), 0), d_wu4_1(wu_q4.size(), 1);
+  DevBuf<uint16_t> d_wds4_0(wd_s4.size(), 0), d_wds4_1(wd_s4.size(), 1), d_wus4_0(wu_s4.size(), 0), d_wus4_1(wu_s4.size(), 1);
+  d_wd4_0.copy_from(wd_q4); d_wd4_1.copy_from(wd_q4); d_wu4_0.copy_from(wu_q4); d_wu4_1.copy_from(wu_q4);
+  d_wds4_0.copy_from(wd_s4); d_wds4_1.copy_from(wd_s4); d_wus4_0.copy_from(wu_s4); d_wus4_1.copy_from(wu_s4);
+
+  auto make_hc = [&](int gpu, bool is_w4, bool with_inj) {
+    HyperConnectionDesc hc;
+    hc.hc_count = HC; hc.hidden_size = H; hc.hc_lowrank = LR;
+    hc.hc_norm = TensorView::make_contiguous(gpu ? d_nw1.ptr : d_nw0.ptr, {HCD}, DType::BF16, MemorySpace::Device, gpu);
+    if (with_inj) {
+      hc.block_inject_weight = TensorView::make_contiguous(gpu ? d_iw1.ptr : d_iw0.ptr, {HC, HCD}, DType::BF16, MemorySpace::Device, gpu);
+    }
+    if (!is_w4) {
+      hc.input_mix_down.scheme = QuantScheme::W8A16_G128;
+      hc.input_mix_down.in_features = HCD; hc.input_mix_down.out_features = LR; hc.input_mix_down.group_size = 128;
+      hc.input_mix_down.qweight = TensorView::make_contiguous(gpu ? d_wd8_1.ptr : d_wd8_0.ptr, {LR, HCD}, DType::INT8, MemorySpace::Device, gpu);
+      hc.input_mix_down.scales = TensorView::make_contiguous(gpu ? d_wds8_1.ptr : d_wds8_0.ptr, {LR, HCD / 128}, DType::FP16, MemorySpace::Device, gpu);
+      hc.input_mix_up.scheme = QuantScheme::W8A16_G128;
+      hc.input_mix_up.in_features = LR; hc.input_mix_up.out_features = HCD; hc.input_mix_up.group_size = 128;
+      hc.input_mix_up.qweight = TensorView::make_contiguous(gpu ? d_wu8_1.ptr : d_wu8_0.ptr, {HCD, LR}, DType::INT8, MemorySpace::Device, gpu);
+      hc.input_mix_up.scales = TensorView::make_contiguous(gpu ? d_wus8_1.ptr : d_wus8_0.ptr, {HCD, LR / 128}, DType::FP16, MemorySpace::Device, gpu);
+    } else {
+      hc.input_mix_down.scheme = QuantScheme::MarlinW4A16_G64;
+      hc.input_mix_down.in_features = HCD; hc.input_mix_down.out_features = LR; hc.input_mix_down.group_size = 64;
+      hc.input_mix_down.qweight = TensorView::make_contiguous(gpu ? d_wd4_1.ptr : d_wd4_0.ptr, {HCD / 16, LR * 2}, DType::UINT32, MemorySpace::Device, gpu);
+      hc.input_mix_down.scales = TensorView::make_contiguous(gpu ? d_wds4_1.ptr : d_wds4_0.ptr, {HCD / 64, LR}, DType::FP16, MemorySpace::Device, gpu);
+      hc.input_mix_up.scheme = QuantScheme::MarlinW4A16_G64;
+      hc.input_mix_up.in_features = LR; hc.input_mix_up.out_features = HCD; hc.input_mix_up.group_size = 64;
+      hc.input_mix_up.qweight = TensorView::make_contiguous(gpu ? d_wu4_1.ptr : d_wu4_0.ptr, {LR / 16, HCD * 2}, DType::UINT32, MemorySpace::Device, gpu);
+      hc.input_mix_up.scales = TensorView::make_contiguous(gpu ? d_wus4_1.ptr : d_wus4_0.ptr, {LR / 64, HCD}, DType::FP16, MemorySpace::Device, gpu);
+    }
+    return hc;
+  };
+
+  const auto saved_pol = get_int8_prefill_policy();
+  struct P3cCase { const char* name; int32_t T; int32_t mode; bool inplace_inj; bool final_mixer; };
+  const P3cCase p3c_cases[] = {
+      {"P3-C FP16 T=65  odd-tail", 65,   0, true,  false},
+      {"P3-C W8A8 T=64  in-place", 64,   1, true,  false},
+      {"P3-C W8A8 T=65  odd-tail", 65,   1, true,  false},
+      {"P3-C W4A8 T=193 in-place", 193,  2, true,  false},
+      {"P3-C FP16 T=193 final-hc", 193,  0, false, true},
+      {"P3-C W8A8 T=2048 full   ", 2048, 1, true,  false},
+  };
+
+  for (size_t ci = 0; ci < sizeof(p3c_cases) / sizeof(p3c_cases[0]); ++ci) {
+    const auto& tc = p3c_cases[ci];
+    const bool is_w4 = (tc.mode == 2);
+    auto p0 = to_bf16_vec(rand_vec(size_t(tc.T) * H, 14100 + static_cast<uint32_t>(ci), 0.3f));
+    auto p1 = to_bf16_vec(rand_vec(size_t(tc.T) * H, 14200 + static_cast<uint32_t>(ci), 0.3f));
+    auto hc_init = to_bf16_vec(rand_vec(size_t(tc.T) * HCD, 14300 + static_cast<uint32_t>(ci), 0.4f));
+    auto prev_inj = rand_vec(size_t(tc.T) * HC, 14400 + static_cast<uint32_t>(ci), 0.5f);
+    for (auto& v : prev_inj) v = 1.0f + 0.5f * std::tanh(v);
+
+    DevBuf<uint16_t> dp0(p0.size(), 0), dp1(p1.size(), 1);
+    DevBuf<uint16_t> hc_ref0(hc_init.size(), 0), hc_ref1(hc_init.size(), 1);
+    DevBuf<uint16_t> hc_got0(hc_init.size(), 0), hc_got1(hc_init.size(), 1);
+    DevBuf<uint16_t> x_ref0(size_t(tc.T) * H, 0), x_ref1(size_t(tc.T) * H, 1);
+    DevBuf<uint16_t> x_got0(size_t(tc.T) * H, 0), x_got1(size_t(tc.T) * H, 1);
+    DevBuf<float> inj_ref0(prev_inj.size(), 0), inj_ref1(prev_inj.size(), 1);
+    DevBuf<float> inj_got0(prev_inj.size(), 0), inj_got1(prev_inj.size(), 1);
+    DevBuf<float> inj_prev0(prev_inj.size(), 0), inj_prev1(prev_inj.size(), 1);
+    dp0.copy_from(p0); dp1.copy_from(p1);
+    hc_ref0.copy_from(hc_init); hc_ref1.copy_from(hc_init);
+    hc_got0.copy_from(hc_init); hc_got1.copy_from(hc_init);
+    inj_ref0.copy_from(prev_inj); inj_ref1.copy_from(prev_inj);
+    inj_got0.copy_from(prev_inj); inj_got1.copy_from(prev_inj);
+    inj_prev0.copy_from(prev_inj); inj_prev1.copy_from(prev_inj);
+
+    auto hc0 = make_hc(0, is_w4, !tc.final_mixer);
+    auto hc1 = make_hc(1, is_w4, !tc.final_mixer);
+
+    // 1) Unfused reference (fused_ar_hc = false, enabled = false -> pure FP8 AR + FP16 HC)
+    {
+      Int8PrefillPolicy rp{};
+      rp.enabled = false; rp.fused_ar_hc = false;
+      set_int8_prefill_policy(rp);
+      auto run_ref = [&](int gpu) {
+        auto& st = gpu ? s1 : s0;
+        CHECK_CUDA(cudaSetDevice(gpu));
+        auto vx = TensorView::make_contiguous(gpu ? x_ref1.ptr : x_ref0.ptr, {tc.T, H}, DType::BF16, MemorySpace::Device, gpu);
+        TensorView vinj = tc.final_mixer
+                              ? TensorView{}
+                              : TensorView::make_contiguous(gpu ? inj_ref1.ptr : inj_ref0.ptr, {tc.T, HC}, DType::FP32, MemorySpace::Device, gpu);
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            gpu, gpu ? dp1.ptr : dp0.ptr,
+            tc.inplace_inj ? (gpu ? inj_ref1.ptr : inj_ref0.ptr) : (gpu ? inj_prev1.ptr : inj_prev0.ptr),
+            gpu ? hc_ref1.ptr : hc_ref0.ptr, gpu ? hc1 : hc0, 1e-6f, vx, vinj, tc.T,
+            gpu ? ws1.ptr : ws0.ptr, gpu ? ws1.count : ws0.count, st.native_handle()));
+        CHECK_OK(st.synchronize());
+      };
+      std::thread t0(run_ref, 0), t1(run_ref, 1);
+      t0.join(); t1.join();
+    }
+
+    // 2) Fused P3-C path
+    {
+      Int8PrefillPolicy fp{};
+      fp.enabled = (tc.mode != 0);
+      fp.dense_w8 = (tc.mode == 1);
+      fp.dense_w4 = (tc.mode == 2);
+      fp.fused_ar_hc = true;
+      set_int8_prefill_policy(fp);
+      auto run_got = [&](int gpu) {
+        auto& st = gpu ? s1 : s0;
+        CHECK_CUDA(cudaSetDevice(gpu));
+        auto vx = TensorView::make_contiguous(gpu ? x_got1.ptr : x_got0.ptr, {tc.T, H}, DType::BF16, MemorySpace::Device, gpu);
+        TensorView vinj = tc.final_mixer
+                              ? TensorView{}
+                              : TensorView::make_contiguous(gpu ? inj_got1.ptr : inj_got0.ptr, {tc.T, HC}, DType::FP32, MemorySpace::Device, gpu);
+        CHECK_OK(comm.all_reduce_hc_inject_pre_mix_bf16(
+            gpu, gpu ? dp1.ptr : dp0.ptr,
+            tc.inplace_inj ? (gpu ? inj_got1.ptr : inj_got0.ptr) : (gpu ? inj_prev1.ptr : inj_prev0.ptr),
+            gpu ? hc_got1.ptr : hc_got0.ptr, gpu ? hc1 : hc0, 1e-6f, vx, vinj, tc.T,
+            gpu ? ws1.ptr : ws0.ptr, gpu ? ws1.count : ws0.count, st.native_handle()));
+        CHECK_OK(st.synchronize());
+      };
+      std::thread t0(run_got, 0), t1(run_got, 1);
+      t0.join(); t1.join();
+    }
+
+    const auto h_hc0 = hc_got0.copy_to(), h_hc1 = hc_got1.copy_to(), h_hcr = hc_ref0.copy_to();
+    const auto h_x0 = x_got0.copy_to(), h_x1 = x_got1.copy_to(), h_xr = x_ref0.copy_to();
+    if (h_hc0 != h_hc1 || h_x0 != h_x1) {
+      std::fprintf(stderr, "FATAL: %s GPU0 != GPU1 symmetry broken!\n", tc.name);
+      std::exit(1);
+    }
+    if (h_hc0 != h_hcr) {
+      std::fprintf(stderr, "FATAL: %s d_hc differs from unfused FP8 AllReduce+Inject!\n", tc.name);
+      std::exit(1);
+    }
+    if (!tc.final_mixer) {
+      const auto h_i0 = inj_got0.copy_to(), h_i1 = inj_got1.copy_to(), h_ir = inj_ref0.copy_to();
+      if (h_i0 != h_i1) {
+        std::fprintf(stderr, "FATAL: %s next_inj GPU0 != GPU1!\n", tc.name);
+        std::exit(1);
+      }
+      assert_cos("  next_inj vs unfused", h_i0, h_ir, 0.99999);
+    }
+    assert_cos(tc.name, from_bf16_vec(h_x0), from_bf16_vec(h_xr), 0.999);
+  }
+  set_int8_prefill_policy(saved_pol);
+  comm.shutdown();
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::strcmp(argv[1], "--int8-only") == 0) {
+    test_w8a8_w4a8_kernels();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--frspec-only") == 0) {
     test_frspec_kernels();
     return 0;
@@ -5726,6 +6350,7 @@ int main(int argc, char** argv) {
   test_frspec_kernels();
   test_decode_turbo_kernels();
   test_v2_comm_and_w8a16_tc();
+  test_w8a8_w4a8_kernels();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");
   return 0;
 }

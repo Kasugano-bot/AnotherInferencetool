@@ -73,6 +73,26 @@ Status quant_linear_bf16(const TensorView&, const QuantLinearDesc&, TensorView&,
                          void*, size_t, void*, bool) {
   return Status::error("CUDA disabled");
 }
+Status quant_bf16_to_int8_groupwise(const TensorView&, TensorView&, TensorView&, int32_t, bool,
+                                    void*) {
+  return Status::error("CUDA disabled");
+}
+Status silu_mul_quant_int8_groupwise(const TensorView&, TensorView&, TensorView&, int32_t, bool,
+                                     void*) {
+  return Status::error("CUDA disabled");
+}
+Status quant_linear_int8_bf16(const TensorView&, const TensorView&, int32_t, bool,
+                              const QuantLinearDesc&, TensorView&, void*) {
+  return Status::error("CUDA disabled");
+}
+Status hc_pre_mix_prefill_int8_bf16(const TensorView&, const HyperConnectionDesc&, TensorView&,
+                                    TensorView&, float, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status hc_pre_mix_from_hnorm_prefill(const void*, const float*, int32_t, const HyperConnectionDesc&,
+                                     TensorView&, int32_t, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
 Status try_deltanet_projections_m1(
     const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&, const QuantLinearDesc&,
     const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, bool& launched, void*) {
@@ -149,6 +169,11 @@ Status marlin_moe_decode_fused(const TensorView&, const MarlinMoeLayerWeights&, 
 }
 Status marlin_moe_prefill_grouped(const TensorView&, const MarlinMoeLayerWeights&, const TensorView&,
                                   const TensorView&, TensorView&, bool, void*, size_t, void*) {
+  return Status::error("CUDA disabled");
+}
+Status marlin_moe_prefill_grouped_w4a8(const TensorView&, const MarlinMoeLayerWeights&,
+                                       const TensorView&, const TensorView&, TensorView&, void*,
+                                       size_t, void*) {
   return Status::error("CUDA disabled");
 }
 size_t marlin_moe_workspace_bytes(int32_t max_tokens, int32_t hidden_size,

@@ -247,6 +247,68 @@ Status quant_linear_bf16(const TensorView& input,
                          void* cuda_stream,
                          bool match_solo = false);
 
+// ---------------------------------------------------------------------------
+// Ampere sm_86 INT8 Tensor Core Prefill Ops (mma.sync.aligned.m16n8k32.s8)
+//   - 102 TOPS/GPU (204 TOPS dual-3060), INT32->FP32 exact zero-I2F (0x4B400000)
+//   - Zero extra weight VRAM, zero repack of existing W8A16-g128 / MarlinW4 weights!
+//   - Used ONLY for Prefill chunks (M >= 32); Decode (M <= 16) stays 100% untouched.
+// ---------------------------------------------------------------------------
+
+// Dynamic per-group-K (group_size in {64, 128}) BF16 -> symmetric INT8 [-127..+127] activation quant.
+// Writes group-major FP32 scales [K/group_size, M] for 100% coalesced GEMM scale reads.
+// When marlin_k_perm=true, writes each 16-elem K-chunk in Marlin {0,8,1,9,2,10,3,11,4,12,5,13,6,14,7,15}
+// order so W4A8 m16n8k32.s8 consumes existing Marlin W4 weights with ZERO warp shuffles!
+Status quant_bf16_to_int8_groupwise(const TensorView& input_bf16,
+                                    TensorView& out_i8,
+                                    TensorView& out_scales_f32,
+                                    int32_t group_size,
+                                    bool marlin_k_perm,
+                                    void* cuda_stream);
+
+// Fused silu(gate) * up -> groupwise INT8 quantization for Shared Expert down projection.
+// gate_up_bf16: [M, 2*I] BF16 -> out_i8: [M, I] INT8, out_scales_f32: [I/group_size, M] FP32.
+Status silu_mul_quant_int8_groupwise(const TensorView& gate_up_bf16,
+                                     TensorView& out_i8,
+                                     TensorView& out_scales_f32,
+                                     int32_t group_size,
+                                     bool marlin_k_perm,
+                                     void* cuda_stream);
+
+// Pre-quantized INT8 Tensor Core Prefill Linear (supports shared X_i8 reuse across sibling projs!).
+// Supports W8A16_G128 / W8A16_PerChannel (marlin_k_perm=false, act_group_size=128) and
+// MarlinW4A16_G64 / MarlinW4A16_G128 (marlin_k_perm=true, act_group_size == weight.group_size).
+Status quant_linear_int8_bf16(const TensorView& input_i8,
+                              const TensorView& input_scales_f32,
+                              int32_t act_group_size,
+                              bool marlin_k_perm,
+                              const QuantLinearDesc& weight,
+                              TensorView& output_bf16,
+                              void* cuda_stream);
+
+// Standalone INT8 TC Prefill HC-4 Pre-Mix (for Layer 0 / post-PLE Layer 1 without preceding AllReduce).
+Status hc_pre_mix_prefill_int8_bf16(const TensorView& hc_stream_in,
+                                    const HyperConnectionDesc& hc,
+                                    TensorView& block_input_out,
+                                    TensorView& inj_weights_out,
+                                    float eps,
+                                    void* workspace,
+                                    size_t workspace_bytes,
+                                    void* cuda_stream);
+
+// P3-C HC-4 Prefill Down+Up consumer for pre-normalized h_norm emitted directly by fused AllReduce+HC!
+//   hnorm_mode: 0 = FP16 [T, 8192]
+//               1 = W8A8-g128 INT8 [T, 8192] + FP32 scales [64, T]
+//               2 = W4A8-g64 Marlin-permuted INT8 [T, 8192] + FP32 scales [128, T]
+Status hc_pre_mix_from_hnorm_prefill(const void* h_norm_ptr,
+                                     const float* h_norm_scales,
+                                     int32_t hnorm_mode,
+                                     const HyperConnectionDesc& hc,
+                                     TensorView& block_input_out,
+                                     int32_t T,
+                                     void* workspace,
+                                     size_t workspace_bytes,
+                                     void* cuda_stream);
+
 // Single-token input projections for the two TP shards of Qwen4-35B-A3B.
 // A successful return with launched=false leaves outputs untouched. The caller
 // then runs the individual projections for a different layout or quantization.
@@ -485,6 +547,18 @@ Status marlin_moe_prefill_grouped(const TensorView& hidden_bf16,   // [M, hidden
                                   void* workspace,
                                   size_t workspace_bytes,
                                   void* cuda_stream);
+
+// Prefill Grouped W4A8 INT8 Tensor Core MoE (sm_86 mma.m16n8k32.s8, 102 TOPS/GPU):
+// Consumes existing Marlin W4A16-g128 routed weights with ZERO repack (5-op u4->s8 unpack +
+// Marlin-K-permuted per-K128 X_i8 + fused SwiGLU->Marlin-INT8 requant + deterministic gather-reduce).
+Status marlin_moe_prefill_grouped_w4a8(const TensorView& hidden_bf16,   // [M, hidden_size]
+                                       const MarlinMoeLayerWeights& weights,
+                                       const TensorView& topk_ids,      // int32 [M, top_k]
+                                       const TensorView& topk_weights,  // fp32  [M, top_k]
+                                       TensorView& out_partial_bf16,    // [M, hidden_size]
+                                       void* workspace,
+                                       size_t workspace_bytes,
+                                       void* cuda_stream);
 
 // Returns required scratch workspace bytes for Decode/Prefill MoE given max_tokens.
 size_t marlin_moe_workspace_bytes(int32_t max_tokens,

@@ -5431,12 +5431,52 @@ Status ple_conv_gate_bf16(const TensorView& engram_emb_bf16,
         {T, hc_dim}, DType::BF16, MemorySpace::Device, hc_stream_out.device_id);
 
     const bool match_solo = (T <= kMaxSoloOrderRows);
-    auto st = quant_linear_bf16(eng_slice, key_proj, k_buf, false, rem_ws, rem_bytes, cuda_stream,
-                                match_solo);
-    if (!st) return st;
-    st = quant_linear_bf16(eng_slice, val_proj, v_buf, false, rem_ws, rem_bytes, cuda_stream,
-                           match_solo);
-    if (!st) return st;
+    Status st;
+    bool ple_i8_done = false;
+    if (T >= 64 && !match_solo && rem_ws != nullptr) {
+      const auto pol = get_int8_prefill_policy();
+      const bool both_w8 =
+          pol.enabled && pol.dense_w8 &&
+          (key_proj.scheme == QuantScheme::W8A16_G128 || key_proj.scheme == QuantScheme::W8A16_PerChannel) &&
+          (val_proj.scheme == QuantScheme::W8A16_G128 || val_proj.scheme == QuantScheme::W8A16_PerChannel) &&
+          key_proj.qweight.dtype == DType::INT8 && val_proj.qweight.dtype == DType::INT8 &&
+          (embed_dim % 128) == 0;
+      const bool both_w4 =
+          pol.enabled &&
+          key_proj.scheme == QuantScheme::MarlinW4A16_G64 &&
+          val_proj.scheme == QuantScheme::MarlinW4A16_G64 &&
+          (embed_dim % 64) == 0 && (hc_dim % 64) == 0 && (H % 64) == 0;
+      if (both_w8 || both_w4) {
+        const int32_t gsz = both_w8 ? 128 : 64;
+        const bool mperm = !both_w8;
+        const size_t xi8_b = (static_cast<size_t>(T) * embed_dim + 255ULL) & ~255ULL;
+        const size_t xsc_b =
+            (static_cast<size_t>(embed_dim / gsz) * T * sizeof(float) + 255ULL) & ~255ULL;
+        if (rem_bytes >= xi8_b + xsc_b) {
+          uint8_t* pws = reinterpret_cast<uint8_t*>(rem_ws);
+          TensorView d_ei8 = TensorView::make_contiguous(
+              pws, {T, embed_dim}, DType::INT8, MemorySpace::Device, engram_emb_bf16.device_id);
+          TensorView d_esc = TensorView::make_contiguous(
+              pws + xi8_b, {embed_dim / gsz, T}, DType::FP32,
+              MemorySpace::Device, engram_emb_bf16.device_id);
+          st = quant_bf16_to_int8_groupwise(eng_slice, d_ei8, d_esc, gsz, mperm, cuda_stream);
+          if (!st) return st;
+          st = quant_linear_int8_bf16(d_ei8, d_esc, gsz, mperm, key_proj, k_buf, cuda_stream);
+          if (!st) return st;
+          st = quant_linear_int8_bf16(d_ei8, d_esc, gsz, mperm, val_proj, v_buf, cuda_stream);
+          if (!st) return st;
+          ple_i8_done = true;
+        }
+      }
+    }
+    if (!ple_i8_done) {
+      st = quant_linear_bf16(eng_slice, key_proj, k_buf, false, rem_ws, rem_bytes, cuda_stream,
+                             match_solo);
+      if (!st) return st;
+      st = quant_linear_bf16(eng_slice, val_proj, v_buf, false, rem_ws, rem_bytes, cuda_stream,
+                             match_solo);
+      if (!st) return st;
+    }
 
     st = rmsnorm_bf16(k_buf, norm_key, k_buf, eps, /*gemma_plus_one=*/true, H, cuda_stream);
     if (!st) return st;
