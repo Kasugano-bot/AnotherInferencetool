@@ -34,6 +34,7 @@
 #include "prefill_checkpoints.h"
 #include "telemetry_ext.h"
 #include "../runtime/frspec_vocab.h"
+#include "../runtime/suffix_drafter.h"
 #include "tokenizer.h"
 #include "web_search.h"
 
@@ -2663,6 +2664,255 @@ void test_frspec_vocab_tables() {
   std::cout << "[PASS] FR-Spec vocabulary bijection, prefix balance, CJK/special coverage & CLI\n";
 }
 
+void test_suffix_drafter() {
+  using namespace ait::runtime;
+
+  // 1. Tier-1 exact match, adaptive length, consensus filter & stop-token truncation
+  {
+    SuffixDraftConfig cfg;
+    cfg.shared_corpus_capacity = 0;  // Isolate Tier-1
+    SuffixDrafter drafter(cfg);
+    SlotSuffixIndex idx;
+
+    // Simulate a code block followed by a partial edit repeating the block header
+    std::vector<int32_t> seq = {
+        10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180,
+        999, 998, 997,
+        10, 20, 30, 40, 50  // 5-token exact match with prompt prefix!
+    };
+    idx.append_batch(seq.data(), seq.size());
+    SuffixSlotFeedback fb{};
+    auto r = drafter.draft(idx, seq.data(), seq.size(), 15, fb);
+    CHECK(r.tier == 1);
+    CHECK(r.match_len == 5);
+    CHECK(r.tokens.size() == 4);  // Cold-start m=5 probes safely at K=4 (M=5)!
+    CHECK(r.tokens[0] == 60 && r.tokens[1] == 70 && r.tokens[3] == 90);
+
+    // Hot streak on m=5 scales immediately to K=7 (M=8)!
+    SuffixSlotFeedback warm_fb{};
+    warm_fb.last_accepted_drafts = 4;
+    auto r_warm = drafter.draft(idx, seq.data(), seq.size(), 15, warm_fb);
+    CHECK(r_warm.tier == 1 && r_warm.tokens.size() == 7 && r_warm.tokens[6] == 120);
+
+    // Stop token inside continuation truncates cleanly (never drafts past EOS!)
+    const int32_t stop_tok = 90;
+    auto r_stop = drafter.draft(idx, seq.data(), seq.size(), 15, warm_fb, &stop_tok, 1);
+    CHECK(r_stop.tier == 1);
+    CHECK(r_stop.tokens.size() == 4);  // 60, 70, 80, 90 (stops right after 90)
+    CHECK(r_stop.tokens.back() == 90);
+
+    // Long match + verified hot streak boosts past M=8 cliff straight to K=15 (M=16)!
+    std::vector<int32_t> long_seq;
+    for (int32_t i = 0; i < 40; ++i) long_seq.push_back(1000 + i);
+    long_seq.push_back(5000);
+    for (int32_t i = 0; i < 14; ++i) long_seq.push_back(1000 + i);
+    idx.clear();
+    idx.append_batch(long_seq.data(), long_seq.size());
+    SuffixSlotFeedback cold_fb{};
+    auto r_cold = drafter.draft(idx, long_seq.data(), long_seq.size(), 15, cold_fb);
+    CHECK(r_cold.tier == 1);
+    CHECK(r_cold.match_len == 14);
+    CHECK(r_cold.tokens.size() == 7);  // Cold start caps at K=7 (M=8) to avoid M>8 cliff
+
+    SuffixSlotFeedback hot_fb{};
+    hot_fb.last_accepted_drafts = 7;
+    auto r_hot = drafter.draft(idx, long_seq.data(), long_seq.size(), 15, hot_fb);
+    CHECK(r_hot.tier == 1);
+    CHECK(r_hot.match_len == 14);
+    CHECK(r_hot.tokens.size() == 15);  // Verified long streak boosts to K=15 (M=16)!
+    CHECK(r_hot.tokens[0] == 1014 && r_hot.tokens[14] == 1028);
+
+    // Weak / ambiguous 3-gram with conflicting continuations MUST NOT trigger (falls back to MTP)
+    idx.clear();
+    std::vector<int32_t> ambig = {
+        1, 2, 3, 101, 201,
+        1, 2, 3, 102, 202,
+        1, 2, 3, 103, 203,
+        1, 2, 3
+    };
+    idx.append_batch(ambig.data(), ambig.size());
+    auto r_ambig = drafter.draft(idx, ambig.data(), ambig.size(), 15, cold_fb);
+    CHECK(r_ambig.tokens.empty());
+
+    // Unanimous multi-occurrence 4-gram (agree >= 2, conf >= 0.75) DOES trigger cleanly!
+    idx.clear();
+    std::vector<int32_t> unan = {
+        6, 7, 8, 9, 42, 43, 44, 45,
+        900, 901,
+        6, 7, 8, 9, 42, 43, 44, 45,
+        902, 903,
+        6, 7, 8, 9
+    };
+    idx.append_batch(unan.data(), unan.size());
+    auto r_unan = drafter.draft(idx, unan.data(), unan.size(), 15, cold_fb);
+    CHECK(r_unan.tier == 1);
+    CHECK(r_unan.match_len == 4);
+    CHECK(r_unan.agree_count == 2);
+    CHECK(r_unan.tokens.size() == 4);
+    CHECK(r_unan.tokens[0] == 42 && r_unan.tokens[3] == 45);
+
+    // Single-occurrence 4-gram on cold start MUST NOT false-trigger on novel prose!
+    idx.clear();
+    std::vector<int32_t> prose_echo = {
+        6, 7, 8, 9, 42, 43, 44, 45,
+        900, 901, 902,
+        6, 7, 8, 9
+    };
+    idx.append_batch(prose_echo.data(), prose_echo.size());
+    auto r_prose = drafter.draft(idx, prose_echo.data(), prose_echo.size(), 15, cold_fb);
+    CHECK(r_prose.tokens.empty());
+  }
+
+  // 2. Exact O(k) rollback via truncate() & O(1) generation-stamped clear()
+  {
+    SlotSuffixIndex idx;
+    std::vector<int32_t> base = {10, 11, 12, 13, 14, 15, 16, 17};
+    idx.append_batch(base.data(), base.size());
+    // Append speculative suffix then roll it back!
+    std::vector<int32_t> extra = {90, 91, 92, 93, 94, 95, 90, 91, 92, 93};
+    idx.append_batch(extra.data(), extra.size());
+    CHECK(idx.size() == base.size() + extra.size());
+    idx.truncate(base.size());
+    CHECK(idx.size() == base.size());
+
+    std::vector<SlotSuffixIndex::Candidate> cands;
+    std::vector<int32_t> q_removed = {90, 91, 92, 93};
+    CHECK(idx.find_matches(q_removed.data(), q_removed.size(), cands) == 0);
+    CHECK(cands.empty());
+
+    // Original base prefix remains 100% intact after rollback!
+    std::vector<int32_t> q_base = {10, 11, 12, 13};
+    CHECK(idx.find_matches(q_base.data(), q_base.size(), cands) == 4);
+    CHECK(!cands.empty() && cands[0].pos == 3);
+
+    // Generation-stamped clear wipes visibility in O(1)
+    idx.clear();
+    CHECK(idx.empty());
+    CHECK(idx.find_matches(q_base.data(), q_base.size(), cands) == 0);
+  }
+
+  // 3. Tier-2 SharedSuffixCorpus: doc-boundary isolation, ring LRU eviction, thread safety
+  {
+    SuffixDraftConfig cfg;
+    cfg.shared_corpus_capacity = 64;  // Tiny ring to exercise wrap-around eviction!
+    SuffixDrafter drafter(cfg);
+    SlotSuffixIndex empty_slot;
+
+    // Document A (20 tokens): 100..119
+    std::vector<int32_t> doc_a(20);
+    for (int32_t i = 0; i < 20; ++i) doc_a[static_cast<size_t>(i)] = 100 + i;
+    // Document B (20 tokens): 200..219
+    std::vector<int32_t> doc_b(20);
+    for (int32_t i = 0; i < 20; ++i) doc_b[static_cast<size_t>(i)] = 200 + i;
+    drafter.ingest_completed_sequence(doc_a.data(), doc_a.size());
+    drafter.ingest_completed_sequence(doc_b.data(), doc_b.size());
+
+    // Query tail of Doc A (114..119): continuation MUST stop at Doc A boundary (never bleed into 200..)!
+    std::vector<int32_t> q_boundary = {114, 115, 116, 117, 118};
+    SuffixSlotFeedback fb{};
+    auto r_bnd = drafter.draft(empty_slot, q_boundary.data(), q_boundary.size(), 15, fb);
+    CHECK(r_bnd.tokens.empty());  // Only 1 token (119) before doc boundary < min_draft=2!
+
+    // Query middle of Doc A (100..104): matches cleanly via Tier-2 (cold m=5 -> K=4 safe probe)!
+    std::vector<int32_t> q_mid = {100, 101, 102, 103, 104};
+    auto r_mid = drafter.draft(empty_slot, q_mid.data(), q_mid.size(), 15, fb);
+    CHECK(r_mid.tier == 2);
+    CHECK(r_mid.match_len == 5);
+    CHECK(r_mid.tokens.size() == 4);
+    CHECK(r_mid.tokens[0] == 105 && r_mid.tokens[3] == 108);
+
+    // Overwrite ring buffer (> 64 tokens) -> Doc A MUST be cleanly evicted!
+    std::vector<int32_t> doc_c(60);
+    for (int32_t i = 0; i < 60; ++i) doc_c[static_cast<size_t>(i)] = 300 + i;
+    drafter.ingest_completed_sequence(doc_c.data(), doc_c.size());
+    auto r_evicted = drafter.draft(empty_slot, q_mid.data(), q_mid.size(), 15, fb);
+    CHECK(r_evicted.tokens.empty());
+
+    // Doc C is live and matches cleanly (m=6 -> K=7 directly)!
+    std::vector<int32_t> q_c = {310, 311, 312, 313, 314};
+    auto r_c = drafter.draft(empty_slot, q_c.data(), q_c.size(), 15, fb);
+    CHECK(r_c.tier == 2);
+    CHECK(r_c.tokens.size() == 4);
+    CHECK(r_c.tokens[0] == 315);
+
+    // Anti-thrashing cooldown after low-yield miss (<=1/4 accepted) raises min_match bar
+    drafter.record_outcome(4, 1, fb);
+    CHECK(fb.fail_streak == 1);
+    auto r_cool = drafter.draft(empty_slot, q_c.data(), q_c.size(), 15, fb);
+    CHECK(r_cool.tokens.empty());  // match_len=5 < eff_min_t2=6 during cooldown!
+    drafter.record_outcome(7, 5, fb);
+    CHECK(fb.fail_streak == 0 && fb.last_accepted_drafts == 5);
+  }
+
+  // 4. Latency benchmark on 32K-token sequence (MUST be < 30 us/step!)
+  {
+    SuffixDraftConfig cfg;
+    cfg.shared_corpus_capacity = 1ULL << 16;
+    SuffixDrafter drafter(cfg);
+    SlotSuffixIndex idx;
+    std::vector<int32_t> big(32768);
+    for (size_t i = 0; i < big.size(); ++i) {
+      big[i] = static_cast<int32_t>((i * 2654435761ULL >> 16) % 50000);
+    }
+    // Inject a matching 10-token suffix at tail
+    for (int i = 0; i < 10; ++i) big[big.size() - 10 + static_cast<size_t>(i)] = big[4096 + static_cast<size_t>(i)];
+    idx.append_batch(big.data(), big.size());
+
+    SuffixSlotFeedback fb{};
+    constexpr int kIters = 1000;
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int it = 0; it < kIters; ++it) {
+      auto r = drafter.draft(idx, big.data(), big.size(), 15, fb);
+      CHECK(r.tier == 1 && r.tokens.size() == 7);
+    }
+    const double avg_us =
+        std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
+        static_cast<double>(kIters);
+    CHECK(avg_us < 30.0);
+    std::cout << "[INFO] SuffixDrafter 32K-tok avg lookup latency: " << avg_us << " us\n";
+  }
+
+  // 5. CLI flag parsing (--suffix-spec / --no-suffix-spec / --suffix-max-draft)
+  {
+    ait::RuntimeConfig def_cfg;
+    CHECK(def_cfg.enable_suffix_spec);
+    CHECK(!def_cfg.enable_suffix_spec_explicit);
+    CHECK(def_cfg.suffix_max_draft == 15u);
+
+    const char* argv_off[] = {"ait-server", "--no-suffix-spec", "--suffix-max-draft", "7"};
+    ait::RuntimeConfig cfg_off;
+    std::string err;
+    CHECK(ait::parse_cli_args(4, const_cast<char**>(argv_off), cfg_off, err));
+    CHECK(!cfg_off.enable_suffix_spec);
+    CHECK(cfg_off.enable_suffix_spec_explicit);
+    CHECK(cfg_off.suffix_max_draft == 7u);
+    CHECK(cfg_off.suffix_max_draft_explicit);
+
+    const char* argv_on[] = {"ait-server", "--suffix-spec"};
+    ait::RuntimeConfig cfg_on;
+    CHECK(ait::parse_cli_args(2, const_cast<char**>(argv_on), cfg_on, err));
+    CHECK(cfg_on.enable_suffix_spec);
+    CHECK(cfg_on.enable_suffix_spec_explicit);
+
+    const char* argv_bad[] = {"ait-server", "--suffix-max-draft", "20"};
+    ait::RuntimeConfig cfg_bad;
+    CHECK(!ait::parse_cli_args(3, const_cast<char**>(argv_bad), cfg_bad, err));
+  }
+
+  // 6. Bucket snapping invariants ({2, 4, 7, 15} -> M in {3, 5, 8, 16})
+  CHECK(SuffixDrafter::snap_draft_length(2, 15, true) == 2);
+  CHECK(SuffixDrafter::snap_draft_length(3, 15, true) == 2);
+  CHECK(SuffixDrafter::snap_draft_length(4, 15, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(5, 15, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(6, 15, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(7, 15, true) == 7);
+  CHECK(SuffixDrafter::snap_draft_length(11, 15, true) == 7);
+  CHECK(SuffixDrafter::snap_draft_length(15, 15, true) == 15);
+  CHECK(SuffixDrafter::snap_draft_length(15, 10, true) == 7);
+
+  std::cout << "[PASS] CPU SuffixDecoding (Tier-1/Tier-2, rollback, LRU eviction, <30us latency, CLI)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2679,6 +2929,7 @@ int main() {
   test_tokenizer_and_stream_parser();
   test_web_search_parsers_and_ssrf();
   test_frspec_vocab_tables();
+  test_suffix_drafter();
   test_telemetry_and_http_server();
   std::cout << "[PASS] All @runtime-host unit & HTTP/SSE integration tests passed!\n";
   return 0;

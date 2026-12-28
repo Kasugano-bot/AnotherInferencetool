@@ -194,6 +194,10 @@ struct RuntimeConfig {
   uint32_t mtp_steps = 3;
   uint32_t draft_vocab_size = 131072;  // FR-Spec MTP draft shortlist size (default 128K; 0 = full vocab, else multiple of 128)
   bool draft_vocab_size_explicit = false;
+  bool enable_suffix_spec = true;       // Zero-VRAM CPU SuffixDecoding hybrid drafter (ArcticInference style)
+  bool enable_suffix_spec_explicit = false;
+  uint32_t suffix_max_draft = 15;       // Max CPU suffix draft tokens (clamped 1..15; verify M <= 16)
+  bool suffix_max_draft_explicit = false;
   uint32_t prefill_chunk_size = 2048;
   uint32_t max_batch_size = 16;  // Concurrent continuous-batching slots (clamped 1..16)
 
