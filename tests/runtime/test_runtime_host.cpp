@@ -2913,6 +2913,85 @@ void test_suffix_drafter() {
   std::cout << "[PASS] CPU SuffixDecoding (Tier-1/Tier-2, rollback, LRU eviction, <30us latency, CLI)\n";
 }
 
+void test_int8_prefill_config_and_policy() {
+  // 1. Default RuntimeConfig & CLI flag parsing
+  {
+    ait::RuntimeConfig def_cfg;
+    CHECK(def_cfg.enable_int8_prefill);
+    CHECK(!def_cfg.enable_int8_prefill_explicit);
+
+    const char* argv_off[] = {"ait-server", "--no-int8-prefill"};
+    ait::RuntimeConfig cfg_off;
+    std::string err;
+    CHECK(ait::parse_cli_args(2, const_cast<char**>(argv_off), cfg_off, err));
+    CHECK(!cfg_off.enable_int8_prefill);
+    CHECK(cfg_off.enable_int8_prefill_explicit);
+
+    const char* argv_on[] = {"ait-server", "--int8-prefill"};
+    ait::RuntimeConfig cfg_on;
+    CHECK(ait::parse_cli_args(2, const_cast<char**>(argv_on), cfg_on, err));
+    CHECK(cfg_on.enable_int8_prefill);
+    CHECK(cfg_on.enable_int8_prefill_explicit);
+  }
+
+  // 2. Env/CLI policy resolution + atomic setter/getter
+  {
+    const auto saved_pol = ait::get_int8_prefill_policy();
+    const char* keys[] = {"AIT_INT8_PREFILL", "AIT_INT8_DENSE", "AIT_INT8_W4_DENSE",
+                          "AIT_INT8_MOE", "AIT_INT8_INDEX_QK", "AIT_FUSED_AR_HC"};
+    std::vector<std::pair<std::string, std::pair<bool, std::string>>> saved_env;
+    for (const char* k : keys) {
+      const char* v = std::getenv(k);
+      saved_env.push_back({k, {v != nullptr, v ? std::string(v) : std::string()}});
+      ::unsetenv(k);
+    }
+
+    ait::RuntimeConfig cfg;
+    auto p_def = ait::resolve_int8_prefill_policy(cfg);
+    CHECK(p_def.enabled && p_def.dense_w8 && !p_def.dense_w4 &&
+          p_def.moe_w4 && p_def.index_qk && p_def.fused_ar_hc);
+
+    // Master env disable turns off INT8 compute & fused_ar_hc by default; AIT_FUSED_AR_HC=1 overrides independently
+    ::setenv("AIT_INT8_PREFILL", "0", 1);
+    auto p_env0 = ait::resolve_int8_prefill_policy(cfg);
+    CHECK(!p_env0.enabled && !p_env0.dense_w8 && !p_env0.dense_w4 && !p_env0.moe_w4 &&
+          !p_env0.index_qk && !p_env0.fused_ar_hc);
+    ::setenv("AIT_FUSED_AR_HC", "1", 1);
+    auto p_env0_fused = ait::resolve_int8_prefill_policy(cfg);
+    CHECK(!p_env0_fused.enabled && p_env0_fused.fused_ar_hc);
+
+    // Explicit CLI --int8-prefill overrides AIT_INT8_PREFILL=0; AIT_INT8_W4_DENSE=1 enables W4 dense
+    cfg.enable_int8_prefill = true;
+    cfg.enable_int8_prefill_explicit = true;
+    ::setenv("AIT_INT8_W4_DENSE", "1", 1);
+    ::setenv("AIT_FUSED_AR_HC", "0", 1);
+    auto p_cli_on = ait::resolve_int8_prefill_policy(cfg);
+    CHECK(p_cli_on.enabled && p_cli_on.dense_w8 && p_cli_on.dense_w4 &&
+          p_cli_on.moe_w4 && p_cli_on.index_qk && !p_cli_on.fused_ar_hc);
+
+    // Explicit CLI --no-int8-prefill overrides AIT_INT8_PREFILL=1
+    ::setenv("AIT_INT8_PREFILL", "1", 1);
+    cfg.enable_int8_prefill = false;
+    cfg.enable_int8_prefill_explicit = true;
+    auto p_cli_off = ait::resolve_int8_prefill_policy(cfg);
+    CHECK(!p_cli_off.enabled && !p_cli_off.dense_w8 && !p_cli_off.moe_w4 && !p_cli_off.fused_ar_hc);
+
+    ait::set_int8_prefill_policy(p_cli_on);
+    auto p_got = ait::get_int8_prefill_policy();
+    CHECK(p_got.enabled == p_cli_on.enabled && p_got.dense_w4 == p_cli_on.dense_w4 &&
+          p_got.fused_ar_hc == p_cli_on.fused_ar_hc);
+
+    // Restore environment and global policy
+    for (const auto& kv : saved_env) {
+      if (kv.second.first) ::setenv(kv.first.c_str(), kv.second.second.c_str(), 1);
+      else ::unsetenv(kv.first.c_str());
+    }
+    ait::set_int8_prefill_policy(saved_pol);
+  }
+
+  std::cout << "[PASS] INT8 Prefill CLI flags & Int8PrefillPolicy resolution\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2930,6 +3009,7 @@ int main() {
   test_web_search_parsers_and_ssrf();
   test_frspec_vocab_tables();
   test_suffix_drafter();
+  test_int8_prefill_config_and_policy();
   test_telemetry_and_http_server();
   std::cout << "[PASS] All @runtime-host unit & HTTP/SSE integration tests passed!\n";
   return 0;

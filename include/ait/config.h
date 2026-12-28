@@ -224,6 +224,8 @@ struct RuntimeConfig {
   // Execution optimizations
   bool enable_cuda_graph = true;
   bool enable_fp16_prefill_acc = true;  // Uses sm_86 102 TFLOPS FP16-acc on safe projections
+  bool enable_int8_prefill = true;      // Uses sm_86 102 TOPS/GPU INT8 TC (W8A8+W4A8) + Fused AR+HC Prefill
+  bool enable_int8_prefill_explicit = false;
   bool enable_p2p = false;              // Consumer RTX 3060 has P2P=0; use UVA Pinned-WC (3.09 us!)
   bool enable_radix_cache = true;
   bool enable_vision = true;
@@ -253,6 +255,19 @@ struct VramBudgetEstimate {
   double headroom_usable_gib = 0.0;  // 11.65 - total_per_gpu_gib
   bool exceeds_usable_vram = false;
 };
+
+struct Int8PrefillPolicy {
+  bool enabled = true;      // Master switch (--[no-]int8-prefill / AIT_INT8_PREFILL)
+  bool dense_w8 = true;     // W8A8-g128 dense + HC-4 (AIT_INT8_DENSE)
+  bool dense_w4 = false;    // Default off: W4A16-g64 beats W4A8-g64 on speed dense/HC (override: AIT_INT8_W4_DENSE=1)     // W4A8-g64 dense + HC-4 for speed profile (AIT_INT8_W4_DENSE)
+  bool moe_w4 = true;       // W4A8-g128 grouped MoE for both profiles (AIT_INT8_MOE)
+  bool index_qk = true;     // INT8 TC on QSA index_qk_proj (AIT_INT8_INDEX_QK)
+  bool fused_ar_hc = true;  // P3-C Fused AllReduce + HC-4 Norm-Quant (AIT_FUSED_AR_HC)
+};
+
+Int8PrefillPolicy resolve_int8_prefill_policy(const RuntimeConfig& cfg);
+Int8PrefillPolicy get_int8_prefill_policy();
+void set_int8_prefill_policy(const Int8PrefillPolicy& policy);
 
 void apply_profile_defaults(RuntimeConfig& cfg);
 

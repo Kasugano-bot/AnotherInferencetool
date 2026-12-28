@@ -1,6 +1,7 @@
 #include "ait/config.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <sstream>
 
@@ -344,6 +345,12 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
       out.enable_cuda_graph = false;
     } else if (arg == "--no-fp16-prefill-acc") {
       out.enable_fp16_prefill_acc = false;
+    } else if (arg == "--int8-prefill") {
+      out.enable_int8_prefill = true;
+      out.enable_int8_prefill_explicit = true;
+    } else if (arg == "--no-int8-prefill") {
+      out.enable_int8_prefill = false;
+      out.enable_int8_prefill_explicit = true;
     } else if (arg == "--enable-p2p") {
       out.enable_p2p = true;
     } else if (arg == "--no-p2p") {
@@ -640,6 +647,71 @@ VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeC
   est.exceeds_usable_vram = (est.total_per_gpu_gib > VramBudgetEstimate::kUsableVramCapGiB);
   (void)ctx_scale;
   return est;
+}
+
+namespace {
+
+uint32_t pack_int8_policy(const Int8PrefillPolicy& p) {
+  return (p.enabled ? 1u : 0u) | (p.dense_w8 ? 2u : 0u) | (p.dense_w4 ? 4u : 0u) |
+         (p.moe_w4 ? 8u : 0u) | (p.index_qk ? 16u : 0u) | (p.fused_ar_hc ? 32u : 0u);
+}
+
+Int8PrefillPolicy unpack_int8_policy(uint32_t bits) {
+  Int8PrefillPolicy p;
+  p.enabled = (bits & 1u) != 0u;
+  p.dense_w8 = (bits & 2u) != 0u;
+  p.dense_w4 = (bits & 4u) != 0u;
+  p.moe_w4 = (bits & 8u) != 0u;
+  p.index_qk = (bits & 16u) != 0u;
+  p.fused_ar_hc = (bits & 32u) != 0u;
+  return p;
+}
+
+bool env_flag_override(const char* name, bool default_val) {
+  const char* v = std::getenv(name);
+  if (!v || v[0] == '\0') return default_val;
+  return v[0] != '0';
+}
+
+std::atomic<uint32_t>& int8_policy_bits() {
+  static std::atomic<uint32_t> s_bits{0xFFFFFFFFu};
+  return s_bits;
+}
+
+}  // namespace
+
+Int8PrefillPolicy resolve_int8_prefill_policy(const RuntimeConfig& cfg) {
+  Int8PrefillPolicy p;
+  if (cfg.enable_int8_prefill_explicit) {
+    p.enabled = cfg.enable_int8_prefill;
+  } else {
+    p.enabled = env_flag_override("AIT_INT8_PREFILL", cfg.enable_int8_prefill);
+  }
+  p.dense_w8 = p.enabled && env_flag_override("AIT_INT8_DENSE", true);
+  p.dense_w4 = p.enabled && env_flag_override("AIT_INT8_W4_DENSE", false);
+  p.moe_w4 = p.enabled && env_flag_override("AIT_INT8_MOE", true);
+  p.index_qk = p.enabled && env_flag_override("AIT_INT8_INDEX_QK", true);
+  // P3-C follows master switch by default, while allowing independent AIT_FUSED_AR_HC=0|1 A/B.
+  p.fused_ar_hc = env_flag_override("AIT_FUSED_AR_HC", p.enabled);
+  return p;
+}
+
+Int8PrefillPolicy get_int8_prefill_policy() {
+  uint32_t bits = int8_policy_bits().load(std::memory_order_acquire);
+  if (bits == 0xFFFFFFFFu) {
+    RuntimeConfig def_cfg;
+    const auto pol = resolve_int8_prefill_policy(def_cfg);
+    bits = pack_int8_policy(pol);
+    uint32_t expected = 0xFFFFFFFFu;
+    if (!int8_policy_bits().compare_exchange_strong(expected, bits, std::memory_order_acq_rel)) {
+      bits = expected;
+    }
+  }
+  return unpack_int8_policy(bits);
+}
+
+void set_int8_prefill_policy(const Int8PrefillPolicy& policy) {
+  int8_policy_bits().store(pack_int8_policy(policy), std::memory_order_release);
 }
 
 }  // namespace ait
