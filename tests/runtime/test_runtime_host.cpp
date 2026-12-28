@@ -33,6 +33,7 @@
 #include "paged_block_allocator.h"
 #include "prefill_checkpoints.h"
 #include "telemetry_ext.h"
+#include "../runtime/frspec_vocab.h"
 #include "tokenizer.h"
 #include "web_search.h"
 
@@ -2592,6 +2593,65 @@ void test_web_search_parsers_and_ssrf() {
   std::cout << "[PASS] WebSearch parsers (Bing RSS / DDG / Wiki / HTML) & SSRF URL guard\n";
 }
 
+void test_frspec_vocab_tables() {
+  for (int32_t dv : {32768, 65536}) {
+    constexpr int32_t V = 248320;
+    constexpr int32_t V_half = V / 2;
+    ait::runtime::FrSpecVocabTables tab;
+    CHECK(ait::runtime::build_frspec_vocab_tables(V, dv, "", tab).is_ok());
+    CHECK(tab.vocab_size == V);
+    CHECK(tab.draft_vocab_size == dv);
+    CHECK(static_cast<int32_t>(tab.full_perm.size()) == V);
+    CHECK(static_cast<int32_t>(tab.full_inv_perm.size()) == V);
+    CHECK(static_cast<int32_t>(tab.draft_perm.size()) == dv);
+    CHECK(static_cast<int32_t>(tab.draft_inv_perm.size()) == V);
+
+    std::vector<uint8_t> seen(static_cast<size_t>(V), 0u);
+    for (int32_t p = 0; p < V; ++p) {
+      const int32_t t = tab.full_perm[static_cast<size_t>(p)];
+      CHECK(t >= 0 && t < V);
+      CHECK(!seen[static_cast<size_t>(t)]);
+      seen[static_cast<size_t>(t)] = 1u;
+      CHECK(tab.full_inv_perm[static_cast<size_t>(t)] == p);
+    }
+
+    const int32_t d_half = dv / 2;
+    int32_t in_shortlist = 0;
+    for (int32_t d = 0; d < d_half; ++d) {
+      CHECK(tab.draft_perm[static_cast<size_t>(d)] == tab.full_perm[static_cast<size_t>(d)]);
+      CHECK(tab.draft_perm[static_cast<size_t>(d_half + d)] ==
+            tab.full_perm[static_cast<size_t>(V_half + d)]);
+    }
+    for (int32_t t = 0; t < V; ++t) {
+      const int32_t d = tab.draft_inv_perm[static_cast<size_t>(t)];
+      if (d >= 0) {
+        CHECK(d < dv);
+        CHECK(tab.draft_perm[static_cast<size_t>(d)] == t);
+        ++in_shortlist;
+      }
+    }
+    CHECK(in_shortlist == dv);
+
+    // Every special token (248044..248319), single-byte ASCII (0..255),
+    // and top CJK token (95726='的', 95744='一', 95761='是') MUST sit inside shortlist!
+    for (int32_t sp = 248044; sp < V; ++sp) CHECK(tab.draft_inv_perm[static_cast<size_t>(sp)] >= 0);
+    for (int32_t b = 0; b < 256; ++b) CHECK(tab.draft_inv_perm[static_cast<size_t>(b)] >= 0);
+    for (int32_t zh : {95726, 95744, 95753, 95759, 95761, 95762, 95772}) {
+      CHECK(tab.draft_inv_perm[static_cast<size_t>(zh)] >= 0);
+    }
+  }
+
+  // CLI flag parsing check
+  {
+    const char* argv[] = {"ait-server", "--draft-vocab-size", "65536"};
+    ait::RuntimeConfig cfg;
+    std::string err;
+    CHECK(ait::parse_cli_args(3, const_cast<char**>(argv), cfg, err));
+    CHECK(cfg.draft_vocab_size == 65536u);
+  }
+  std::cout << "[PASS] FR-Spec vocabulary bijection, prefix balance, CJK/special coverage & CLI\n";
+}
+
 }  // namespace
 
 int main() {
@@ -2607,6 +2667,7 @@ int main() {
   test_vision_formats_tiling_and_safety();
   test_tokenizer_and_stream_parser();
   test_web_search_parsers_and_ssrf();
+  test_frspec_vocab_tables();
   test_telemetry_and_http_server();
   std::cout << "[PASS] All @runtime-host unit & HTTP/SSE integration tests passed!\n";
   return 0;

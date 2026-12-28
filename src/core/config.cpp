@@ -242,6 +242,12 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
         error_msg = "Invalid --mtp-steps (expected 0..4): " + v;
         return false;
       }
+    } else if (arg == "--draft-vocab-size") {
+      std::string v;
+      if (!need_val(v) || !parse_u32(v, out.draft_vocab_size)) {
+        error_msg = "Invalid --draft-vocab-size: " + v;
+        return false;
+      }
     } else if (arg == "--prefill-chunk") {
       std::string v;
       if (!need_val(v) || !parse_u32(v, out.prefill_chunk_size)) {

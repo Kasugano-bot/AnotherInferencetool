@@ -1,4 +1,5 @@
 #include "ait/runtime.h"
+#include "frspec_vocab.h"
 #include "../host/engram_ext.h"
 #include "../host/kv_tier_ext.h"
 #include "../host/mrope_utils.h"
@@ -983,6 +984,14 @@ struct ModelRunner::Impl {
     PleDeviceWeights ple;
     HyperConnectionDesc final_hc_mixer;
     QuantLinearDesc lm_head;
+    QuantLinearDesc lm_head_draft;
+    void* d_lm_perm_buf = nullptr;
+    size_t lm_perm_bytes = 0;
+    int32_t* d_full_perm = nullptr;        // [V] on GPU0 (maps full logit col -> orig tok ID)
+    int32_t* d_local_full_perm = nullptr;  // [V/2] on GPU g (maps local shard col -> orig tok ID)
+    int32_t* d_full_inv_perm = nullptr;    // [V] on GPU0 (maps orig tok ID -> full logit col)
+    int32_t* d_draft_perm = nullptr;       // [V_draft] on GPU g (maps draft logit col -> orig tok ID)
+    int32_t* d_draft_inv_perm = nullptr;   // [V] on GPU g (maps orig tok ID -> draft logit col or -1)
     MtpDeviceWeights mtp_weights;
 
     // 4-slot isolated 30L DeltaNet pools + 1-slot MTP rollback backup
@@ -1108,7 +1117,192 @@ struct ModelRunner::Impl {
   };
 
   std::array<PerGpuDevice, 2> gpus;
+  FrSpecVocabTables frspec_vocab;
   std::vector<int32_t> deltanet_layer_indices;
+
+  bool frspec_active() const { return frspec_vocab.draft_vocab_size > 0; }
+
+  Status allocate_and_upload_frspec_tables(int gpu_idx) {
+    auto& dev = gpus[static_cast<size_t>(gpu_idx)];
+    free_device_bytes(dev.device_id, dev.d_lm_perm_buf);
+    dev.lm_perm_bytes = 0;
+    dev.d_full_perm = nullptr;
+    dev.d_local_full_perm = nullptr;
+    dev.d_full_inv_perm = nullptr;
+    dev.d_draft_perm = nullptr;
+    dev.d_draft_inv_perm = nullptr;
+    if (!frspec_active()) return Status::ok();
+
+    const int32_t V = frspec_vocab.vocab_size;
+    const int32_t V_half = V / 2;
+    const int32_t V_draft = frspec_vocab.draft_vocab_size;
+    auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
+
+    const size_t full_bytes = align256(static_cast<size_t>(V) * sizeof(int32_t));
+    const size_t half_bytes = align256(static_cast<size_t>(V_half) * sizeof(int32_t));
+    const size_t draft_bytes = align256(static_cast<size_t>(V_draft) * sizeof(int32_t));
+    const size_t total_bytes =
+        (gpu_idx == 0) ? (full_bytes + full_bytes + draft_bytes + full_bytes)
+                       : (half_bytes + draft_bytes + full_bytes);
+
+    Status st = alloc_device_bytes(dev.device_id, total_bytes, dev.d_lm_perm_buf);
+    if (!st) return st;
+    dev.lm_perm_bytes = total_bytes;
+
+    uint8_t* base = static_cast<uint8_t*>(dev.d_lm_perm_buf);
+    void* cs = dev.compute_stream.native_handle();
+    if (gpu_idx == 0) {
+      dev.d_full_perm = reinterpret_cast<int32_t*>(base);
+      dev.d_local_full_perm = dev.d_full_perm;
+      dev.d_full_inv_perm = reinterpret_cast<int32_t*>(base + full_bytes);
+      dev.d_draft_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes);
+      dev.d_draft_inv_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes + draft_bytes);
+      st = cuda_memcpy_async(dev.d_full_perm, frspec_vocab.full_perm.data(),
+                             static_cast<size_t>(V) * sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::Host, cs);
+      if (!st) return st;
+      st = cuda_memcpy_async(dev.d_full_inv_perm, frspec_vocab.full_inv_perm.data(),
+                             static_cast<size_t>(V) * sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::Host, cs);
+      if (!st) return st;
+    } else {
+      dev.d_local_full_perm = reinterpret_cast<int32_t*>(base);
+      dev.d_draft_perm = reinterpret_cast<int32_t*>(base + half_bytes);
+      dev.d_draft_inv_perm = reinterpret_cast<int32_t*>(base + half_bytes + draft_bytes);
+      st = cuda_memcpy_async(dev.d_local_full_perm, frspec_vocab.full_perm.data() + V_half,
+                             static_cast<size_t>(V_half) * sizeof(int32_t),
+                             MemorySpace::Device, MemorySpace::Host, cs);
+      if (!st) return st;
+    }
+    st = cuda_memcpy_async(dev.d_draft_perm, frspec_vocab.draft_perm.data(),
+                           static_cast<size_t>(V_draft) * sizeof(int32_t),
+                           MemorySpace::Device, MemorySpace::Host, cs);
+    if (!st) return st;
+    st = cuda_memcpy_async(dev.d_draft_inv_perm, frspec_vocab.draft_inv_perm.data(),
+                           static_cast<size_t>(V) * sizeof(int32_t),
+                           MemorySpace::Device, MemorySpace::Host, cs);
+    if (!st) return st;
+    return dev.compute_stream.synchronize();
+  }
+
+  Status apply_frspec_lm_head_permutation() {
+    gpus[0].lm_head_draft = gpus[0].lm_head;
+    gpus[1].lm_head_draft = gpus[1].lm_head;
+    if (!frspec_active()) return Status::ok();
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto& lm0 = gpus[0].lm_head;
+    const auto& lm1 = gpus[1].lm_head;
+    const int32_t V = frspec_vocab.vocab_size;
+    const int32_t V_half = V / 2;
+    const int32_t draft_half = frspec_vocab.draft_vocab_size / 2;
+    if (lm0.qweight.empty() || lm1.qweight.empty() || lm0.out_features != V_half ||
+        lm1.out_features != V_half || lm0.in_features != lm1.in_features ||
+        lm0.scheme != lm1.scheme) {
+      return Status::error("FR-Spec: incompatible TP=2 lm_head descriptors for permutation");
+    }
+
+    const size_t qw_bytes = lm0.qweight.nbytes();
+    const size_t sc_bytes = lm0.scales.nbytes();
+    if (lm1.qweight.nbytes() != qw_bytes || lm1.scales.nbytes() != sc_bytes) {
+      return Status::error("FR-Spec: mismatched TP=2 lm_head buffer sizes");
+    }
+
+    std::array<std::vector<uint8_t>, 2> src_qw, dst_qw, src_sc, dst_sc;
+    for (int g = 0; g < 2; ++g) {
+      src_qw[g].resize(qw_bytes);
+      dst_qw[g].resize(qw_bytes);
+      src_sc[g].resize(sc_bytes);
+      dst_sc[g].resize(sc_bytes);
+    }
+
+    Status st = run_dual_gpu([&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      void* cs = dev.compute_stream.native_handle();
+      Status s = cuda_memcpy_async(src_qw[g].data(), dev.lm_head.qweight.data, qw_bytes,
+                                   MemorySpace::Host, MemorySpace::Device, cs);
+      if (!s) return s;
+      if (sc_bytes > 0) {
+        s = cuda_memcpy_async(src_sc[g].data(), dev.lm_head.scales.data, sc_bytes,
+                              MemorySpace::Host, MemorySpace::Device, cs);
+        if (!s) return s;
+      }
+      return dev.compute_stream.synchronize();
+    });
+    if (!st) return st;
+
+    const int32_t K = lm0.in_features;
+    if (lm0.scheme == QuantScheme::W8A16_G128 || lm0.scheme == QuantScheme::W8A16_PerChannel) {
+      const uint8_t* sqw[2] = {src_qw[0].data(), src_qw[1].data()};
+      const uint8_t* ssc[2] = {sc_bytes ? src_sc[0].data() : nullptr,
+                               sc_bytes ? src_sc[1].data() : nullptr};
+      uint8_t* dqw[2] = {dst_qw[0].data(), dst_qw[1].data()};
+      uint8_t* dsc[2] = {sc_bytes ? dst_sc[0].data() : nullptr,
+                         sc_bytes ? dst_sc[1].data() : nullptr};
+      const size_t qw_row_b = qw_bytes / static_cast<size_t>(V_half);
+      const size_t sc_row_b = sc_bytes / static_cast<size_t>(V_half);
+      st = permute_lm_head_w8_host(sqw, ssc, dqw, dsc, V_half, qw_row_b, sc_row_b,
+                                   frspec_vocab.full_perm);
+      if (!st) return st;
+    } else if (lm0.scheme == QuantScheme::MarlinW4A16_G64 ||
+               lm0.scheme == QuantScheme::MarlinW4A16_G128) {
+      const int32_t gsize = (lm0.group_size > 0)
+                                ? lm0.group_size
+                                : ((lm0.scheme == QuantScheme::MarlinW4A16_G64) ? 64 : 128);
+      const size_t sc_elem_b = (lm0.scales.dtype == DType::FP32) ? 4ULL : 2ULL;
+      const uint32_t* sqw[2] = {reinterpret_cast<const uint32_t*>(src_qw[0].data()),
+                                reinterpret_cast<const uint32_t*>(src_qw[1].data())};
+      const uint8_t* ssc[2] = {src_sc[0].data(), src_sc[1].data()};
+      uint32_t* dqw[2] = {reinterpret_cast<uint32_t*>(dst_qw[0].data()),
+                          reinterpret_cast<uint32_t*>(dst_qw[1].data())};
+      uint8_t* dsc[2] = {dst_sc[0].data(), dst_sc[1].data()};
+      st = permute_lm_head_marlin_w4_host(sqw, ssc, dqw, dsc, V_half, K, gsize, sc_elem_b,
+                                          frspec_vocab.full_perm);
+      if (!st) return st;
+    } else {
+      return Status::error("FR-Spec: unsupported lm_head QuantScheme for in-place permutation");
+    }
+
+    st = run_dual_gpu([&](int g) -> Status {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      void* cs = dev.compute_stream.native_handle();
+      Status s = cuda_memcpy_async(dev.lm_head.qweight.data, dst_qw[g].data(), qw_bytes,
+                                   MemorySpace::Device, MemorySpace::Host, cs);
+      if (!s) return s;
+      if (sc_bytes > 0) {
+        s = cuda_memcpy_async(dev.lm_head.scales.data, dst_sc[g].data(), sc_bytes,
+                              MemorySpace::Device, MemorySpace::Host, cs);
+        if (!s) return s;
+      }
+      return dev.compute_stream.synchronize();
+    });
+    if (!st) return st;
+
+    for (int g = 0; g < 2; ++g) {
+      auto& dev = gpus[static_cast<size_t>(g)];
+      dev.lm_head_draft = dev.lm_head;
+      dev.lm_head_draft.out_features = draft_half;
+      if (dev.lm_head.scheme == QuantScheme::W8A16_G128 ||
+          dev.lm_head.scheme == QuantScheme::W8A16_PerChannel) {
+        dev.lm_head_draft.qweight.shape[0] = draft_half;
+        if (!dev.lm_head_draft.scales.empty()) {
+          dev.lm_head_draft.scales.shape[0] = draft_half;
+        }
+      }
+    }
+
+    const double perm_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "in-place lm_head permutation ready: draft_vocab=" << frspec_vocab.draft_vocab_size
+        << "/" << V << " scheme=" << quant_scheme_name(lm0.scheme)
+        << " perm_ms=" << perm_ms
+        << " lut_vram_mb=" << (static_cast<double>(gpus[0].lm_perm_bytes) / (1024.0 * 1024.0))
+        << "/" << (static_cast<double>(gpus[1].lm_perm_bytes) / (1024.0 * 1024.0));
+    log_diag("ait-frspec", oss.str(), true);
+    return Status::ok();
+  }
   std::vector<int32_t> qsa_layer_indices;
 
   std::mutex stats_mu;
@@ -1442,6 +1636,7 @@ struct ModelRunner::Impl {
     dev.ple = PleDeviceWeights{};
     dev.final_hc_mixer = HyperConnectionDesc{};
     dev.lm_head = QuantLinearDesc{};
+    dev.lm_head_draft = QuantLinearDesc{};
     dev.mtp_weights = MtpDeviceWeights{};
 
     const std::string moe_shard = shard_default_filename(ShardKind::GpuMoE, gpu_idx);
@@ -3991,7 +4186,8 @@ struct ModelRunner::Impl {
     const int32_t rows = static_cast<int32_t>(local.shape[0]);
     if (greedy_shards) {
       auto* host = static_cast<kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
-      return kernels::ops::greedy_shard_bf16(local, output, host + g * rows, cs);
+      return kernels::ops::greedy_shard_bf16(local, output, host + g * rows, cs,
+                                             dev.d_local_full_perm);
     }
     const size_t local_vocab = static_cast<size_t>(model_cfg.vocab_size / 2);
     const auto* src = local.as<uint16_t>();
@@ -4316,11 +4512,15 @@ struct ModelRunner::Impl {
                                                    DType::FP32, MemorySpace::Device, dev_id);
     TensorView d_partial = TensorView::make_contiguous(dev.dec.d_partial.data, {1, H}, DType::BF16,
                                                        MemorySpace::Device, dev_id);
+    const bool use_shortlist = frspec_active();
+    const int32_t draft_vocab = use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+    const int32_t draft_local = draft_vocab / 2;
+    const QuantLinearDesc& lm_w = use_shortlist ? dev.lm_head_draft : dev.lm_head;
     TensorView d_logits = TensorView::make_contiguous(dev.dec.d_logits.data,
-                                                      {1, model_cfg.vocab_size}, DType::BF16,
+                                                      {1, draft_vocab}, DType::BF16,
                                                       MemorySpace::Device, dev_id);
     TensorView d_local_logits = TensorView::make_contiguous(
-        dev.dec.d_local_logits.data, {1, model_cfg.vocab_size / 2}, DType::BF16,
+        dev.dec.d_local_logits.data, {1, draft_local}, DType::BF16,
         MemorySpace::Device, dev_id);
     TensorView d_topk_ids = TensorView::make_contiguous(
         dev.dec.d_topk_ids.data, {1, model_cfg.num_experts_per_tok}, DType::INT32,
@@ -4395,18 +4595,19 @@ struct ModelRunner::Impl {
                                             model_cfg.rms_norm_eps, ws, ws_bytes, cs);
         if (!s) return s;
       }
-      s = kernels::ops::quant_linear_bf16(d_x, dev.lm_head, d_local_logits, false, ws, ws_bytes, cs);
+      s = kernels::ops::quant_linear_bf16(d_x, lm_w, d_local_logits, false, ws, ws_bytes, cs);
       if (!s) return s;
       s = comm.all_gather_bf16(dev.device_id, d_local_logits.data, d_logits.data,
-                               static_cast<size_t>(model_cfg.vocab_size / 2), cs);
+                               static_cast<size_t>(draft_local), cs);
       if (!s) return s;
 
-      // Both GPUs have identical full d_logits -> apply identical penalties & deterministic 28-SM Top-K
-      // sampling so BOTH GPUs produce identical tok_seq[step+1] with ZERO cross-GPU or host sync!
+      // Both GPUs have identical draft d_logits -> apply identical penalties & deterministic 28-SM Top-K
+      // sampling (mapping shortlist indices back to original token IDs via d_draft_perm) with ZERO sync!
       s = kernels::ops::apply_sampling_penalties_device_ctrl(
           d_logits, dev.dec.d_pen_ids.as<int32_t>(), dev.dec.d_pen_cnts.as<int32_t>(),
           &dev.dec.d_mtp_ctrl->pen_ctrl, kMaxPenaltyTokens, cs,
-          dev.dec.d_mtp_ctrl->tok_seq + 1, static_cast<int32_t>(step));
+          dev.dec.d_mtp_ctrl->tok_seq + 1, static_cast<int32_t>(step),
+          dev.d_draft_inv_perm, model_cfg.vocab_size);
       if (!s) return s;
 
       int32_t* dist_ids =
@@ -4420,7 +4621,7 @@ struct ModelRunner::Impl {
       int32_t* dist_len = (g == 0) ? (dev.dec.d_draft_dist_lens + step) : nullptr;
       s = kernels::ops::sample_token_device_ctrl(d_logits, &dev.dec.d_mtp_ctrl->samp_steps[step],
                                                  &dev.dec.d_mtp_ctrl->tok_seq[step + 1], dist_ids,
-                                                 dist_probs, dist_len, cs);
+                                                 dist_probs, dist_len, cs, dev.d_draft_perm);
       if (!s) return s;
     }
 
@@ -4461,11 +4662,15 @@ struct ModelRunner::Impl {
                                                        MemorySpace::Device, dev_id);
     TensorView d_pos = TensorView::make_contiguous(dev.dec.d_pos.data, {3, 1}, DType::INT32,
                                                    MemorySpace::Device, dev_id);
+    const bool use_shortlist = frspec_active();
+    const int32_t draft_vocab = use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+    const int32_t draft_local = draft_vocab / 2;
+    const QuantLinearDesc& lm_w = use_shortlist ? dev.lm_head_draft : dev.lm_head;
     TensorView d_logits = TensorView::make_contiguous(dev.dec.d_logits.data,
-                                                      {1, model_cfg.vocab_size}, DType::BF16,
+                                                      {1, draft_vocab}, DType::BF16,
                                                       MemorySpace::Device, dev_id);
     TensorView d_local_logits = TensorView::make_contiguous(
-        dev.dec.d_local_logits.data, {1, model_cfg.vocab_size / 2}, DType::BF16,
+        dev.dec.d_local_logits.data, {1, draft_local}, DType::BF16,
         MemorySpace::Device, dev_id);
 
     Status s = cuda_memcpy_async(d_emb.data, h_hc_stage.host_ptr, d_emb.nbytes(),
@@ -4525,15 +4730,15 @@ struct ModelRunner::Impl {
                                           model_cfg.rms_norm_eps, ws, ws_bytes, cs);
       if (!s) return s;
     }
-    s = kernels::ops::quant_linear_bf16(d_x, dev.lm_head, d_local_logits, false, ws, ws_bytes, cs);
+    s = kernels::ops::quant_linear_bf16(d_x, lm_w, d_local_logits, false, ws, ws_bytes, cs);
     if (!s) return s;
     s = comm.all_gather_bf16(dev.device_id, d_local_logits.data, d_logits.data,
-                             static_cast<size_t>(model_cfg.vocab_size / 2), cs);
+                             static_cast<size_t>(draft_local), cs);
     if (!s) return s;
 
     if (g == 0) {
       if (pen_sl != nullptr && pen_sl->req && has_active_penalties(pen_sl->req->req.sampling)) {
-        s = apply_slot_penalties(*pen_sl, d_logits, cs);
+        s = apply_slot_penalties(*pen_sl, d_logits, cs, use_shortlist);
         if (!s) return s;
       }
       int32_t* dist_ids = dev.dec.d_draft_dist_ids +
@@ -4543,7 +4748,7 @@ struct ModelRunner::Impl {
       int32_t* dist_len = dev.dec.d_draft_dist_lens + step;
       s = kernels::ops::sample_token_device_ctrl(d_logits, &dev.dec.d_mtp_ctrl->samp_steps[step],
                                                  &dev.dec.d_mtp_ctrl->tok_seq[step + 1], dist_ids,
-                                                 dist_probs, dist_len, cs);
+                                                 dist_probs, dist_len, cs, dev.d_draft_perm);
       if (!s) return s;
       auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
       s = cuda_memcpy_async(h_stage_i32 + 17, &dev.dec.d_mtp_ctrl->tok_seq[step + 1],
@@ -5940,7 +6145,8 @@ struct ModelRunner::Impl {
     }
   }
 
-  Status apply_slot_penalties(SlotState& sl, TensorView logits_view, void* cs) {
+  Status apply_slot_penalties(SlotState& sl, TensorView logits_view, void* cs,
+                              bool for_draft = false) {
     if (!sl.req) return Status::ok();
     const auto& sp = sl.req->req.sampling;
     if (!has_active_penalties(sp)) return Status::ok();
@@ -5964,16 +6170,18 @@ struct ModelRunner::Impl {
 
     const auto* d_ids = dev0.dec.d_pen_ids.as<int32_t>();
     const auto* d_cnts = dev0.dec.d_pen_cnts.as<int32_t>();
+    const int32_t* d_map = for_draft ? dev0.d_draft_inv_perm : dev0.d_full_inv_perm;
+    const int32_t map_sz = d_map ? model_cfg.vocab_size : 0;
     if (gen_n > 0) {
       st = kernels::ops::apply_sampling_penalties(
           logits_view, d_ids, d_cnts, gen_n,
-          sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+          sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs, d_map, map_sz);
       if (!st) return st;
     }
     if (po_n > 0) {
       st = kernels::ops::apply_sampling_penalties(
           logits_view, d_ids + gen_n, d_cnts + gen_n, po_n,
-          sp.repetition_penalty, 0.0f, 0.0f, cs);
+          sp.repetition_penalty, 0.0f, 0.0f, cs, d_map, map_sz);
       if (!st) return st;
     }
     return Status::ok();
@@ -6011,6 +6219,8 @@ struct ModelRunner::Impl {
     auto* d_ids = dev0.dec.d_pen_ids.as<int32_t>();
     auto* d_cnts = dev0.dec.d_pen_cnts.as<int32_t>();
 
+    const int32_t* d_map = dev0.d_full_inv_perm;
+    const int32_t map_sz = d_map ? model_cfg.vocab_size : 0;
     if (base_total > 0) {
       Status st = cuda_memcpy_async(d_ids, h_pen_ids_stage.host_ptr,
                                     static_cast<size_t>(base_total) * sizeof(int32_t),
@@ -6023,13 +6233,13 @@ struct ModelRunner::Impl {
       if (gen_n > 0) {
         st = kernels::ops::apply_sampling_penalties(
             verify_logits_0, d_ids, d_cnts, gen_n,
-            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs, d_map, map_sz);
         if (!st) return st;
       }
       if (po_n > 0) {
         st = kernels::ops::apply_sampling_penalties(
             verify_logits_0, d_ids + gen_n, d_cnts + gen_n, po_n,
-            sp.repetition_penalty, 0.0f, 0.0f, cs);
+            sp.repetition_penalty, 0.0f, 0.0f, cs, d_map, map_sz);
         if (!st) return st;
       }
     }
@@ -6090,13 +6300,13 @@ struct ModelRunner::Impl {
       if (r_gen_n > 0) {
         st = kernels::ops::apply_sampling_penalties(
             row_logits, d_ids + extra_off, d_cnts + extra_off, r_gen_n,
-            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs);
+            sp.repetition_penalty, sp.frequency_penalty, sp.presence_penalty, cs, d_map, map_sz);
         if (!st) return st;
       }
       if (r_po_n > 0) {
         st = kernels::ops::apply_sampling_penalties(
             row_logits, d_ids + extra_off + r_gen_n, d_cnts + extra_off + r_gen_n, r_po_n,
-            sp.repetition_penalty, 0.0f, 0.0f, cs);
+            sp.repetition_penalty, 0.0f, 0.0f, cs, d_map, map_sz);
         if (!st) return st;
       }
       extra_off += rn;
@@ -7136,7 +7346,7 @@ struct ModelRunner::Impl {
       if (!st) return st;
       // Deterministic per-token RNG seed strictly from (base_seed, token_pos=0); NO slot_id mixing!
       st = kernels::ops::sample_tokens(logits_1, sp, tok_out_1,
-                                       dev0.compute_stream.native_handle());
+                                       dev0.compute_stream.native_handle(), dev0.d_full_perm);
       if (!st) return st;
       st = cuda_memcpy_async(h_tok_out_stage.host_ptr, tok_out_1.data, sizeof(int32_t),
                              MemorySpace::PinnedHost, MemorySpace::Device,
@@ -7348,14 +7558,14 @@ struct ModelRunner::Impl {
       if (greedy_shards) {
         accepted.push_back(kernels::ops::merge_greedy_shards(
             static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr),
-            model_cfg.vocab_size / 2));
+            model_cfg.vocab_size / 2, 1, frspec_active()));
       } else {
         auto& dev0 = gpus[0];
         st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
         if (!st) return st;
         TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
         st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
-                                         dev0.compute_stream.native_handle());
+                                         dev0.compute_stream.native_handle(), dev0.d_full_perm);
         if (!st) return st;
         st = cuda_memcpy_async(h_stage_i32 + 17, tok_out_1.data, sizeof(int32_t),
                           MemorySpace::PinnedHost, MemorySpace::Device,
@@ -7393,7 +7603,7 @@ struct ModelRunner::Impl {
         const auto* rows = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
         for (int32_t i = 0; i < n_verify; ++i) {
           const int32_t tok = kernels::ops::merge_greedy_shards(
-              rows + i, model_cfg.vocab_size / 2, n_verify);
+              rows + i, model_cfg.vocab_size / 2, n_verify, frspec_active());
           accepted.push_back(tok);
           if (i == k_drafts || tok != draft_toks[static_cast<size_t>(i)]) break;
         }
@@ -7413,10 +7623,11 @@ struct ModelRunner::Impl {
         if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
           st = kernels::ops::mtp_verify_tokens_rejection(
               verify_logits[0], d_draft, dev0.dec.d_draft_dist_ids, dev0.dec.d_draft_dist_probs,
-              dev0.dec.d_draft_dist_lens, sp, d_acc, dev0.dec.d_num_acc_out, cs0);
+              dev0.dec.d_draft_dist_lens, sp, d_acc, dev0.dec.d_num_acc_out, cs0,
+              dev0.d_full_perm);
         } else {
           st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
-                                               dev0.dec.d_num_acc_out, cs0);
+                                               dev0.dec.d_num_acc_out, cs0, dev0.d_full_perm);
         }
         if (!st) return st;
         st = cuda_memcpy_async(h_stage_i32 + 16, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
@@ -7807,11 +8018,15 @@ struct ModelRunner::Impl {
       TensorView d_topk_w = TensorView::make_contiguous(
           dev.dec.d_topk_w.data, {B, model_cfg.num_experts_per_tok}, DType::FP32,
           MemorySpace::Device, dev_id);
-      const int32_t local_vocab = model_cfg.vocab_size / 2;
+      const bool use_shortlist = frspec_active();
+      const int32_t draft_vocab =
+          use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+      const int32_t local_vocab = draft_vocab / 2;
+      const QuantLinearDesc& lm_w = use_shortlist ? dev.lm_head_draft : dev.lm_head;
       TensorView d_local_logits = TensorView::make_contiguous(
           dev.dec.d_local_logits.data, {B, local_vocab}, DType::BF16, MemorySpace::Device, dev_id);
       TensorView d_logits = TensorView::make_contiguous(
-          dev.dec.d_logits.data, {B, model_cfg.vocab_size}, DType::BF16, MemorySpace::Device,
+          dev.dec.d_logits.data, {B, draft_vocab}, DType::BF16, MemorySpace::Device,
           dev_id);
 
       Status s = kernels::ops::mtp_input_fuse_bf16(
@@ -7861,11 +8076,11 @@ struct ModelRunner::Impl {
         if (!s) return s;
       }
 
-      s = kernels::ops::quant_linear_bf16(d_x, dev.lm_head, d_local_logits, false, ws, ws_bytes,
+      s = kernels::ops::quant_linear_bf16(d_x, lm_w, d_local_logits, false, ws, ws_bytes,
                                           cs);
       if (!s) return s;
       const size_t local_row_bytes = static_cast<size_t>(local_vocab) * sizeof(uint16_t);
-      const size_t full_row_bytes = static_cast<size_t>(model_cfg.vocab_size) * sizeof(uint16_t);
+      const size_t full_row_bytes = static_cast<size_t>(draft_vocab) * sizeof(uint16_t);
       for (int32_t b = 0; b < B; ++b) {
         const uint8_t* src_row = static_cast<const uint8_t*>(d_local_logits.data) +
                                  static_cast<size_t>(b) * local_row_bytes;
@@ -7900,8 +8115,10 @@ struct ModelRunner::Impl {
                                cs);
         if (!s) return s;
 
+        const int32_t draft_vocab =
+            frspec_active() ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
         TensorView d_logits = TensorView::make_contiguous(
-            dev.dec.d_logits.data, {B, model_cfg.vocab_size}, DType::BF16, MemorySpace::Device,
+            dev.dec.d_logits.data, {B, draft_vocab}, DType::BF16, MemorySpace::Device,
             dev_id);
 
         for (uint32_t step = 0; step < k_batch; ++step) {
@@ -7943,7 +8160,7 @@ struct ModelRunner::Impl {
                 d_logits.slice_dim0(b, 1), &buf.d_bmtp_ctrl->samp[ctrl_idx],
                 &buf.d_bmtp_ctrl->tok_seq[(step + 1) * static_cast<uint32_t>(B) +
                                           static_cast<uint32_t>(b)],
-                dist_ids, dist_probs, dist_len, cs);
+                dist_ids, dist_probs, dist_len, cs, dev.d_draft_perm);
             if (!s) return s;
           }
         }
@@ -8038,8 +8255,11 @@ struct ModelRunner::Impl {
         if (!s) return s;
 
         if (g == 0) {
+          const bool use_shortlist = frspec_active();
+          const int32_t draft_vocab =
+              use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
           TensorView d_logits = TensorView::make_contiguous(
-              dev.dec.d_logits.data, {B, model_cfg.vocab_size}, DType::BF16, MemorySpace::Device,
+              dev.dec.d_logits.data, {B, draft_vocab}, DType::BF16, MemorySpace::Device,
               dev_id);
           bool pen_stage_busy = false;
           for (int32_t b = 0; b < B; ++b) {
@@ -8049,7 +8269,7 @@ struct ModelRunner::Impl {
                 s = dev.compute_stream.synchronize();
                 if (!s) return s;
               }
-              s = apply_slot_penalties(sl, d_logits.slice_dim0(b, 1), cs);
+              s = apply_slot_penalties(sl, d_logits.slice_dim0(b, 1), cs, use_shortlist);
               if (!s) return s;
               pen_stage_busy = true;
             }
@@ -8065,7 +8285,7 @@ struct ModelRunner::Impl {
                                           static_cast<uint32_t>(b)],
                 buf.d_draft_dist_ids + dist_slot * kernels::ops::kMaxSamplingDistK,
                 buf.d_draft_dist_probs + dist_slot * kernels::ops::kMaxSamplingDistK,
-                buf.d_draft_dist_lens + dist_slot, cs);
+                buf.d_draft_dist_lens + dist_slot, cs, dev.d_draft_perm);
             if (!s) return s;
           }
           s = cuda_memcpy_async(h_stage_i32,
@@ -9355,9 +9575,11 @@ struct ModelRunner::Impl {
               logits_b, d_draft_b,
               buf0.d_draft_dist_ids + dist_base * kernels::ops::kMaxSamplingDistK,
               buf0.d_draft_dist_probs + dist_base * kernels::ops::kMaxSamplingDistK,
-              buf0.d_draft_dist_lens + dist_base, sp, d_acc_b, d_num_acc_b, cs0);
+              buf0.d_draft_dist_lens + dist_base, sp, d_acc_b, d_num_acc_b, cs0,
+              dev0.d_full_perm);
         } else {
-          st = kernels::ops::mtp_verify_tokens(logits_b, d_draft_b, sp, d_acc_b, d_num_acc_b, cs0);
+          st = kernels::ops::mtp_verify_tokens(logits_b, d_draft_b, sp, d_acc_b, d_num_acc_b, cs0,
+                                               dev0.d_full_perm);
         }
         if (!st) return st;
       }
@@ -9661,7 +9883,8 @@ struct ModelRunner::Impl {
     if (greedy_shards) {
       const auto* results = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
       for (int b = 0; b < B; ++b) {
-        h_toks[b] = kernels::ops::merge_greedy_shards(results + b, model_cfg.vocab_size / 2, B);
+        h_toks[b] = kernels::ops::merge_greedy_shards(results + b, model_cfg.vocab_size / 2, B,
+                                                      frspec_active());
       }
     } else {
       // Mixed batches preserve row-specific penalties and RNG on rank 0.
@@ -9689,7 +9912,8 @@ struct ModelRunner::Impl {
       if (all_greedy) {
         kernels::ops::SamplingParams greedy;
         greedy.temperature = 0.0f;
-        st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(0, B), greedy, d_tok_b, cs0);
+        st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(0, B), greedy, d_tok_b, cs0,
+                                         dev0.d_full_perm);
         if (!st) return st;
       } else {
         for (int32_t b = 0; b < B; ++b) {
@@ -9700,7 +9924,8 @@ struct ModelRunner::Impl {
                       static_cast<uint64_t>(sl.generated_count) * 0x9e3779b97f4a7c15ULL;
           }
           TensorView out_tok_b = dev0.dec.d_tok_out.slice_dim0(b, 1);
-          st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0);
+          st = kernels::ops::sample_tokens(dev0.dec.d_logits.slice_dim0(b, 1), sp, out_tok_b, cs0,
+                                           dev0.d_full_perm);
           if (!st) return st;
         }
       }
@@ -10254,6 +10479,30 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     impl_->block_allocator.init(impl_->max_slots, impl_->max_blocks_per_slot);
   }
 
+  if (impl_->rt_cfg.draft_vocab_size == 0) {
+    if (const char* dv = std::getenv("AIT_DRAFT_VOCAB_SIZE"); dv && dv[0] != '\0') {
+      char* end = nullptr;
+      unsigned long parsed = std::strtoul(dv, &end, 10);
+      if (end && *end == '\0') {
+        impl_->rt_cfg.draft_vocab_size = static_cast<uint32_t>(parsed);
+      }
+    }
+  }
+  if (impl_->rt_cfg.draft_vocab_size > 0) {
+    const int32_t V = impl_->model_cfg.vocab_size;
+    const int32_t dv = static_cast<int32_t>(impl_->rt_cfg.draft_vocab_size);
+    if (dv >= V || (dv % 128) != 0) {
+      impl_->log_diag("ait-warn",
+                      "ignoring invalid draft_vocab_size=" + std::to_string(dv) +
+                          " (require multiple of 128 in (0, " + std::to_string(V) + "))",
+                      true);
+      impl_->rt_cfg.draft_vocab_size = 0;
+    } else {
+      st = build_frspec_vocab_tables(V, dv, rt_cfg.pack_dir, impl_->frspec_vocab);
+      if (!st) return st;
+    }
+  }
+
   const auto est = estimate_vram_budget(impl_->model_cfg, impl_->rt_cfg);
   if (impl_->rt_cfg.kv_mode == KvMode::Fp8Vram &&
       est.total_per_gpu_gib > VramBudgetEstimate::kTargetSafeCapGiB) {
@@ -10417,8 +10666,13 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
     if (!s) return s;
     s = impl_->allocate_decode_scratch(g);
     if (!s) return s;
+    s = impl_->allocate_and_upload_frspec_tables(g);
+    if (!s) return s;
     return impl_->allocate_prefix_image(g);
   });
+  if (!st) return st;
+
+  st = impl_->apply_frspec_lm_head_permutation();
   if (!st) return st;
 
   if (impl_->rt_cfg.kv_mode == KvMode::Fp8Tiered || impl_->rt_cfg.kv_mode == KvMode::Bf16Tiered) {
@@ -10452,6 +10706,8 @@ void ModelRunner::shutdown() {
     auto& dev = impl_->gpus[static_cast<size_t>(g)];
     dev.worker.stop();
     impl_->release_states_and_kv(g);
+    free_device_bytes(dev.device_id, dev.d_lm_perm_buf);
+    dev.lm_perm_bytes = 0;
     free_device_bytes(dev.device_id, dev.dense_buf);
     free_device_bytes(dev.device_id, dev.moe_buf);
     dev.arena.release();
@@ -10633,6 +10889,7 @@ Status ModelRunner::switch_profile(Profile new_profile,
           dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / (1024.0 * 1024.0);
           return Status::ok();
         });
+        if (rb) rb = impl_->apply_frspec_lm_head_permutation();
       }
       if (rb && kv_torn_down) {
         rb = impl_->kv_tier.init(impl_->model_cfg, old_cfg, impl_->pinned_pool);
@@ -10710,6 +10967,8 @@ Status ModelRunner::switch_profile(Profile new_profile,
         dev.vram_bd.dense_mb = static_cast<double>(dev.dense_bytes) / (1024.0 * 1024.0);
         return Status::ok();
       });
+      if (!st) return rollback_to_old(st);
+      st = impl_->apply_frspec_lm_head_permutation();
       if (!st) return rollback_to_old(st);
     }
 

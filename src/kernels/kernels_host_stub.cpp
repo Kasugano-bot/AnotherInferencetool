@@ -104,34 +104,36 @@ Status gather_embed_from_uva_bf16(const int32_t*, const void*, int32_t, int32_t,
   return Status::error("CUDA disabled");
 }
 Status apply_sampling_penalties(TensorView&, const int32_t*, const int32_t*, int32_t,
-                                float, float, float, void*) {
+                                float, float, float, void*, const int32_t*, int32_t) {
   return Status::error("CUDA disabled");
 }
 Status apply_sampling_penalties_device_ctrl(TensorView&, const int32_t*, const int32_t*,
                                             const DevicePenaltyCtrl*, int32_t, void*,
-                                            const int32_t*, int32_t) {
+                                            const int32_t*, int32_t, const int32_t*, int32_t) {
   return Status::error("CUDA disabled");
 }
 Status scatter_h39_bf16(const TensorView&, const int32_t*, TensorView&, void*) {
   return Status::error("CUDA disabled");
 }
-Status greedy_shard_bf16(const TensorView&, const TensorView&, GreedyShard*, void*) {
+Status greedy_shard_bf16(const TensorView&, const TensorView&, GreedyShard*, void*,
+                         const int32_t*) {
   return Status::error("CUDA disabled");
 }
-Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*) {
+Status sample_tokens(const TensorView&, const SamplingParams&, TensorView&, void*,
+                     const int32_t*) {
   return Status::error("CUDA disabled");
 }
 Status sample_token_device_ctrl(const TensorView&, const DeviceSamplingCtrl*, int32_t*,
-                                int32_t*, float*, int32_t*, void*) {
+                                int32_t*, float*, int32_t*, void*, const int32_t*) {
   return Status::error("CUDA disabled");
 }
 Status mtp_verify_tokens(const TensorView&, const TensorView&, const SamplingParams&,
-                         TensorView&, TensorView&, void*) {
+                         TensorView&, TensorView&, void*, const int32_t*) {
   return Status::error("CUDA disabled");
 }
 Status mtp_verify_tokens_rejection(const TensorView&, const TensorView&, const int32_t*,
                                    const float*, const int32_t*, const SamplingParams&,
-                                   TensorView&, TensorView&, void*) {
+                                   TensorView&, TensorView&, void*, const int32_t*) {
   return Status::error("CUDA disabled");
 }
 }  // namespace ops

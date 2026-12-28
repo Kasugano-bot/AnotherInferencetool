@@ -3638,6 +3638,21 @@ __device__ __forceinline__ void push_cand_and_compact(
   __syncthreads();
 }
 
+__device__ __forceinline__ int32_t map_logit_tok(const int32_t* idx_to_tok, int32_t idx) {
+  return (idx_to_tok != nullptr) ? __ldg(&idx_to_tok[idx]) : idx;
+}
+
+__device__ __forceinline__ void update_best_greedy_mapped(
+    float x, int32_t raw_idx, const int32_t* idx_to_tok, float& bv, int32_t& bi) {
+  if (x > bv) {
+    bv = x;
+    bi = map_logit_tok(idx_to_tok, raw_idx);
+  } else if (x == bv) {
+    const int32_t tok = map_logit_tok(idx_to_tok, raw_idx);
+    if (tok < bi) bi = tok;
+  }
+}
+
 // Stage 1: Multi-CTA (G CTAs per row across all 28 SMs) 1-Pass Vectorized Slice Argmax / Top-K!
 // Supports host params OR device-resident DeviceSamplingCtrl (100% CUDA Graph capturable).
 template<bool kShard = false>
@@ -3651,7 +3666,8 @@ __global__ void sample_stage1_kernel(
     const DeviceSamplingCtrl* __restrict__ d_ctrl,
     float* __restrict__ stage1_val,
     int32_t* __restrict__ stage1_idx,
-    GreedyShard* __restrict__ shards = nullptr) {
+    GreedyShard* __restrict__ shards = nullptr,
+    const int32_t* __restrict__ idx_to_tok = nullptr) {
   const int32_t g = blockIdx.x;
   const int32_t b = blockIdx.y;
   const int32_t tid = threadIdx.x;
@@ -3694,27 +3710,23 @@ __global__ void sample_stage1_kernel(
           #pragma unroll
           for (int p = 0; p < 4; ++p) {
             float2 f = __bfloat1622float2(b2[p]);
-            float x0 = sanitize_logit(f.x);
-            float x1 = sanitize_logit(f.y);
-            if (is_better_pair(x0, base_v + 2 * p, bv, bi)) { bv = x0; bi = base_v + 2 * p; }
-            if (is_better_pair(x1, base_v + 2 * p + 1, bv, bi)) { bv = x1; bi = base_v + 2 * p + 1; }
+            update_best_greedy_mapped(sanitize_logit(f.x), base_v + 2 * p, idx_to_tok, bv, bi);
+            update_best_greedy_mapped(sanitize_logit(f.y), base_v + 2 * p + 1, idx_to_tok, bv, bi);
           }
         } else {
           const __half2* h2 = reinterpret_cast<const __half2*>(&raw);
           #pragma unroll
           for (int p = 0; p < 4; ++p) {
             float2 f = __half22float2(h2[p]);
-            float x0 = sanitize_logit(f.x);
-            float x1 = sanitize_logit(f.y);
-            if (is_better_pair(x0, base_v + 2 * p, bv, bi)) { bv = x0; bi = base_v + 2 * p; }
-            if (is_better_pair(x1, base_v + 2 * p + 1, bv, bi)) { bv = x1; bi = base_v + 2 * p + 1; }
+            update_best_greedy_mapped(sanitize_logit(f.x), base_v + 2 * p, idx_to_tok, bv, bi);
+            update_best_greedy_mapped(sanitize_logit(f.y), base_v + 2 * p + 1, idx_to_tok, bv, bi);
           }
         }
       }
       if (g == G - 1) {
         for (int32_t v = (total_v8 << 3) + tid; v < vocab_size; v += 256) {
           float x = sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype));
-          if (is_better_pair(x, v, bv, bi)) { bv = x; bi = v; }
+          update_best_greedy_mapped(x, v, idx_to_tok, bv, bi);
         }
       }
     } else if (is_fp32 && aligned16 && vocab_size >= 4) {
@@ -3729,13 +3741,13 @@ __global__ void sample_stage1_kernel(
         float vals[4] = {sanitize_logit(f.x), sanitize_logit(f.y), sanitize_logit(f.z), sanitize_logit(f.w)};
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          if (is_better_pair(vals[r], base_v + r, bv, bi)) { bv = vals[r]; bi = base_v + r; }
+          update_best_greedy_mapped(vals[r], base_v + r, idx_to_tok, bv, bi);
         }
       }
       if (g == G - 1) {
         for (int32_t v = (total_v4 << 2) + tid; v < vocab_size; v += 256) {
           float x = sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype));
-          if (is_better_pair(x, v, bv, bi)) { bv = x; bi = v; }
+          update_best_greedy_mapped(x, v, idx_to_tok, bv, bi);
         }
       }
     } else {
@@ -3744,7 +3756,7 @@ __global__ void sample_stage1_kernel(
       const int32_t ve = min(vs + per, vocab_size);
       for (int32_t v = vs + tid; v < ve; v += 256) {
         float x = sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype));
-        if (is_better_pair(x, v, bv, bi)) { bv = x; bi = v; }
+        update_best_greedy_mapped(x, v, idx_to_tok, bv, bi);
       }
     }
 
@@ -3826,7 +3838,8 @@ __global__ void sample_stage1_kernel(
         }
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          if (is_better_pair(vals[r], base_v + r, thresh_val, thresh_idx)) {
+          if (vals[r] > thresh_val ||
+              (vals[r] == thresh_val && map_logit_tok(idx_to_tok, base_v + r) < thresh_idx)) {
             pass_bits |= (1u << r);
           }
         }
@@ -3834,9 +3847,10 @@ __global__ void sample_stage1_kernel(
       if (__syncthreads_or(pass_bits != 0u)) {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-          bool p = (((pass_bits >> r) & 1u) != 0u) &&
-                   is_better_pair(vals[r], base_v + r, thresh_val, thresh_idx);
-          push_cand_and_compact(p, vals[r], base_v + r, eff_k, s_val, s_idx,
+          bool p = (((pass_bits >> r) & 1u) != 0u);
+          int32_t tok = p ? map_logit_tok(idx_to_tok, base_v + r) : 0x7fffffff;
+          p = p && is_better_pair(vals[r], tok, thresh_val, thresh_idx);
+          push_cand_and_compact(p, vals[r], tok, eff_k, s_val, s_idx,
                                 s_cand_cnt, thresh_val, thresh_idx);
         }
       }
@@ -3845,8 +3859,9 @@ __global__ void sample_stage1_kernel(
       const int32_t tv = (total_v8 << 3) + tid;
       float tx = (tv < vocab_size) ? sanitize_logit(load_logit_f32(logits, row_off + tv, logit_dtype))
                                    : -INFINITY;
-      bool tp = (tv < vocab_size) && is_better_pair(tx, tv, thresh_val, thresh_idx);
-      push_cand_and_compact(tp, tx, tv, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
+      int32_t tok = (tv < vocab_size) ? map_logit_tok(idx_to_tok, tv) : 0x7fffffff;
+      bool tp = (tv < vocab_size) && is_better_pair(tx, tok, thresh_val, thresh_idx);
+      push_cand_and_compact(tp, tx, tok, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
     }
   } else if (is_fp32 && aligned16 && vocab_size >= 4) {
     const int32_t total_v4 = vocab_size >> 2;
@@ -3868,7 +3883,8 @@ __global__ void sample_stage1_kernel(
         vals[3] = sanitize_logit(f.w);
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          if (is_better_pair(vals[r], base_v + r, thresh_val, thresh_idx)) {
+          if (vals[r] > thresh_val ||
+              (vals[r] == thresh_val && map_logit_tok(idx_to_tok, base_v + r) < thresh_idx)) {
             pass_bits |= (1u << r);
           }
         }
@@ -3876,9 +3892,10 @@ __global__ void sample_stage1_kernel(
       if (__syncthreads_or(pass_bits != 0u)) {
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-          bool p = (((pass_bits >> r) & 1u) != 0u) &&
-                   is_better_pair(vals[r], base_v + r, thresh_val, thresh_idx);
-          push_cand_and_compact(p, vals[r], base_v + r, eff_k, s_val, s_idx,
+          bool p = (((pass_bits >> r) & 1u) != 0u);
+          int32_t tok = p ? map_logit_tok(idx_to_tok, base_v + r) : 0x7fffffff;
+          p = p && is_better_pair(vals[r], tok, thresh_val, thresh_idx);
+          push_cand_and_compact(p, vals[r], tok, eff_k, s_val, s_idx,
                                 s_cand_cnt, thresh_val, thresh_idx);
         }
       }
@@ -3887,8 +3904,9 @@ __global__ void sample_stage1_kernel(
       const int32_t tv = (total_v4 << 2) + tid;
       float tx = (tv < vocab_size) ? sanitize_logit(load_logit_f32(logits, row_off + tv, logit_dtype))
                                    : -INFINITY;
-      bool tp = (tv < vocab_size) && is_better_pair(tx, tv, thresh_val, thresh_idx);
-      push_cand_and_compact(tp, tx, tv, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
+      int32_t tok = (tv < vocab_size) ? map_logit_tok(idx_to_tok, tv) : 0x7fffffff;
+      bool tp = (tv < vocab_size) && is_better_pair(tx, tok, thresh_val, thresh_idx);
+      push_cand_and_compact(tp, tx, tok, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
     }
   } else {
     const int32_t per = (vocab_size + G - 1) / G;
@@ -3898,9 +3916,10 @@ __global__ void sample_stage1_kernel(
       const int32_t v = tile + tid;
       float x = (v < ve) ? sanitize_logit(load_logit_f32(logits, row_off + v, logit_dtype))
                          : -INFINITY;
-      bool p = (v < ve) && is_better_pair(x, v, thresh_val, thresh_idx);
+      int32_t tok = (v < ve) ? map_logit_tok(idx_to_tok, v) : 0x7fffffff;
+      bool p = (v < ve) && is_better_pair(x, tok, thresh_val, thresh_idx);
       if (__syncthreads_or(p)) {
-        push_cand_and_compact(p, x, v, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
+        push_cand_and_compact(p, x, tok, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
       }
     }
   }
@@ -3931,12 +3950,14 @@ __global__ void sample_stage2_kernel(
     int32_t* __restrict__ out_token_ids,    // optional [batch]
     int32_t* __restrict__ out_dist_ids,     // optional [batch, kTopkMaxK]
     float* __restrict__ out_dist_probs,     // optional [batch, kTopkMaxK]
-    int32_t* __restrict__ out_dist_lens) {  // optional [batch]
+    int32_t* __restrict__ out_dist_lens,    // optional [batch]
+    int32_t id_limit = 0) {
   const int32_t b = blockIdx.x;
   const int32_t tid = threadIdx.x;
   const int32_t lane = tid & 31;
   const int32_t wid = tid >> 5;
   constexpr int kWarps = 8;
+  const int32_t eff_id_limit = (id_limit > 0) ? id_limit : vocab_size;
 
   const float temperature = (d_ctrl != nullptr) ? d_ctrl->temperature : host_temperature;
   const float top_p = (d_ctrl != nullptr) ? d_ctrl->top_p : host_top_p;
@@ -3955,7 +3976,7 @@ __global__ void sample_stage2_kernel(
     for (int32_t i = tid; i < G; i += 256) {
       float v = stage1_val[b * G + i];
       int32_t idx = stage1_idx[b * G + i];
-      if (idx >= 0 && idx < vocab_size && is_better_pair(v, idx, bv, bi)) {
+      if (idx >= 0 && idx < eff_id_limit && is_better_pair(v, idx, bv, bi)) {
         bv = v;
         bi = idx;
       }
@@ -3978,7 +3999,7 @@ __global__ void sample_stage2_kernel(
         if (is_better_pair(ov, oi, wv, wi)) { wv = ov; wi = oi; }
       }
       if (lane == 0) {
-        if (out_token_ids != nullptr) out_token_ids[b] = (wi < vocab_size) ? wi : 0;
+        if (out_token_ids != nullptr) out_token_ids[b] = (wi < eff_id_limit) ? wi : 0;
         if (out_dist_lens != nullptr) out_dist_lens[b] = 0;
       }
     }
@@ -4012,7 +4033,7 @@ __global__ void sample_stage2_kernel(
     if (pos < total_cands) {
       v = stage1_val[in_base + pos];
       idx = stage1_idx[in_base + pos];
-      p = (idx >= 0 && idx < vocab_size) && is_better_pair(v, idx, thresh_val, thresh_idx);
+      p = (idx >= 0 && idx < eff_id_limit) && is_better_pair(v, idx, thresh_val, thresh_idx);
     }
     if (__syncthreads_or(p)) {
       push_cand_and_compact(p, v, idx, eff_k, s_val, s_idx, s_cand_cnt, thresh_val, thresh_idx);
@@ -4026,7 +4047,7 @@ __global__ void sample_stage2_kernel(
     const float inv_temp = 1.0f / temperature;
     int32_t valid_k = 0;
     for (int32_t k = 0; k < eff_k; ++k) {
-      if (s_idx[k] >= 0 && s_idx[k] < vocab_size) valid_k = k + 1;
+      if (s_idx[k] >= 0 && s_idx[k] < eff_id_limit) valid_k = k + 1;
       else break;
     }
     if (valid_k <= 0) {
@@ -4146,7 +4167,8 @@ __global__ void sample_fullvocab_stage2_kernel(
     int32_t seed_row_offset,
     const float* __restrict__ blk_max,
     const float* __restrict__ blk_sum,
-    int32_t* __restrict__ out_token_ids) {
+    int32_t* __restrict__ out_token_ids,
+    const int32_t* __restrict__ idx_to_tok = nullptr) {
   const int32_t b = blockIdx.x;
   if (threadIdx.x != 0) return;
 
@@ -4189,7 +4211,7 @@ __global__ void sample_fullvocab_stage2_kernel(
     cdf += p;
     if (cdf >= rem) break;
   }
-  out_token_ids[b] = chosen;
+  out_token_ids[b] = map_logit_tok(idx_to_tok, chosen);
 }
 
 // Both the host-staged verifier and the GPU draft path round each changed
@@ -4221,15 +4243,20 @@ __global__ void apply_sampling_penalties_kernel(
     int32_t num_unique,
     float rep_pen,
     float freq_pen,
-    float pres_pen) {
+    float pres_pen,
+    const int32_t* __restrict__ tok_to_idx,
+    int32_t tok_map_size) {
   const int32_t b = blockIdx.y;
   const int32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
   if (idx >= num_unique) return;
-  const int32_t tid = seen_ids[idx];
-  if (tid < 0 || tid >= vocab_size) return;
+  const int32_t raw_tid = seen_ids[idx];
+  const int32_t col = (tok_to_idx != nullptr)
+                          ? ((raw_tid >= 0 && raw_tid < tok_map_size) ? tok_to_idx[raw_tid] : -1)
+                          : raw_tid;
+  if (col < 0 || col >= vocab_size) return;
   const int32_t cnt = seen_counts[idx];
   if (cnt <= 0) return;
-  const int64_t pos = static_cast<int64_t>(b) * vocab_size + tid;
+  const int64_t pos = static_cast<int64_t>(b) * vocab_size + col;
   apply_one_logit_penalty(logits, logit_dtype, pos, cnt, rep_pen, freq_pen, pres_pen);
 }
 
@@ -4242,7 +4269,9 @@ __global__ void apply_sampling_penalties_device_ctrl_kernel(
     const int32_t* __restrict__ seen_counts,
     const DevicePenaltyCtrl* __restrict__ d_ctrl,
     const int32_t* __restrict__ prior_drafts,
-    int32_t num_prior_drafts) {
+    int32_t num_prior_drafts,
+    const int32_t* __restrict__ tok_to_idx,
+    int32_t tok_map_size) {
   const int32_t num_unique = d_ctrl->num_unique;
   if (num_unique <= 0 && num_prior_drafts == 0) return;
   const float rep_pen = d_ctrl->repetition_penalty;
@@ -4256,31 +4285,37 @@ __global__ void apply_sampling_penalties_device_ctrl_kernel(
   if (draft >= 0) {
     // One CTA per prior draft. Only the first occurrence of a new token owns
     // its logit. The immutable base list owns all previously seen tokens.
-    const int32_t tid = prior_drafts[draft];
-    if (tid < 0 || tid >= vocab_size) return;
+    const int32_t raw_tid = prior_drafts[draft];
+    const int32_t col = (tok_to_idx != nullptr)
+                            ? ((raw_tid >= 0 && raw_tid < tok_map_size) ? tok_to_idx[raw_tid] : -1)
+                            : raw_tid;
+    if (col < 0 || col >= vocab_size) return;
     for (int32_t i = 0; i < draft; ++i) {
-      if (prior_drafts[i] == tid) return;
+      if (prior_drafts[i] == raw_tid) return;
     }
     int found = 0;
     for (int32_t i = threadIdx.x; i < num_unique; i += blockDim.x) {
-      found |= (seen_ids[i] == tid);
+      found |= (seen_ids[i] == raw_tid);
     }
     if (__syncthreads_or(found) || threadIdx.x != 0) return;
     int32_t cnt = 1;
-    for (int32_t i = draft + 1; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == tid);
-    apply_one_logit_penalty(logits, logit_dtype, row + tid, cnt, rep_pen, freq_pen, pres_pen);
+    for (int32_t i = draft + 1; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == raw_tid);
+    apply_one_logit_penalty(logits, logit_dtype, row + col, cnt, rep_pen, freq_pen, pres_pen);
     return;
   }
 
   const int32_t stride = base_blocks * blockDim.x;
   const int32_t num_generated = num_unique - d_ctrl->num_prompt_only;
   for (int32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < num_unique; idx += stride) {
-    const int32_t tid = seen_ids[idx];
-    if (tid < 0 || tid >= vocab_size) continue;
+    const int32_t raw_tid = seen_ids[idx];
+    const int32_t col = (tok_to_idx != nullptr)
+                            ? ((raw_tid >= 0 && raw_tid < tok_map_size) ? tok_to_idx[raw_tid] : -1)
+                            : raw_tid;
+    if (col < 0 || col >= vocab_size) continue;
     int32_t cnt = idx < num_generated ? seen_counts[idx] : 0;
-    for (int32_t i = 0; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == tid);
+    for (int32_t i = 0; i < num_prior_drafts; ++i) cnt += (prior_drafts[i] == raw_tid);
     if (idx < num_generated && cnt <= 0) continue;
-    apply_one_logit_penalty(logits, logit_dtype, row + tid, cnt, rep_pen,
+    apply_one_logit_penalty(logits, logit_dtype, row + col, cnt, rep_pen,
                             cnt > 0 ? freq_pen : 0.0f, cnt > 0 ? pres_pen : 0.0f);
   }
 }
@@ -5823,7 +5858,8 @@ Status scatter_h39_bf16(const TensorView& rows, const int32_t* slot_ids,
 }
 
 Status greedy_shard_bf16(const TensorView& logits, const TensorView& scratch,
-                         GreedyShard* pinned_result, void* cuda_stream) {
+                         GreedyShard* pinned_result, void* cuda_stream,
+                         const int32_t* d_idx_to_tok) {
   if (logits.empty() || logits.dtype != DType::BF16 || tensor_rows(logits) < 1 ||
       tensor_rows(logits) > 65535 || !logits.is_contiguous() || scratch.empty() ||
       !scratch.is_contiguous() || scratch.nbytes() < tensor_rows(logits) * sizeof(GreedyShard) ||
@@ -5836,7 +5872,7 @@ Status greedy_shard_bf16(const TensorView& logits, const TensorView& scratch,
   const int rows = static_cast<int>(tensor_rows(logits));
   sample_stage1_kernel<true><<<dim3(G, rows), 256, 0, stream>>>(
       logits.data, DType::BF16, static_cast<int>(tensor_last_dim(logits)), G, 0.f, 1, nullptr,
-      nullptr, nullptr, d);
+      nullptr, nullptr, d, d_idx_to_tok);
   auto st = cuda_status(cudaGetLastError(), "greedy shard reduction");
   if (!st) return st;
   return cuda_status(cudaMemcpyAsync(pinned_result, d, rows * sizeof(GreedyShard),
@@ -5846,7 +5882,8 @@ Status greedy_shard_bf16(const TensorView& logits, const TensorView& scratch,
 Status sample_tokens(const TensorView& logits,
                      const SamplingParams& params,
                      TensorView& out_token_ids,
-                     void* cuda_stream) {
+                     void* cuda_stream,
+                     const int32_t* d_idx_to_tok) {
   if (logits.empty() || out_token_ids.empty()) {
     return Status::error("ops::sample_tokens: empty tensor");
   }
@@ -5857,6 +5894,7 @@ Status sample_tokens(const TensorView& logits,
   cudaStream_t stream = as_stream(cuda_stream);
   const size_t elem_bytes = (logits.dtype == DType::FP32) ? 4ULL : 2ULL;
   const bool full_vocab = uses_full_vocab(params);
+  const int32_t id_limit = (d_idx_to_tok != nullptr) ? 0x7fffffff : vocab;
 
   float* d_s1_val = nullptr;
   int32_t* d_s1_idx = nullptr;
@@ -5884,18 +5922,19 @@ Status sample_tokens(const TensorView& logits,
       auto st = cuda_status(cudaGetLastError(), "sample_fullvocab_stage1_kernel");
       if (!st) return st;
       sample_fullvocab_stage2_kernel<<<cur_b, 256, 0, stream>>>(
-          row_ptr, logits.dtype, vocab, G, inv_temp, params.seed, b0, d_fmax, d_fsum, out_ptr);
+          row_ptr, logits.dtype, vocab, G, inv_temp, params.seed, b0, d_fmax, d_fsum, out_ptr,
+          d_idx_to_tok);
       st = cuda_status(cudaGetLastError(), "sample_fullvocab_stage2_kernel");
       if (!st) return st;
     } else {
       sample_stage1_kernel<<<dim3(G, cur_b), 256, 0, stream>>>(
           row_ptr, logits.dtype, vocab, G, params.temperature, params.top_k, nullptr,
-          d_s1_val, d_s1_idx);
+          d_s1_val, d_s1_idx, nullptr, d_idx_to_tok);
       auto st = cuda_status(cudaGetLastError(), "sample_stage1_kernel");
       if (!st) return st;
       sample_stage2_kernel<<<cur_b, 256, 0, stream>>>(
           d_s1_val, d_s1_idx, vocab, G, params.temperature, params.top_p, params.top_k,
-          params.seed, b0, nullptr, out_ptr, nullptr, nullptr, nullptr);
+          params.seed, b0, nullptr, out_ptr, nullptr, nullptr, nullptr, id_limit);
       st = cuda_status(cudaGetLastError(), "sample_stage2_kernel");
       if (!st) return st;
     }
@@ -5909,13 +5948,15 @@ Status sample_token_device_ctrl(const TensorView& logits_1row,
                                 int32_t* d_out_dist_ids,
                                 float* d_out_dist_probs,
                                 int32_t* d_out_dist_len,
-                                void* cuda_stream) {
+                                void* cuda_stream,
+                                const int32_t* d_idx_to_tok) {
   if (logits_1row.empty() || !d_ctrl || !d_out_token_id) {
     return Status::error("ops::sample_token_device_ctrl: empty argument");
   }
   const int32_t vocab = static_cast<int32_t>(tensor_last_dim(logits_1row));
   if (vocab <= 0) return Status::error("ops::sample_token_device_ctrl: empty vocab");
   const int32_t G = choose_sample_grid_g(1, vocab);
+  const int32_t id_limit = (d_idx_to_tok != nullptr) ? 0x7fffffff : vocab;
   cudaStream_t stream = as_stream(cuda_stream);
 
   float* d_s1_val = nullptr;
@@ -5924,12 +5965,13 @@ Status sample_token_device_ctrl(const TensorView& logits_1row,
   AIT_CUDA_CHECK(cudaGetSymbolAddress(reinterpret_cast<void**>(&d_s1_idx), g_sample_s1_idx));
 
   sample_stage1_kernel<<<dim3(G, 1), 256, 0, stream>>>(
-      logits_1row.data, logits_1row.dtype, vocab, G, 0.0f, 0, d_ctrl, d_s1_val, d_s1_idx);
+      logits_1row.data, logits_1row.dtype, vocab, G, 0.0f, 0, d_ctrl, d_s1_val, d_s1_idx,
+      nullptr, d_idx_to_tok);
   auto st = cuda_status(cudaGetLastError(), "sample_stage1_kernel(ctrl)");
   if (!st) return st;
   sample_stage2_kernel<<<1, 256, 0, stream>>>(
       d_s1_val, d_s1_idx, vocab, G, 0.0f, 1.0f, 0, 0ULL, 0, d_ctrl,
-      d_out_token_id, d_out_dist_ids, d_out_dist_probs, d_out_dist_len);
+      d_out_token_id, d_out_dist_ids, d_out_dist_probs, d_out_dist_len, id_limit);
   return cuda_status(cudaGetLastError(), "sample_stage2_kernel(ctrl)");
 }
 
@@ -5940,7 +5982,9 @@ Status apply_sampling_penalties(TensorView& logits,
                                 float repetition_penalty,
                                 float frequency_penalty,
                                 float presence_penalty,
-                                void* cuda_stream) {
+                                void* cuda_stream,
+                                const int32_t* d_tok_to_idx,
+                                int32_t tok_map_size) {
   if (logits.empty() || !d_seen_ids || !d_seen_counts || num_unique <= 0) {
     return Status::ok();
   }
@@ -5953,7 +5997,7 @@ Status apply_sampling_penalties(TensorView& logits,
   dim3 grid(blocks_x, batch);
   apply_sampling_penalties_kernel<<<grid, 256, 0, as_stream(cuda_stream)>>>(
       logits.data, logits.dtype, vocab, d_seen_ids, d_seen_counts, num_unique,
-      repetition_penalty, frequency_penalty, presence_penalty);
+      repetition_penalty, frequency_penalty, presence_penalty, d_tok_to_idx, tok_map_size);
   return cuda_status(cudaGetLastError(), "apply_sampling_penalties_kernel");
 }
 
@@ -5964,7 +6008,9 @@ Status apply_sampling_penalties_device_ctrl(TensorView& logits,
                                             int32_t max_unique,
                                             void* cuda_stream,
                                             const int32_t* d_prior_drafts,
-                                            int32_t num_prior_drafts) {
+                                            int32_t num_prior_drafts,
+                                            const int32_t* d_tok_to_idx,
+                                            int32_t tok_map_size) {
   if (num_prior_drafts < 0 || num_prior_drafts >= kMaxMtpVerifyRows ||
       (num_prior_drafts > 0 && !d_prior_drafts)) {
     return Status::error("ops::apply_sampling_penalties_device_ctrl: invalid draft prefix");
@@ -5978,7 +6024,7 @@ Status apply_sampling_penalties_device_ctrl(TensorView& logits,
   dim3 grid(blocks_x + num_prior_drafts, batch);
   apply_sampling_penalties_device_ctrl_kernel<<<grid, 256, 0, as_stream(cuda_stream)>>>(
       logits.data, logits.dtype, vocab, d_seen_ids, d_seen_counts, d_ctrl,
-      d_prior_drafts, num_prior_drafts);
+      d_prior_drafts, num_prior_drafts, d_tok_to_idx, tok_map_size);
   return cuda_status(cudaGetLastError(), "apply_sampling_penalties_device_ctrl_kernel");
 }
 
@@ -5987,7 +6033,8 @@ Status mtp_verify_tokens(const TensorView& target_logits,
                          const SamplingParams& params,
                          TensorView& accepted_tokens,
                          TensorView& num_accepted_out,
-                         void* cuda_stream) {
+                         void* cuda_stream,
+                         const int32_t* d_idx_to_tok) {
   if (target_logits.empty() || draft_tokens.empty() ||
       accepted_tokens.empty() || num_accepted_out.empty()) {
     return Status::error("ops::mtp_verify_tokens: empty tensor");
@@ -5998,7 +6045,8 @@ Status mtp_verify_tokens(const TensorView& target_logits,
     return Status::error("ops::mtp_verify_tokens: need K+1 target rows and output tokens");
   }
   // A caller may pass a larger workspace. Only K+1 rows belong to this slot.
-  auto st = sample_tokens(target_logits.slice_dim0(0, K + 1), params, accepted_tokens, cuda_stream);
+  auto st = sample_tokens(target_logits.slice_dim0(0, K + 1), params, accepted_tokens, cuda_stream,
+                          d_idx_to_tok);
   if (!st) return st;
   mtp_accept_compare_kernel<<<1, 1, 0, as_stream(cuda_stream)>>>(
       accepted_tokens.as<int32_t>(),
@@ -6016,7 +6064,8 @@ Status mtp_verify_tokens_rejection(const TensorView& target_logits,
                                    const SamplingParams& params,
                                    TensorView& accepted_tokens,
                                    TensorView& num_accepted_out,
-                                   void* cuda_stream) {
+                                   void* cuda_stream,
+                                   const int32_t* d_idx_to_tok) {
   if (target_logits.empty() || draft_tokens.empty() ||
       accepted_tokens.empty() || num_accepted_out.empty()) {
     return Status::error("ops::mtp_verify_tokens_rejection: empty tensor");
@@ -6034,7 +6083,7 @@ Status mtp_verify_tokens_rejection(const TensorView& target_logits,
   if (params.temperature <= 1e-6f || params.top_k == 1 || uses_full_vocab(params) ||
       !d_draft_dist_ids || !d_draft_dist_probs || !d_draft_dist_lens) {
     return mtp_verify_tokens(target_logits, draft_tokens, params, accepted_tokens,
-                             num_accepted_out, cuda_stream);
+                             num_accepted_out, cuda_stream, d_idx_to_tok);
   }
 
   cudaStream_t stream = as_stream(cuda_stream);
@@ -6051,15 +6100,16 @@ Status mtp_verify_tokens_rejection(const TensorView& target_logits,
 
   const int32_t n_rows = K + 1;
   const int32_t G = choose_sample_grid_g(n_rows, vocab);
+  const int32_t id_limit = (d_idx_to_tok != nullptr) ? 0x7fffffff : vocab;
   sample_stage1_kernel<<<dim3(G, n_rows), 256, 0, stream>>>(
       target_logits.data, target_logits.dtype, vocab, G,
-      params.temperature, params.top_k, nullptr, d_s1_val, d_s1_idx);
+      params.temperature, params.top_k, nullptr, d_s1_val, d_s1_idx, nullptr, d_idx_to_tok);
   auto st = cuda_status(cudaGetLastError(), "sample_stage1_kernel(mtp_verify)");
   if (!st) return st;
 
   sample_stage2_kernel<<<n_rows, 256, 0, stream>>>(
       d_s1_val, d_s1_idx, vocab, G, params.temperature, params.top_p, params.top_k,
-      params.seed, 0, nullptr, nullptr, d_tgt_ids, d_tgt_probs, d_tgt_lens);
+      params.seed, 0, nullptr, nullptr, d_tgt_ids, d_tgt_probs, d_tgt_lens, id_limit);
   st = cuda_status(cudaGetLastError(), "sample_stage2_kernel(mtp_verify)");
   if (!st) return st;
 
