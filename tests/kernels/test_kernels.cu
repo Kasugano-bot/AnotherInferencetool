@@ -1667,6 +1667,294 @@ void test_qsa_sparse_attn() {
     check_selection(selected2, 1, 8194);
     std::printf("  [PARITY] QSA Top-K cross-tile ties and causal order PASS\n");
   }
+
+  // 5d. INT8 TC Indexer Top-512 Recall & 100% Needle Preservation vs Exact FP32 Reference
+  {
+    constexpr int32_t kNumBlks = 4096;
+    constexpr int32_t kNumQ = 64;
+    constexpr int32_t kHidx = 4;
+    constexpr int32_t kDidx = 128;
+    constexpr int32_t kTopK = 512;
+    const int32_t needles[8] = {7, 255, 513, 1024, 1777, 2500, 3333, 3999};
+
+    auto fp8_to_f32_host = [](uint8_t b) -> float {
+      const float sign = (b & 0x80u) ? -1.0f : 1.0f;
+      const int exp = (b >> 3) & 0xFu;
+      const int mant = b & 0x7u;
+      if (exp == 0) return sign * (static_cast<float>(mant) / 8.0f) * std::ldexp(1.0f, -6);
+      if (exp == 15 && mant == 7) return 0.0f;
+      return sign * (1.0f + static_cast<float>(mant) / 8.0f) * std::ldexp(1.0f, exp - 7);
+    };
+
+    std::mt19937 rng(20261228);
+    std::normal_distribution<float> dist_n(0.0f, 1.0f);
+    std::uniform_real_distribution<float> dist_sc(0.5f, 1.5f);
+
+    // Encode realistic RMSNorm-like Gaussian vectors to FP8-E4M3 + per-block scale (matching Qwen4!)
+    auto f32_to_fp8_e4m3_host = [](float x) -> uint8_t {
+      uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+      float ax = std::fabs(x);
+      if (ax >= 448.0f) return static_cast<uint8_t>(sign | 0x7Eu);
+      if (ax < std::ldexp(1.0f, -9)) return sign;
+      int best_e = 0, best_m = 0;
+      float best_err = 1e30f;
+      for (int e = 0; e < 16; ++e) {
+        for (int m = 0; m < 8; ++m) {
+          if (e == 15 && m == 7) continue;
+          float v = (e == 0) ? (static_cast<float>(m) / 8.0f) * std::ldexp(1.0f, -6)
+                             : (1.0f + static_cast<float>(m) / 8.0f) * std::ldexp(1.0f, e - 7);
+          float err = std::fabs(v - ax);
+          if (err < best_err) { best_err = err; best_e = e; best_m = m; }
+        }
+      }
+      return static_cast<uint8_t>(sign | (best_e << 3) | best_m);
+    };
+
+    std::vector<uint8_t> h_k_fp8(static_cast<size_t>(kNumBlks) * kDidx);
+    std::vector<uint16_t> h_k_sc(kNumBlks);
+    std::vector<float> h_k_f32(static_cast<size_t>(kNumBlks) * kDidx);
+    // Low-rank topic subspace (8 semantic clusters, matching real LLM key structure) + Gaussian noise
+    std::vector<float> cluster_proto(8 * kDidx);
+    for (float& v : cluster_proto) v = dist_n(rng);
+    for (int32_t b = 0; b < kNumBlks; ++b) {
+      bool is_needle = false;
+      for (int32_t nb : needles) if (nb == b) is_needle = true;
+      const int32_t cid = b & 7;  // 1/8 of blocks (~512!) share each semantic cluster
+      std::vector<float> raw(kDidx);
+      float amax = 1e-6f;
+      const float gain = dist_sc(rng);
+      for (int32_t d = 0; d < kDidx; ++d) {
+        raw[d] = is_needle
+                     ? (2.5f + 0.1f * dist_n(rng))
+                     : ((0.55f * cluster_proto[cid * kDidx + d] + 0.85f * dist_n(rng)) * gain);
+        amax = std::max(amax, std::fabs(raw[d]));
+      }
+      const float sc = f16_bits_to_f32(f32_to_f16_bits(amax / 448.0f));
+      h_k_sc[b] = f32_to_f16_bits(sc);
+      const float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
+      for (int32_t d = 0; d < kDidx; ++d) {
+        uint8_t byte = f32_to_fp8_e4m3_host(raw[d] * inv_sc);
+        h_k_fp8[static_cast<size_t>(b) * kDidx + d] = byte;
+        h_k_f32[static_cast<size_t>(b) * kDidx + d] = fp8_to_f32_host(byte) * sc;
+      }
+    }
+
+    std::vector<float> h_q_f32(static_cast<size_t>(kNumQ) * kHidx * kDidx);
+    std::vector<uint16_t> h_q_bf16(h_q_f32.size());
+    for (int32_t q = 0; q < kNumQ; ++q) {
+      const int32_t target_cid = q & 7;
+      for (int32_t h = 0; h < kHidx; ++h) {
+        for (int32_t d = 0; d < kDidx; ++d) {
+          float v = 0.65f * cluster_proto[target_cid * kDidx + d] + 0.75f * dist_n(rng) +
+                    ((h == 0) ? 0.45f : 0.0f);
+          uint16_t bf = f32_to_bf16_bits(v);
+          h_q_bf16[(q * kHidx + h) * kDidx + d] = bf;
+          h_q_f32[(q * kHidx + h) * kDidx + d] = bf16_bits_to_f32(bf);
+        }
+      }
+    }
+
+    DevBuf<uint8_t> dk_fp8(h_k_fp8.size());
+    DevBuf<uint16_t> dk_sc(h_k_sc.size());
+    DevBuf<uint16_t> dq(h_q_bf16.size());
+    DevBuf<int32_t> dsel(kNumQ * kTopK);
+    dk_fp8.copy_from(h_k_fp8);
+    dk_sc.copy_from(h_k_sc);
+    dq.copy_from(h_q_bf16);
+
+    kernels::qsa::QsaLayerCacheView cache{};
+    cache.kv_mode = KvMode::Fp8Tiered;
+    cache.indexer_k_fp8 = TensorView::make_contiguous(dk_fp8.ptr, {kNumBlks, 1, kDidx}, DType::FP8_E4M3);
+    cache.indexer_k_scales = TensorView::make_contiguous(dk_sc.ptr, {kNumBlks, 1}, DType::FP16);
+    cache.seq_len = kNumBlks * 4;
+    cache.max_blocks = kNumBlks;
+    cache.block_size = 4;
+    cache.top_k_blocks = kTopK;
+
+    TensorView unused;
+    auto vq_idx = TensorView::make_contiguous(dq.ptr, {kNumQ, kHidx, kDidx}, DType::BF16);
+    auto vsel_idx = TensorView::make_contiguous(dsel.ptr, {kNumQ, kTopK}, DType::INT32);
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(
+        vq_idx, cache, vsel_idx, unused, unused, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+    auto got_sel = dsel.copy_to();
+
+    double total_overlap = 0.0;
+    int32_t needle_hits = 0;
+    int32_t needle_total = 0;
+    for (int32_t q = 0; q < kNumQ; ++q) {
+      const int32_t complete = (cache.seq_len - kNumQ + q + 1) / 4;
+      std::vector<std::pair<float, int32_t>> ref_scores(complete);
+      for (int32_t b = 0; b < complete; ++b) {
+        float sc = 0.0f;
+        const float* kb = &h_k_f32[static_cast<size_t>(b) * kDidx];
+        for (int32_t h = 0; h < kHidx; ++h) {
+          const float* qh = &h_q_f32[(q * kHidx + h) * kDidx];
+          float dot = 0.0f;
+          for (int32_t d = 0; d < kDidx; ++d) dot += qh[d] * kb[d];
+          if (dot > 0.0f) sc += dot * 0.25f;
+        }
+        ref_scores[b] = {sc, b};
+      }
+      std::nth_element(ref_scores.begin(), ref_scores.begin() + kTopK, ref_scores.end(),
+                       [](const auto& a, const auto& b) {
+                         return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+                       });
+      std::vector<uint8_t> in_ref(complete, 0u);
+      for (int32_t i = 0; i < kTopK; ++i) in_ref[ref_scores[i].second] = 1u;
+
+      int32_t ov = 0;
+      std::vector<uint8_t> in_got(complete, 0u);
+      for (int32_t i = 0; i < kTopK; ++i) {
+        const int32_t id = got_sel[q * kTopK + i];
+        if (id >= 0 && id < complete) {
+          in_got[id] = 1u;
+          if (in_ref[id]) ++ov;
+        }
+      }
+      total_overlap += static_cast<double>(ov) / static_cast<double>(kTopK);
+      for (int32_t nb : needles) {
+        if (nb < complete && in_ref[nb]) {
+          ++needle_total;
+          if (in_got[nb]) ++needle_hits;
+        }
+      }
+    }
+    const double mean_recall = total_overlap / static_cast<double>(kNumQ);
+    if (mean_recall < 0.995 || needle_hits != needle_total) {
+      std::fprintf(stderr, "FAIL: INT8 TC Indexer Top-512 recall=%.4f%% needles=%d/%d\n",
+                   mean_recall * 100.0, needle_hits, needle_total);
+      std::exit(1);
+    }
+    std::printf("  [PARITY] %-44s recall=%.2f%% needles=%d/%d PASS\n",
+                "QSA INT8-TC Indexer Top-512 vs FP32 ref", mean_recall * 100.0,
+                needle_hits, needle_total);
+  }
+
+  // 5e. 2Q Mask-Grouped Prefill Sparse FlashAttn Edge-Case Parity (odd num_q=35, partial overlap,
+  //     in_chunk straddling, tail0!=tail1, output gate, both FP8-tiered and FP4-vram!)
+  {
+    constexpr int32_t kNumQ = 35;  // odd -> exercises trailing single-query CTA!
+    constexpr int32_t kStartPos = 2201;  // non-block-aligned -> exercises in_chunk straddle & tail0!=tail1!
+    constexpr int32_t kTotalLen = kStartPos + kNumQ;
+    constexpr int32_t kNumBlks = (kTotalLen + 3) / 4;
+    constexpr int32_t kHq = 8, kHkv = 1, kD = 256, kKsel = 512;
+    const float sm_scale = 1.0f / std::sqrt(static_cast<float>(kD));
+
+    auto h_q_f = rand_vec(kNumQ * kHq * kD, 88101, 0.25f);
+    auto h_g_f = rand_vec(kNumQ * kHq * kD, 88102, 0.40f);
+    auto h_k_all_f = rand_vec(kTotalLen * kHkv * kD, 88103, 0.25f);
+    auto h_v_all_f = rand_vec(kTotalLen * kHkv * kD, 88104, 0.25f);
+    auto h_q_bf = to_bf16_vec(h_q_f);
+    auto h_g_bf = to_bf16_vec(h_g_f);
+    auto h_k_all_bf = to_bf16_vec(h_k_all_f);
+    auto h_v_all_bf = to_bf16_vec(h_v_all_f);
+
+    // Construct per-query selected_blocks with ~65% adjacent overlap (non-empty BOTH, Q0_ONLY, Q1_ONLY!)
+    std::vector<int32_t> h_sel(kNumQ * kKsel);
+    for (int32_t q = 0; q < kNumQ; ++q) {
+      const int32_t comp = (kStartPos + q + 1) / 4;
+      for (int32_t i = 0; i < kKsel; ++i) {
+        // First 330 blocks shared; remaining 182 shifted per query parity to guarantee distinct Q0/Q1 sets
+        int32_t bid = (i < 330) ? i : (330 + ((i - 330 + (q & 1) * 19) % std::max(1, comp - 330)));
+        h_sel[q * kKsel + i] = bid;
+      }
+    }
+
+    DevBuf<uint16_t> dq(h_q_bf.size()), dg(h_g_bf.size());
+    DevBuf<uint16_t> dk_all(h_k_all_bf.size()), dv_all(h_v_all_bf.size());
+    DevBuf<uint16_t> dout(kNumQ * kHq * kD);
+    DevBuf<int32_t> dsel(h_sel.size());
+    dq.copy_from(h_q_bf);
+    dg.copy_from(h_g_bf);
+    dk_all.copy_from(h_k_all_bf);
+    dv_all.copy_from(h_v_all_bf);
+    dsel.copy_from(h_sel);
+
+    // Exact FP32 reference for all 35 queries
+    std::vector<float> ref_out(kNumQ * kHq * kD, 0.0f);
+    for (int32_t q = 0; q < kNumQ; ++q) {
+      const int32_t q_abs = kStartPos + q;
+      const int32_t comp = (q_abs + 1) / 4;
+      const int32_t tail = (q_abs + 1) % 4;
+      std::vector<int32_t> kv_pos;
+      kv_pos.reserve(kKsel * 4 + 4);
+      for (int32_t i = 0; i < kKsel; ++i) {
+        const int32_t b = h_sel[q * kKsel + i];
+        if (b >= 0 && b < comp) {
+          for (int32_t tb = 0; tb < 4; ++tb) kv_pos.push_back(b * 4 + tb);
+        }
+      }
+      for (int32_t tb = 0; tb < tail; ++tb) kv_pos.push_back(comp * 4 + tb);
+      for (int32_t h = 0; h < kHq; ++h) {
+        std::vector<float> sc(kv_pos.size());
+        float mx = -1e30f;
+        for (size_t idx = 0; idx < kv_pos.size(); ++idx) {
+          float dot = 0.0f;
+          const int32_t kp = kv_pos[idx];
+          for (int32_t d = 0; d < kD; ++d) {
+            dot += bf16_bits_to_f32(h_q_bf[(q * kHq + h) * kD + d]) *
+                   bf16_bits_to_f32(h_k_all_bf[kp * kD + d]);
+          }
+          sc[idx] = dot * sm_scale;
+          mx = std::max(mx, sc[idx]);
+        }
+        float sum_e = 0.0f;
+        for (float& s : sc) { s = std::exp(s - mx); sum_e += s; }
+        for (int32_t d = 0; d < kD; ++d) {
+          float acc = 0.0f;
+          for (size_t idx = 0; idx < kv_pos.size(); ++idx) {
+            acc += (sc[idx] / sum_e) * bf16_bits_to_f32(h_v_all_bf[kv_pos[idx] * kD + d]);
+          }
+          const float g = bf16_bits_to_f32(h_g_bf[(q * kHq + h) * kD + d]);
+          ref_out[(q * kHq + h) * kD + d] = acc / (1.0f + std::exp(-g));
+        }
+      }
+    }
+
+    auto vq = TensorView::make_contiguous(dq.ptr, {kNumQ, kHq, kD}, DType::BF16);
+    auto vg = TensorView::make_contiguous(dg.ptr, {kNumQ, kHq, kD}, DType::BF16);
+    auto vk_chunk = TensorView::make_contiguous(dk_all.ptr + kStartPos * kD, {kNumQ, kHkv, kD}, DType::BF16);
+    auto vv_chunk = TensorView::make_contiguous(dv_all.ptr + kStartPos * kD, {kNumQ, kHkv, kD}, DType::BF16);
+    auto vsel = TensorView::make_contiguous(dsel.ptr, {kNumQ, kKsel}, DType::INT32);
+    auto vout = TensorView::make_contiguous(dout.ptr, {kNumQ, kHq, kD}, DType::BF16);
+
+    for (KvMode mode : {KvMode::Fp8Tiered, KvMode::Fp4Vram}) {
+      const bool is_fp4 = (mode == KvMode::Fp4Vram);
+      const int32_t bytes_per_tok = is_fp4 ? (kD / 2) : kD;
+      const int32_t sc_per_tok = is_fp4 ? (kD / 16) : 1;
+      DevBuf<uint8_t> dkp(kNumBlks * 4 * bytes_per_tok), dvp(kNumBlks * 4 * bytes_per_tok);
+      DevBuf<uint16_t> dks(kNumBlks * 4 * sc_per_tok), dvs(kNumBlks * 4 * sc_per_tok);
+      kernels::qsa::QsaLayerCacheView cache{};
+      cache.kv_mode = mode;
+      cache.k_pool = TensorView::make_contiguous(dkp.ptr, {kNumBlks, kHkv, 4, bytes_per_tok},
+                                                 is_fp4 ? DType::UINT8 : DType::FP8_E4M3);
+      cache.v_pool = TensorView::make_contiguous(dvp.ptr, {kNumBlks, kHkv, 4, bytes_per_tok},
+                                                 is_fp4 ? DType::UINT8 : DType::FP8_E4M3);
+      cache.k_scales = TensorView::make_contiguous(dks.ptr, {kNumBlks, kHkv, 4, sc_per_tok}, DType::FP16);
+      cache.v_scales = TensorView::make_contiguous(dvs.ptr, {kNumBlks, kHkv, 4, sc_per_tok}, DType::FP16);
+      cache.num_kv_heads_local = kHkv;
+      cache.head_dim = kD;
+      cache.block_size = 4;
+      cache.max_blocks = kNumBlks;
+      cache.top_k_blocks = kKsel;
+      cache.seq_len = kTotalLen;
+
+      // Store prefix tokens [0..kStartPos-1] into quantized pool
+      TensorView empty_pos;
+      auto vk_pre = TensorView::make_contiguous(dk_all.ptr, {kStartPos, kHkv, kD}, DType::BF16);
+      auto vv_pre = TensorView::make_contiguous(dv_all.ptr, {kStartPos, kHkv, kD}, DType::BF16);
+      CHECK_OK(kernels::qsa::qsa_kv_append(vk_pre, vv_pre, empty_pos, cache, 0, cs));
+      CHECK_OK(kernels::qsa::qsa_prefill_attn(
+          vq, vg, vk_chunk, vv_chunk, cache, vsel, kStartPos, vout, sm_scale, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+
+      auto got_f = from_bf16_vec(dout.copy_to());
+      assert_cos(is_fp4 ? "QSA 2Q Prefill odd T=35+straddle+gate (fp4)"
+                        : "QSA 2Q Prefill odd T=35+straddle+gate (fp8)",
+                 got_f, ref_out, is_fp4 ? 0.9930 : 0.9990);
+    }
+  }
 }
 
 // ===========================================================================
