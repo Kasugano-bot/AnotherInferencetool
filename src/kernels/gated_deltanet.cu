@@ -24,14 +24,7 @@ namespace {
 inline int deltanet_fast_scan_mode() {
   const int ov = g_dn_fast_scan_override.load(std::memory_order_relaxed);
   if (ov >= 0) return ov;
-  static const int mode = []() {
-    const char* env = std::getenv("AIT_DN_FAST_SCAN");
-    if (env == nullptr || env[0] == '\0') return 1;
-    if (env[0] == '0' && env[1] == '\0') return 0;
-    if (env[0] == '2' && env[1] == '\0') return 2;
-    return 1;
-  }();
-  return mode;
+  return ait::get_deltanet_fast_scan_mode();
 }
 
 // ===========================================================================

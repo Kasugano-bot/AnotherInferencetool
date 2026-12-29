@@ -2508,6 +2508,147 @@ void test_telemetry_and_http_server() {
     for (int i = 0; i < 1100; ++i) long_anth += "overflow" + std::to_string(i) + " ";
     long_anth += R"("}],"max_tokens":8})";
     CHECK(post_json("/v1/messages?beta=true", long_anth).find("413 Payload Too Large") != std::string::npos);
+
+    // 12. Live KV mode hot-switch via /v1/control/switch (fwht4-vram / fwht-k4v3-vram) +
+    //     zero-reload runtime optimization toggles via /v1/control/optimizations + /v1/telemetry!
+    {
+      const auto saved_i8 = ait::get_int8_prefill_policy();
+      const int saved_dn = ait::get_deltanet_fast_scan_mode();
+
+      // Switch kv_mode=fwht4-vram preserving profile, then fwht-k4v3-vram + mtp_steps=4
+      const std::string r_fw4 = post_json("/v1/control/switch", R"({"kv_mode":"fwht4-vram"})");
+      CHECK(r_fw4.find("200 OK") != std::string::npos);
+      CHECK(r_fw4.find("\"kv_mode\":\"fwht4-vram\"") != std::string::npos);
+      CHECK(r_fw4.find("\"profile\":\"speed\"") != std::string::npos);
+
+      const std::string r_fw43 =
+          post_json("/v1/control/switch", R"({"kv_mode":"fwht-k4v3-vram","mtp_steps":4})");
+      CHECK(r_fw43.find("200 OK") != std::string::npos);
+      CHECK(r_fw43.find("\"kv_mode\":\"fwht-k4v3-vram\"") != std::string::npos);
+      CHECK(r_fw43.find("\"mtp_steps\":4") != std::string::npos);
+
+      CHECK(post_json("/v1/control/switch", R"({"kv_mode":"invalid-kv"})").find("400 Bad Request") !=
+            std::string::npos);
+
+      // GET /v1/telemetry & /v1/telemetry/stream expose engine.optimizations
+      {
+        const std::string r_tel =
+            http_get_local(cfg.port, "GET /v1/telemetry HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r_tel.find("200 OK") != std::string::npos);
+        const size_t pos = r_tel.find("\r\n\r\n");
+        CHECK(pos != std::string::npos);
+        ait::JsonValue tj;
+        std::string err;
+        CHECK(ait::parse_json(r_tel.substr(pos + 4), tj, err));
+        const auto* eng = tj.find("engine");
+        CHECK(eng && eng->find("kv_mode")->as_string() == "fwht-k4v3-vram");
+        const auto* opt = eng->find("optimizations");
+        CHECK(opt && opt->is_object());
+        CHECK(opt->find("frspec_available")->as_bool() == true);
+        CHECK(opt->find("frspec_enabled")->as_bool() == true);
+        CHECK(opt->find("draft_vocab_size")->as_int() == 131072);
+        CHECK(opt->find("suffix_spec")->as_bool() == true);
+        CHECK(opt->find("suffix_burst")->as_bool() == true);
+        CHECK(opt->find("int8_prefill")->as_bool() == true);
+        CHECK(opt->find("deltanet_fast_scan")->as_bool() == true);
+
+        const std::string r_sse = http_get_local(
+            cfg.port, "GET /v1/telemetry/stream?interval_ms=100 HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        CHECK(r_sse.find("text/event-stream") != std::string::npos);
+        CHECK(r_sse.find("\"optimizations\":") != std::string::npos);
+      }
+
+      // POST /v1/control/optimizations: invalid types -> 400; wrong method -> 405
+      CHECK(post_json("/v1/control/optimizations", R"({"frspec_enabled":"yes"})")
+                .find("400 Bad Request") != std::string::npos);
+      CHECK(post_json("/v1/control/optimizations", R"({"suffix_spec":1})")
+                .find("400 Bad Request") != std::string::npos);
+      CHECK(post_json("/v1/control/optimizations", R"({"deltanet_fast_scan":null})")
+                .find("400 Bad Request") != std::string::npos);
+      CHECK(http_get_local(cfg.port,
+                           "GET /v1/control/optimizations HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .find("405 Method Not Allowed") != std::string::npos);
+
+      // Partial toggle OFF across all 5 runtime controls (zero weight reload!)
+      {
+        const std::string r_off = post_json(
+            "/v1/control/optimizations",
+            R"({"frspec_enabled":false,"suffix_spec":false,"suffix_burst":false,"int8_prefill":false,"deltanet_fast_scan":false})");
+        CHECK(r_off.find("200 OK") != std::string::npos);
+        const size_t pos = r_off.find("\r\n\r\n");
+        CHECK(pos != std::string::npos);
+        ait::JsonValue oj;
+        std::string err;
+        CHECK(ait::parse_json(r_off.substr(pos + 4), oj, err));
+        CHECK(oj.find("ok")->as_bool() == true);
+        const auto* opt = oj.find("optimizations");
+        CHECK(opt && opt->find("frspec_available")->as_bool() == true);
+        CHECK(opt->find("frspec_enabled")->as_bool() == false);
+        CHECK(opt->find("suffix_spec")->as_bool() == false);
+        CHECK(opt->find("suffix_burst")->as_bool() == false);
+        CHECK(opt->find("int8_prefill")->as_bool() == false);
+        CHECK(opt->find("deltanet_fast_scan")->as_bool() == false);
+
+        const auto i8_off = ait::get_int8_prefill_policy();
+        CHECK(!i8_off.enabled && !i8_off.dense_w8 && !i8_off.dense_w4 && !i8_off.moe_w4 &&
+              !i8_off.index_qk && !i8_off.fused_ar_hc);
+        CHECK(ait::get_deltanet_fast_scan_mode() == 0);
+      }
+
+      // Partial toggle ON via /api/config/optimizations alias -> preserves dense_w4=false default!
+      {
+        const std::string r_on = post_json(
+            "/api/config/optimizations",
+            R"({"frspec_enabled":true,"int8_prefill":true,"deltanet_fast_scan":true})");
+        CHECK(r_on.find("200 OK") != std::string::npos);
+        const size_t pos = r_on.find("\r\n\r\n");
+        CHECK(pos != std::string::npos);
+        ait::JsonValue oj;
+        std::string err;
+        CHECK(ait::parse_json(r_on.substr(pos + 4), oj, err));
+        const auto* opt = oj.find("optimizations");
+        CHECK(opt && opt->find("frspec_enabled")->as_bool() == true);
+        CHECK(opt->find("suffix_spec")->as_bool() == false);  // untouched by partial update!
+        CHECK(opt->find("suffix_burst")->as_bool() == false);
+        CHECK(opt->find("int8_prefill")->as_bool() == true);
+        CHECK(opt->find("deltanet_fast_scan")->as_bool() == true);
+
+        const auto i8_on = ait::get_int8_prefill_policy();
+        CHECK(i8_on.enabled && i8_on.dense_w8 && !i8_on.dense_w4 && i8_on.moe_w4 &&
+              i8_on.index_qk && i8_on.fused_ar_hc);
+        CHECK(ait::get_deltanet_fast_scan_mode() == 1);
+      }
+
+      // Verify telemetry snapshot immediately reflects the live toggle state
+      {
+        const auto snap = telemetry.snapshot();
+        CHECK(snap.engine.optimizations.frspec_enabled == true);
+        CHECK(snap.engine.optimizations.suffix_spec == false);
+        CHECK(snap.engine.optimizations.int8_prefill == true);
+        CHECK(snap.engine.optimizations.deltanet_fast_scan == true);
+      }
+
+      // Startup-disabled FR-Spec (draft_vocab_size = 0) refuses enabling at runtime
+      {
+        ait::RuntimeConfig no_frspec_cfg = cfg;
+        no_frspec_cfg.draft_vocab_size = 0;
+        no_frspec_cfg.draft_vocab_size_explicit = true;
+        ait::runtime::ModelRunner r2;
+        CHECK(r2.init(no_frspec_cfg, nullptr).is_ok());
+        const auto o0 = r2.runtime_optimizations();
+        CHECK(!o0.frspec_available && !o0.frspec_enabled && o0.draft_vocab_size == 0);
+        ait::runtime::RuntimeOptimizationPatch bad_patch;
+        bad_patch.set_frspec_enabled = true;
+        bad_patch.frspec_enabled = true;
+        ait::EngineOptimizations cur;
+        CHECK(!r2.update_optimizations(bad_patch, cur).is_ok());
+        CHECK(!cur.frspec_available && !cur.frspec_enabled);
+        r2.shutdown();
+      }
+
+      ait::set_int8_prefill_policy(saved_i8);
+      ait::set_deltanet_fast_scan_mode(saved_dn);
+    }
   }
 
   // Stop server cleanly via SIGINT
@@ -3095,7 +3236,44 @@ void test_int8_prefill_config_and_policy() {
     ait::set_int8_prefill_policy(saved_pol);
   }
 
-  std::cout << "[PASS] INT8 Prefill CLI flags & Int8PrefillPolicy resolution\n";
+  // 3. SuffixDrafter atomic runtime toggle (started disabled/no-burst -> toggled live ON/OFF!)
+  {
+    ait::runtime::SuffixDraftConfig scfg;
+    scfg.enabled = false;
+    scfg.enable_burst = false;
+    scfg.max_draft = 63;
+    ait::runtime::SuffixDrafter drafter(scfg);
+    ait::runtime::SlotSuffixIndex sidx;
+    std::vector<int32_t> ctx;
+    for (int i = 0; i < 120; ++i) ctx.push_back(1000 + i);
+    for (int i = 0; i < 32; ++i) ctx.push_back(1000 + i);
+    sidx.append_batch(ctx.data(), ctx.size());
+    ait::runtime::SuffixSlotFeedback fb;
+    fb.last_accepted_drafts = 24;
+    fb.last_proposed_drafts = 24;
+    fb.fail_streak = 0;
+
+    // Initially disabled -> returns empty draft
+    auto d0 = drafter.draft(sidx, ctx.data(), ctx.size(), 63, fb);
+    CHECK(d0.tokens.empty());
+
+    // Live toggle suffix ON, burst OFF -> caps at K <= 15
+    drafter.set_runtime_toggles(true, false);
+    auto d1 = drafter.draft(sidx, ctx.data(), ctx.size(), 63, fb);
+    CHECK(!d1.tokens.empty() && d1.tokens.size() <= 15);
+
+    // Live toggle suffix ON, burst ON -> escalates into K=20..63 burst immediately!
+    drafter.set_runtime_toggles(true, true);
+    auto d2 = drafter.draft(sidx, ctx.data(), ctx.size(), 63, fb);
+    CHECK(d2.tokens.size() >= 20 && d2.tokens.size() <= 63);
+
+    // Live toggle suffix OFF -> immediately stops drafting
+    drafter.set_runtime_toggles(false, true);
+    auto d3 = drafter.draft(sidx, ctx.data(), ctx.size(), 63, fb);
+    CHECK(d3.tokens.empty());
+  }
+
+  std::cout << "[PASS] INT8 Prefill CLI flags & Int8PrefillPolicy resolution + Suffix live toggles\n";
 }
 
 }  // namespace

@@ -1,9 +1,50 @@
 export type PrecisionProfile = 'speed' | 'fidelity';
-export type KvMode = 'fp4-vram' | 'fp8-tiered' | 'fp8-vram' | 'bf16-tiered';
+export type KvMode =
+  | 'fp4-vram'
+  | 'fp8-tiered'
+  | 'fp8-vram'
+  | 'bf16-tiered'
+  | 'fwht4-vram'
+  | 'fwht-k4v3-vram';
 export type EngramMode = 'ram-fp8' | 'nvme-bf16' | 'disabled';
 export type ConnectionMode = 'live-sse' | 'polling' | 'reconnecting';
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh';
 export type ThermalTier = 'cool' | 'normal' | 'warm' | 'hot';
+
+export interface RawEngineOptimizations {
+  frspec_available?: boolean;
+  frspec_enabled?: boolean;
+  draft_vocab_size?: number;
+  suffix_spec?: boolean;
+  suffix_burst?: boolean;
+  int8_prefill?: boolean;
+  deltanet_fast_scan?: boolean;
+}
+
+export interface EngineOptimizations {
+  frspecAvailable: boolean;
+  frspecEnabled: boolean;
+  draftVocabSize: number;
+  suffixSpec: boolean;
+  suffixBurst: boolean;
+  int8Prefill: boolean;
+  deltanetFastScan: boolean;
+}
+
+export type OptimizationToggleKey =
+  | 'frspec_enabled'
+  | 'suffix_spec'
+  | 'suffix_burst'
+  | 'int8_prefill'
+  | 'deltanet_fast_scan';
+
+export type OptimizationUpdateRequest = Partial<Record<OptimizationToggleKey, boolean>>;
+
+export interface OptimizationUpdateResponse {
+  ok: boolean;
+  status?: string;
+  optimizations: RawEngineOptimizations;
+}
 
 export interface GpuVramBreakdown {
   moe_mb: number;
@@ -106,6 +147,7 @@ export interface RawTelemetrySnapshot {
     active_requests?: number;
     queued_requests?: number;
     total_requests?: number;
+    optimizations?: RawEngineOptimizations;
   };
   gpus?: RawGpuTelemetry[];
   host?: RawHostTelemetry;
@@ -184,6 +226,7 @@ export interface NormalizedTelemetry {
     uptimeSec: number;
     activeRequests: number;
     queuedRequests: number;
+    optimizations: EngineOptimizations;
   };
   gpus: NormalizedGpu[];
   host: {

@@ -273,6 +273,12 @@ Int8PrefillPolicy resolve_int8_prefill_policy(const RuntimeConfig& cfg);
 Int8PrefillPolicy get_int8_prefill_policy();
 void set_int8_prefill_policy(const Int8PrefillPolicy& policy);
 
+// Atomic runtime mode for DeltaNet FP16-TC chunkwise-64 prefill scan:
+//   0 = BF16 baseline, 1 = FP16-TC fast scan (default), 2 = FP16->FP32 MMA scan.
+// First read honors AIT_DN_FAST_SCAN; negative value resets to env resolution.
+int get_deltanet_fast_scan_mode();
+void set_deltanet_fast_scan_mode(int mode);
+
 void apply_profile_defaults(RuntimeConfig& cfg);
 
 bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& error_msg);

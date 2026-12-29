@@ -704,6 +704,19 @@ std::atomic<uint32_t>& int8_policy_bits() {
   return s_bits;
 }
 
+std::atomic<int>& deltanet_fast_scan_mode_atomic() {
+  static std::atomic<int> s_mode{-1};
+  return s_mode;
+}
+
+int resolve_deltanet_fast_scan_from_env() {
+  const char* env = std::getenv("AIT_DN_FAST_SCAN");
+  if (env == nullptr || env[0] == '\0') return 1;
+  if (env[0] == '0' && env[1] == '\0') return 0;
+  if (env[0] == '2' && env[1] == '\0') return 2;
+  return 1;
+}
+
 }  // namespace
 
 Int8PrefillPolicy resolve_int8_prefill_policy(const RuntimeConfig& cfg) {
@@ -738,6 +751,29 @@ Int8PrefillPolicy get_int8_prefill_policy() {
 
 void set_int8_prefill_policy(const Int8PrefillPolicy& policy) {
   int8_policy_bits().store(pack_int8_policy(policy), std::memory_order_release);
+}
+
+int get_deltanet_fast_scan_mode() {
+  int mode = deltanet_fast_scan_mode_atomic().load(std::memory_order_acquire);
+  if (mode < 0) {
+    const int resolved = resolve_deltanet_fast_scan_from_env();
+    int expected = -1;
+    if (deltanet_fast_scan_mode_atomic().compare_exchange_strong(
+            expected, resolved, std::memory_order_acq_rel)) {
+      mode = resolved;
+    } else {
+      mode = (expected >= 0) ? expected : resolved;
+    }
+  }
+  return mode;
+}
+
+void set_deltanet_fast_scan_mode(int mode) {
+  if (mode < 0) {
+    deltanet_fast_scan_mode_atomic().store(-1, std::memory_order_release);
+    return;
+  }
+  deltanet_fast_scan_mode_atomic().store(std::clamp(mode, 0, 2), std::memory_order_release);
 }
 
 }  // namespace ait

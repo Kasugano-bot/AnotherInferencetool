@@ -26,6 +26,15 @@ let state = {
   max_batch_size: Number(process.env.MOCK_MAX_BATCH_SIZE ?? 16),
   active_requests: Number(process.env.MOCK_ACTIVE_REQUESTS ?? 2),
   queued_requests: Number(process.env.MOCK_QUEUED_REQUESTS ?? 1),
+  optimizations: {
+    frspec_available: process.env.MOCK_FRSPEC_AVAILABLE !== '0',
+    frspec_enabled: process.env.MOCK_FRSPEC_AVAILABLE !== '0',
+    draft_vocab_size: process.env.MOCK_FRSPEC_AVAILABLE === '0' ? 0 : 131072,
+    suffix_spec: true,
+    suffix_burst: true,
+    int8_prefill: true,
+    deltanet_fast_scan: true,
+  },
   tick: 0,
   startMs: Date.now() - 524_000,
   totalGenerated: 148_920,
@@ -78,6 +87,7 @@ function buildTelemetry() {
       active_requests: state.active_requests,
       queued_requests: state.queued_requests,
       total_requests: 42,
+      optimizations: { ...state.optimizations },
     },
     gpus: [
       {
@@ -447,11 +457,14 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  if (pathname === '/api/telemetry' && req.method === 'GET') {
+  if ((pathname === '/api/telemetry' || pathname === '/v1/telemetry') && req.method === 'GET') {
     return sendJson(res, 200, buildTelemetry());
   }
 
-  if (pathname === '/api/telemetry/stream' && req.method === 'GET') {
+  if (
+    (pathname === '/api/telemetry/stream' || pathname === '/v1/telemetry/stream') &&
+    req.method === 'GET'
+  ) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache',
@@ -478,13 +491,21 @@ const server = http.createServer(async (req, res) => {
     });
   }
 
-  if (pathname === '/api/config/profile' && req.method === 'POST') {
+  if (
+    (pathname === '/api/config/profile' || pathname === '/v1/control/switch') &&
+    req.method === 'POST'
+  ) {
     const raw = await readBody(req);
     const body = JSON.parse(raw || '{}');
-    state.profile = body.profile === 'fidelity' ? 'fidelity' : 'speed';
-    state.kv_mode = body.kv_mode || (state.profile === 'fidelity' ? 'fp8-tiered' : 'fp4-vram');
-    state.engram_mode = body.engram_mode || 'ram-fp8';
-    state.mtp_steps = typeof body.mtp_steps === 'number' ? body.mtp_steps : 3;
+    if (body.profile) {
+      state.profile = body.profile === 'fidelity' ? 'fidelity' : 'speed';
+      if (!body.kv_mode) {
+        state.kv_mode = state.profile === 'fidelity' ? 'fp8-tiered' : 'fp4-vram';
+      }
+    }
+    if (body.kv_mode) state.kv_mode = body.kv_mode;
+    if (body.engram_mode) state.engram_mode = body.engram_mode;
+    if (typeof body.mtp_steps === 'number') state.mtp_steps = body.mtp_steps;
     broadcastSse('telemetry', buildTelemetry());
     return sendJson(res, 200, {
       status: 'ok',
@@ -493,6 +514,39 @@ const server = http.createServer(async (req, res) => {
       engram_mode: state.engram_mode,
       mtp_steps: state.mtp_steps,
       reload_ms: 142.8,
+    });
+  }
+
+  if (
+    (pathname === '/v1/control/optimizations' || pathname === '/api/config/optimizations') &&
+    req.method === 'POST'
+  ) {
+    const raw = await readBody(req);
+    let body;
+    try {
+      body = JSON.parse(raw || '{}');
+    } catch {
+      return sendJson(res, 400, { error: { message: 'Invalid JSON body' } });
+    }
+    const keys = ['frspec_enabled', 'suffix_spec', 'suffix_burst', 'int8_prefill', 'deltanet_fast_scan'];
+    for (const k of keys) {
+      if (k in body && typeof body[k] !== 'boolean') {
+        return sendJson(res, 400, { error: { message: `Invalid type for '${k}' (expected boolean)` } });
+      }
+    }
+    if (body.frspec_enabled === true && !state.optimizations.frspec_available) {
+      return sendJson(res, 400, {
+        error: { message: 'FR-Spec 128K was disabled at startup (--draft-vocab-size 0)' },
+      });
+    }
+    for (const k of keys) {
+      if (k in body) state.optimizations[k] = body[k];
+    }
+    broadcastSse('telemetry', buildTelemetry());
+    return sendJson(res, 200, {
+      ok: true,
+      status: 'ok',
+      optimizations: { ...state.optimizations },
     });
   }
 

@@ -1,5 +1,27 @@
 import { renderTpsSparkline } from '../charts';
-import type { NormalizedGpu, NormalizedTelemetry, ThermalTier, TpsHistoryPoint } from '../types';
+import type {
+  EngineOptimizations,
+  KvMode,
+  NormalizedGpu,
+  NormalizedTelemetry,
+  OptimizationToggleKey,
+  ThermalTier,
+  TpsHistoryPoint,
+} from '../types';
+
+export interface TelemetryViewControls {
+  onKvModeChange: (kvMode: KvMode) => void;
+  onMtpStepsChange: (mtpSteps: number) => void;
+  onOptimizationToggle: (key: OptimizationToggleKey, enabled: boolean) => void;
+}
+
+interface OptSwitchDom {
+  key: OptimizationToggleKey;
+  tile: HTMLElement;
+  input: HTMLInputElement;
+  desc: HTMLElement;
+  stateBadge: HTMLElement;
+}
 
 function fmt(val: number | null, digits = 1, suffix = ''): string {
   if (val === null || !Number.isFinite(val)) return '—';
@@ -76,6 +98,7 @@ interface GpuDomRefs {
 
 export class TelemetryView {
   private container: HTMLElement;
+  private controls?: TelemetryViewControls;
 
   // Row 1 — Card 1: Decode TPS
   private decodeTpsEl!: HTMLElement;
@@ -114,6 +137,27 @@ export class TelemetryView {
 
   // Row 1 meta
   private engineUptimeEl!: HTMLElement;
+
+  // Row 1.5 — Acceleration & KV Cache Control Card
+  private optSummaryPillEl!: HTMLElement;
+  private kvExtraBadgeEl!: HTMLElement;
+  private kvButtons = new Map<KvMode, HTMLButtonElement>();
+  private mtpButtons = new Map<number, HTMLButtonElement>();
+  private optSwitches = new Map<OptimizationToggleKey, OptSwitchDom>();
+  private controlBusy = false;
+  private controlBusyLabel = '';
+  private pendingOptKeys = new Set<OptimizationToggleKey>();
+  private currentKvMode: KvMode = 'fp4-vram';
+  private currentMtpSteps = 3;
+  private currentOpts: EngineOptimizations = {
+    frspecAvailable: true,
+    frspecEnabled: true,
+    draftVocabSize: 131072,
+    suffixSpec: true,
+    suffixBurst: true,
+    int8Prefill: true,
+    deltanetFastScan: true,
+  };
 
   // Row 2 — Dual GPUs
   private gpuRefs: GpuDomRefs[] = [];
@@ -155,8 +199,12 @@ export class TelemetryView {
   private nvmeUringBar!: HTMLProgressElement;
   private nvmeRadixL2El!: HTMLElement;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, controls?: TelemetryViewControls) {
     this.container = container;
+    this.controls = controls;
+    if (!('switch' in HTMLInputElement.prototype)) {
+      document.documentElement.classList.add('no-native-switch');
+    }
     this.buildDom();
   }
 
@@ -301,6 +349,173 @@ export class TelemetryView {
             </dl>
           </article>
         </div>
+      </section>
+
+      <section class="telemetry-section" aria-label="加速引擎与 KV 缓存控制">
+        <div class="section-bar">
+          <h2>加速引擎与 KV 缓存控制</h2>
+          <span class="section-meta">零重载实时热切换 · 跨标签页与 SSE 自动同步</span>
+        </div>
+
+        <article class="panel opt-control-panel" id="card-opt-controls">
+          <div class="opt-bar-grid">
+            <div class="opt-control-group">
+              <div class="opt-group-head">
+                <h3 class="opt-group-title" id="opt-kv-label">KV 缓存模式</h3>
+                <span class="pill pill-amber mono" id="opt-kv-extra-badge" hidden></span>
+              </div>
+              <div class="opt-seg-group" role="group" aria-labelledby="opt-kv-label">
+                <button
+                  type="button"
+                  id="btn-kv-fp8-tiered"
+                  class="opt-seg-btn"
+                  data-kv-mode="fp8-tiered"
+                  aria-pressed="false"
+                >
+                  <span class="opt-seg-name">FP8 分层</span>
+                  <span class="opt-seg-hint">高保真默认</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-kv-fwht4-vram"
+                  class="opt-seg-btn"
+                  data-kv-mode="fwht4-vram"
+                  aria-pressed="false"
+                >
+                  <span class="opt-seg-name">FWHT-4 全显存</span>
+                  <span class="opt-seg-hint">256K 提速</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-kv-fwht-k4v3-vram"
+                  class="opt-seg-btn"
+                  data-kv-mode="fwht-k4v3-vram"
+                  aria-pressed="false"
+                >
+                  <span class="opt-seg-name">FWHT-K4V3</span>
+                  <span class="opt-seg-hint">省显存常驻</span>
+                </button>
+                <button
+                  type="button"
+                  id="btn-kv-fp4-vram"
+                  class="opt-seg-btn"
+                  data-kv-mode="fp4-vram"
+                  aria-pressed="true"
+                >
+                  <span class="opt-seg-name">FP4 全显存</span>
+                  <span class="opt-seg-hint">极速默认</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="opt-control-group opt-mtp-col">
+              <div class="opt-group-head">
+                <h3 class="opt-group-title" id="opt-mtp-label">MTP 投机深度</h3>
+                <span class="pill pill-emerald mono" id="opt-summary-pill">5/5 优化运行中</span>
+              </div>
+              <div class="opt-mtp-group" role="group" aria-labelledby="opt-mtp-label">
+                <button type="button" id="btn-mtp-0" class="opt-mtp-btn mono" data-mtp-steps="0" aria-pressed="false">0 (关)</button>
+                <button type="button" id="btn-mtp-2" class="opt-mtp-btn mono" data-mtp-steps="2" aria-pressed="false">K=2</button>
+                <button type="button" id="btn-mtp-3" class="opt-mtp-btn mono" data-mtp-steps="3" aria-pressed="true">K=3</button>
+                <button type="button" id="btn-mtp-4" class="opt-mtp-btn mono" data-mtp-steps="4" aria-pressed="false">K=4</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="opt-switches-wrap">
+            <div class="opt-group-head">
+              <h3 class="opt-group-title">实时加速特性开关</h3>
+              <span class="k">无需重启服务，不丢弃 Radix KV 前缀缓存</span>
+            </div>
+
+            <div class="opt-switch-grid">
+              <div class="opt-tile" id="opt-tile-frspec_enabled" data-opt-key="frspec_enabled">
+                <div class="opt-tile-top">
+                  <label for="opt-sw-frspec_enabled" class="opt-tile-title">FR-Spec 128K</label>
+                  <input
+                    id="opt-sw-frspec_enabled"
+                    name="frspec_enabled"
+                    type="checkbox"
+                    switch
+                    checked
+                    class="opt-switch-input"
+                    aria-describedby="opt-desc-frspec_enabled"
+                  />
+                </div>
+                <p id="opt-desc-frspec_enabled" class="opt-tile-desc">草稿词表频次裁剪，零重载切换 128K / 248K</p>
+                <span id="opt-state-frspec_enabled" class="opt-tile-state mono">已开启 · 128K</span>
+              </div>
+
+              <div class="opt-tile" id="opt-tile-suffix_spec" data-opt-key="suffix_spec">
+                <div class="opt-tile-top">
+                  <label for="opt-sw-suffix_spec" class="opt-tile-title">CPU SuffixDecoding</label>
+                  <input
+                    id="opt-sw-suffix_spec"
+                    name="suffix_spec"
+                    type="checkbox"
+                    switch
+                    checked
+                    class="opt-switch-input"
+                    aria-describedby="opt-desc-suffix_spec"
+                  />
+                </div>
+                <p id="opt-desc-suffix_spec" class="opt-tile-desc">零显存 CPU 混合后缀投机，代码改写高倍加速</p>
+                <span id="opt-state-suffix_spec" class="opt-tile-state mono">已开启</span>
+              </div>
+
+              <div class="opt-tile" id="opt-tile-suffix_burst" data-opt-key="suffix_burst">
+                <div class="opt-tile-top">
+                  <label for="opt-sw-suffix_burst" class="opt-tile-title">高阶突发验证</label>
+                  <input
+                    id="opt-sw-suffix_burst"
+                    name="suffix_burst"
+                    type="checkbox"
+                    switch
+                    checked
+                    class="opt-switch-input"
+                    aria-describedby="opt-desc-suffix_burst"
+                  />
+                </div>
+                <p id="opt-desc-suffix_burst" class="opt-tile-desc">Tensor-Core 后缀突发 K=20..63（依赖 Suffix）</p>
+                <span id="opt-state-suffix_burst" class="opt-tile-state mono">已开启 · K≤63</span>
+              </div>
+
+              <div class="opt-tile" id="opt-tile-int8_prefill" data-opt-key="int8_prefill">
+                <div class="opt-tile-top">
+                  <label for="opt-sw-int8_prefill" class="opt-tile-title">INT8-TC 预填充</label>
+                  <input
+                    id="opt-sw-int8_prefill"
+                    name="int8_prefill"
+                    type="checkbox"
+                    switch
+                    checked
+                    class="opt-switch-input"
+                    aria-describedby="opt-desc-int8_prefill"
+                  />
+                </div>
+                <p id="opt-desc-int8_prefill" class="opt-tile-desc">sm_86 W8A8/W4A8 矩阵核 + 融合 AR+HC</p>
+                <span id="opt-state-int8_prefill" class="opt-tile-state mono">已开启</span>
+              </div>
+
+              <div class="opt-tile" id="opt-tile-deltanet_fast_scan" data-opt-key="deltanet_fast_scan">
+                <div class="opt-tile-top">
+                  <label for="opt-sw-deltanet_fast_scan" class="opt-tile-title">DeltaNet 快速扫描</label>
+                  <input
+                    id="opt-sw-deltanet_fast_scan"
+                    name="deltanet_fast_scan"
+                    type="checkbox"
+                    switch
+                    checked
+                    class="opt-switch-input"
+                    aria-describedby="opt-desc-deltanet_fast_scan"
+                  />
+                </div>
+                <p id="opt-desc-deltanet_fast_scan" class="opt-tile-desc">FP16-TC 分块-64 线性扫描，下个分块即生效</p>
+                <span id="opt-state-deltanet_fast_scan" class="opt-tile-state mono">已开启 · FP16-TC</span>
+              </div>
+            </div>
+          </div>
+        </article>
       </section>
 
       <section class="telemetry-section" aria-label="双卡 RTX 3060 监控">
@@ -464,6 +679,54 @@ export class TelemetryView {
     this.engramSubEl = this.q('#tel-engram-sub');
     this.cudaGraphEl = this.q('#tel-cuda-graph');
     this.vitSubEl = this.q('#tel-vit-sub');
+
+    // Row 1.5 Optimization & KV Control refs
+    this.optSummaryPillEl = this.q('#opt-summary-pill');
+    this.kvExtraBadgeEl = this.q('#opt-kv-extra-badge');
+
+    const kvList: KvMode[] = ['fp8-tiered', 'fwht4-vram', 'fwht-k4v3-vram', 'fp4-vram'];
+    for (const mode of kvList) {
+      const btn = this.q<HTMLButtonElement>(`[data-kv-mode="${mode}"]`);
+      this.kvButtons.set(mode, btn);
+      btn.addEventListener('click', () => {
+        if (!this.controlBusy && mode !== this.currentKvMode) {
+          this.controls?.onKvModeChange(mode);
+        }
+      });
+    }
+
+    for (const steps of [0, 2, 3, 4]) {
+      const btn = this.q<HTMLButtonElement>(`[data-mtp-steps="${steps}"]`);
+      this.mtpButtons.set(steps, btn);
+      btn.addEventListener('click', () => {
+        if (!this.controlBusy && steps !== this.currentMtpSteps) {
+          this.controls?.onMtpStepsChange(steps);
+        }
+      });
+    }
+
+    const hasNativeSwitch = 'switch' in HTMLInputElement.prototype;
+    const optKeys: OptimizationToggleKey[] = [
+      'frspec_enabled',
+      'suffix_spec',
+      'suffix_burst',
+      'int8_prefill',
+      'deltanet_fast_scan',
+    ];
+    for (const key of optKeys) {
+      const tile = this.q(`#opt-tile-${key}`);
+      const input = this.q<HTMLInputElement>(`#opt-sw-${key}`);
+      const desc = this.q(`#opt-desc-${key}`);
+      const stateBadge = this.q(`#opt-state-${key}`);
+      if (!hasNativeSwitch) {
+        input.setAttribute('role', 'switch');
+      }
+      this.optSwitches.set(key, { key, tile, input, desc, stateBadge });
+      input.addEventListener('change', () => {
+        this.controls?.onOptimizationToggle(key, input.checked);
+      });
+    }
+    this.renderControlPanel();
 
     // Row 2 GPU cards
     const gpuGrid = this.q('#tel-gpu-grid');
@@ -666,11 +929,173 @@ export class TelemetryView {
     return el as T;
   }
 
+  setControlBusy(busy: boolean, label = ''): void {
+    this.controlBusy = busy;
+    this.controlBusyLabel = label;
+    this.renderControlPanel();
+  }
+
+  setOptimizationPending(key: OptimizationToggleKey, pending: boolean): void {
+    if (pending) this.pendingOptKeys.add(key);
+    else this.pendingOptKeys.delete(key);
+    this.renderControlPanel();
+  }
+
+  syncControlState(state: {
+    kvMode?: KvMode;
+    mtpSteps?: number;
+    optimizations?: EngineOptimizations;
+  }): void {
+    if (state.kvMode !== undefined) this.currentKvMode = state.kvMode;
+    if (state.mtpSteps !== undefined) this.currentMtpSteps = state.mtpSteps;
+    if (state.optimizations !== undefined) this.currentOpts = state.optimizations;
+    this.renderControlPanel();
+  }
+
+  private renderControlPanel(): void {
+    // 1. KV mode segmented buttons
+    let matchedKvButton = false;
+    for (const [mode, btn] of this.kvButtons.entries()) {
+      const active = mode === this.currentKvMode;
+      if (active) matchedKvButton = true;
+      btn.setAttribute('aria-pressed', String(active));
+      btn.disabled = this.controlBusy;
+    }
+    if (!matchedKvButton) {
+      this.kvExtraBadgeEl.hidden = false;
+      this.kvExtraBadgeEl.textContent = `当前 ${this.currentKvMode}`;
+    } else {
+      this.kvExtraBadgeEl.hidden = true;
+    }
+
+    // 2. MTP step buttons
+    for (const [steps, btn] of this.mtpButtons.entries()) {
+      btn.setAttribute('aria-pressed', String(steps === this.currentMtpSteps));
+      btn.disabled = this.controlBusy;
+    }
+
+    // 3. 5 real-time runtime optimization switches
+    const o = this.currentOpts;
+    let enabledCount = 0;
+    if (o.frspecAvailable && o.frspecEnabled) enabledCount += 1;
+    if (o.suffixSpec) enabledCount += 1;
+    if (o.suffixSpec && o.suffixBurst) enabledCount += 1;
+    if (o.int8Prefill) enabledCount += 1;
+    if (o.deltanetFastScan) enabledCount += 1;
+
+    if (this.controlBusy) {
+      this.optSummaryPillEl.textContent = this.controlBusyLabel || '热切换中…';
+      this.optSummaryPillEl.className = 'pill pill-cyan mono';
+    } else if (this.pendingOptKeys.size > 0) {
+      this.optSummaryPillEl.textContent = '正在应用开关…';
+      this.optSummaryPillEl.className = 'pill pill-cyan mono';
+    } else {
+      this.optSummaryPillEl.textContent = `${enabledCount}/5 优化运行中`;
+      this.optSummaryPillEl.className =
+        enabledCount >= 4 ? 'pill pill-emerald mono' : 'pill pill-subtle mono';
+    }
+
+    const updateTile = (
+      key: OptimizationToggleKey,
+      checked: boolean,
+      disabled: boolean,
+      stateText: string,
+      activeTone: 'on' | 'off' | 'muted',
+      opts?: { unavailable?: boolean; dependentOff?: boolean; title?: string; descText?: string }
+    ) => {
+      const ref = this.optSwitches.get(key);
+      if (!ref) return;
+      const isPending = this.pendingOptKeys.has(key);
+      if (!isPending) {
+        ref.input.checked = checked;
+      }
+      ref.input.disabled = disabled || isPending;
+      ref.tile.dataset.state = activeTone;
+      ref.tile.dataset.pending = isPending ? 'true' : 'false';
+      ref.tile.dataset.unavailable = opts?.unavailable ? 'true' : 'false';
+      ref.tile.dataset.dependentOff = opts?.dependentOff ? 'true' : 'false';
+      ref.tile.title = opts?.title ?? '';
+      if (opts?.descText !== undefined) {
+        ref.desc.textContent = opts.descText;
+      }
+      ref.stateBadge.textContent = isPending ? '切换中…' : stateText;
+    };
+
+    const vocabK = o.draftVocabSize > 0 ? `${Math.round(o.draftVocabSize / 1024)}K` : '128K';
+    updateTile(
+      'frspec_enabled',
+      o.frspecAvailable && o.frspecEnabled,
+      !o.frspecAvailable,
+      !o.frspecAvailable
+        ? '启动参数已禁用'
+        : o.frspecEnabled
+          ? `已开启 · ${vocabK}`
+          : '已关闭 · 248K 全词表',
+      !o.frspecAvailable ? 'muted' : o.frspecEnabled ? 'on' : 'off',
+      {
+        unavailable: !o.frspecAvailable,
+        title: !o.frspecAvailable ? '启动参数已禁用 FR-Spec（需重启启用）' : '',
+        descText: !o.frspecAvailable
+          ? '启动参数已禁用 FR-Spec（需重启启用）'
+          : '草稿词表频次裁剪，零重载切换 128K / 248K',
+      }
+    );
+
+    updateTile(
+      'suffix_spec',
+      o.suffixSpec,
+      false,
+      o.suffixSpec ? '已开启' : '已关闭',
+      o.suffixSpec ? 'on' : 'off'
+    );
+
+    updateTile(
+      'suffix_burst',
+      o.suffixBurst,
+      !o.suffixSpec,
+      !o.suffixSpec
+        ? '需先启 Suffix'
+        : o.suffixBurst
+          ? '已开启 · K≤63'
+          : '已关闭 · K≤15',
+      !o.suffixSpec ? 'muted' : o.suffixBurst ? 'on' : 'off',
+      {
+        dependentOff: !o.suffixSpec,
+        title: !o.suffixSpec ? '需先开启 CPU SuffixDecoding 才会生效' : '',
+      }
+    );
+
+    updateTile(
+      'int8_prefill',
+      o.int8Prefill,
+      false,
+      o.int8Prefill ? '已开启 · INT8-TC' : '已关闭 · FP16/BF16',
+      o.int8Prefill ? 'on' : 'off'
+    );
+
+    updateTile(
+      'deltanet_fast_scan',
+      o.deltanetFastScan,
+      false,
+      o.deltanetFastScan ? '已开启 · FP16-TC' : '已关闭 · BF16 基准',
+      o.deltanetFastScan ? 'on' : 'off'
+    );
+  }
+
   update(snap: NormalizedTelemetry, history: TpsHistoryPoint[]): void {
     const { engine, inference, tiers, host } = snap;
 
     const profileZh = engine.profile === 'fidelity' ? '高保真 W8' : '极速 W4';
     this.engineUptimeEl.textContent = `${profileZh} · KV ${engine.kvMode} · ${fmtUptime(engine.uptimeSec)}`;
+
+    if (!this.controlBusy) {
+      this.currentKvMode = engine.kvMode;
+      this.currentMtpSteps = engine.mtpSteps;
+    }
+    if (this.pendingOptKeys.size === 0) {
+      this.currentOpts = engine.optimizations;
+    }
+    this.renderControlPanel();
 
     // Row 1 Card 1: Decode TPS + Slots + Sparkline
     const isIdle = engine.activeRequests === 0 && engine.activeBatchSize === 0;

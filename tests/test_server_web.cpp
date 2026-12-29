@@ -4,7 +4,9 @@
 #include <string>
 #include <vector>
 
+#include "ait/config.h"
 #include "ait/json.h"
+#include "ait/telemetry.h"
 #include "idle_connections.h"
 #include "tokenizer.h"
 #include "web_search.h"
@@ -416,6 +418,36 @@ void test_chat_idle_connections() {
   std::cout << "[PASS] chat socket reuse, listener fairness, disconnect and idle expiry\n";
 }
 
+void test_control_kv_modes_and_optimizations_json() {
+  ait::KvMode kv = ait::KvMode::Fp4Vram;
+  CHECK(ait::parse_kv_mode("fwht4-vram", kv) && kv == ait::KvMode::Fwht4Vram);
+  CHECK(std::string(ait::kv_mode_name(kv)) == "fwht4-vram");
+  CHECK(ait::parse_kv_mode("fwht-k4v3-vram", kv) && kv == ait::KvMode::FwhtK4V3Vram);
+  CHECK(std::string(ait::kv_mode_name(kv)) == "fwht-k4v3-vram");
+  CHECK(ait::parse_kv_mode("fp8-tiered", kv) && kv == ait::KvMode::Fp8Tiered);
+  CHECK(ait::parse_kv_mode("fp4-vram", kv) && kv == ait::KvMode::Fp4Vram);
+  CHECK(!ait::parse_kv_mode("bogus-kv", kv));
+
+  ait::EngineOptimizations opt;
+  opt.frspec_available = true;
+  opt.frspec_enabled = true;
+  opt.draft_vocab_size = 131072;
+  opt.suffix_spec = true;
+  opt.suffix_burst = false;
+  opt.int8_prefill = false;
+  opt.deltanet_fast_scan = true;
+  const ait::JsonValue j = ait::optimizations_to_json(opt);
+  CHECK(j.is_object());
+  CHECK(j.find("frspec_available")->as_bool() == true);
+  CHECK(j.find("frspec_enabled")->as_bool() == true);
+  CHECK(j.find("draft_vocab_size")->as_int() == 131072);
+  CHECK(j.find("suffix_spec")->as_bool() == true);
+  CHECK(j.find("suffix_burst")->as_bool() == false);
+  CHECK(j.find("int8_prefill")->as_bool() == false);
+  CHECK(j.find("deltanet_fast_scan")->as_bool() == true);
+  std::cout << "[PASS] control KV modes & EngineOptimizations JSON serializer\n";
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +456,7 @@ int main() {
   test_content_type_and_ssrf_edge_cases();
   test_bpe_non_quadratic_and_tool_reorder_and_stream_utf8();
   test_forced_tool_prefill_stream_parser();
+  test_control_kv_modes_and_optimizations_json();
   std::cout << "[PASS] All server/web C++20 unit tests passed!\n";
   return 0;
 }

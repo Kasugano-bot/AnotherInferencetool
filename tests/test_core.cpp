@@ -467,6 +467,14 @@ void test_telemetry_json_schema() {
   snap.engine.transport = "pinned_wc";
   snap.engine.max_batch_size = 4;
   snap.engine.active_batch_size = 3;
+  snap.engine.kv_mode = "fwht4-vram";
+  snap.engine.optimizations.frspec_available = true;
+  snap.engine.optimizations.frspec_enabled = false;
+  snap.engine.optimizations.draft_vocab_size = 131072;
+  snap.engine.optimizations.suffix_spec = true;
+  snap.engine.optimizations.suffix_burst = false;
+  snap.engine.optimizations.int8_prefill = true;
+  snap.engine.optimizations.deltanet_fast_scan = false;
   snap.gpus[0].id = 0;
   snap.gpus[1].id = 1;
   snap.inference.decode_tps = 384.2;
@@ -480,11 +488,51 @@ void test_telemetry_json_schema() {
   CHECK(ait::parse_json(js, parsed, err));
   CHECK(parsed.find("gpus")->as_array().size() == 2);
   CHECK(parsed.find("engine")->find("transport")->as_string() == "pinned_wc");
+  CHECK(parsed.find("engine")->find("kv_mode")->as_string() == "fwht4-vram");
   CHECK(parsed.find("engine")->find("max_batch_size")->as_int() == 4);
   CHECK(parsed.find("engine")->find("active_batch_size")->as_int() == 3);
+  const auto* opt = parsed.find("engine")->find("optimizations");
+  CHECK(opt && opt->is_object());
+  CHECK(opt->find("frspec_available")->as_bool() == true);
+  CHECK(opt->find("frspec_enabled")->as_bool() == false);
+  CHECK(opt->find("draft_vocab_size")->as_int() == 131072);
+  CHECK(opt->find("suffix_spec")->as_bool() == true);
+  CHECK(opt->find("suffix_burst")->as_bool() == false);
+  CHECK(opt->find("int8_prefill")->as_bool() == true);
+  CHECK(opt->find("deltanet_fast_scan")->as_bool() == false);
   CHECK(std::abs(parsed.find("inference")->find("allreduce_avg_us")->as_double() - 3.09) < 1e-6);
   CHECK(std::abs(parsed.find("inference")->find("aggregate_decode_tps")->as_double() - 290.4) < 1e-6);
   CHECK(std::abs(parsed.find("inference")->find("per_slot_decode_tps")->as_double() - 96.8) < 1e-6);
+}
+
+void test_deltanet_fast_scan_atomic_policy() {
+  const int saved = ait::get_deltanet_fast_scan_mode();
+  const char* prev_env = std::getenv("AIT_DN_FAST_SCAN");
+  const bool had_env = (prev_env != nullptr);
+  const std::string env_val = prev_env ? prev_env : "";
+
+  ::unsetenv("AIT_DN_FAST_SCAN");
+  ait::set_deltanet_fast_scan_mode(-1);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 1);
+
+  ::setenv("AIT_DN_FAST_SCAN", "0", 1);
+  ait::set_deltanet_fast_scan_mode(-1);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 0);
+
+  ::setenv("AIT_DN_FAST_SCAN", "2", 1);
+  ait::set_deltanet_fast_scan_mode(-1);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 2);
+
+  ait::set_deltanet_fast_scan_mode(0);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 0);
+  ait::set_deltanet_fast_scan_mode(1);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 1);
+  ait::set_deltanet_fast_scan_mode(99);
+  CHECK(ait::get_deltanet_fast_scan_mode() == 2);
+
+  if (had_env) ::setenv("AIT_DN_FAST_SCAN", env_val.c_str(), 1);
+  else ::unsetenv("AIT_DN_FAST_SCAN");
+  ait::set_deltanet_fast_scan_mode(saved);
 }
 
 }  // namespace
@@ -497,6 +545,7 @@ int main() {
   test_arena_and_pinned_pool();
   test_pack_format_and_safetensors_and_uring();
   test_telemetry_json_schema();
+  test_deltanet_fast_scan_atomic_policy();
   std::cout << "[PASS] All ait_core C++20 unit tests passed!\n";
   return 0;
 }

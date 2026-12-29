@@ -461,12 +461,21 @@ void SuffixDrafter::configure(const SuffixDraftConfig& cfg) {
   cfg_ = cfg;
   const int32_t hard_cap =
       cfg_.enable_burst ? SuffixDraftConfig::kMaxBurstDraft : SuffixDraftConfig::kMaxGraphDraft;
-  cfg_.min_draft = std::clamp<int32_t>(cfg_.min_draft, 1, hard_cap);
-  cfg_.max_draft = std::clamp<int32_t>(cfg_.max_draft, cfg_.min_draft, hard_cap);
+  cfg_.min_draft = std::clamp<int32_t>(cfg_.min_draft, 1, SuffixDraftConfig::kMaxGraphDraft);
+  configured_max_draft_ =
+      std::clamp<int32_t>(cfg.max_draft, cfg_.min_draft, SuffixDraftConfig::kMaxBurstDraft);
+  cfg_.max_draft = std::clamp<int32_t>(configured_max_draft_, cfg_.min_draft, hard_cap);
   cfg_.burst_min_accept_rate = std::clamp<float>(cfg_.burst_min_accept_rate, 0.50f, 1.0f);
+  enabled_atomic_.store(cfg_.enabled, std::memory_order_release);
+  burst_atomic_.store(cfg_.enable_burst, std::memory_order_release);
   if (corpus_.capacity() != round_down_pow2(cfg_.shared_corpus_capacity)) {
     corpus_.reset(cfg_.shared_corpus_capacity);
   }
+}
+
+void SuffixDrafter::set_runtime_toggles(bool enabled, bool enable_burst) noexcept {
+  enabled_atomic_.store(enabled, std::memory_order_release);
+  burst_atomic_.store(enable_burst, std::memory_order_release);
 }
 
 int32_t SuffixDrafter::snap_draft_length(int32_t raw_k, int32_t max_allowed_k, bool snap_buckets) {
@@ -496,11 +505,13 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
                                        const int32_t* stop_ids,
                                        size_t num_stop_ids) {
   SuffixDraftResult res;
-  if (!cfg_.enabled || !ctx || ctx_len < 3) return res;
+  const bool enabled_now = enabled_atomic_.load(std::memory_order_acquire);
+  if (!enabled_now || !ctx || ctx_len < 3) return res;
 
+  const bool burst_now = burst_atomic_.load(std::memory_order_acquire);
   const int32_t hard_cap =
-      cfg_.enable_burst ? SuffixDraftConfig::kMaxBurstDraft : SuffixDraftConfig::kMaxGraphDraft;
-  const int32_t max_k = std::min<int32_t>(std::min<int32_t>(cfg_.max_draft, hard_cap),
+      burst_now ? SuffixDraftConfig::kMaxBurstDraft : SuffixDraftConfig::kMaxGraphDraft;
+  const int32_t max_k = std::min<int32_t>(std::min<int32_t>(configured_max_draft_, hard_cap),
                                           max_draft_override);
   if (max_k < cfg_.min_draft) return res;
 
@@ -523,10 +534,10 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
   const bool allow_long_boost =
       (feedback.fail_streak == 0 && feedback.last_accepted_drafts >= cfg_.long_boost_min_streak);
   const bool allow_burst32 =
-      (cfg_.enable_burst && max_k >= 20 && sustained_high_acc &&
+      (burst_now && max_k >= 20 && sustained_high_acc &&
        feedback.last_accepted_drafts >= cfg_.burst32_min_streak);
   const bool allow_burst64 =
-      (cfg_.enable_burst && max_k >= 32 && sustained_high_acc &&
+      (burst_now && max_k >= 32 && sustained_high_acc &&
        feedback.last_accepted_drafts >= cfg_.burst64_min_streak);
   const float eff_spec_factor = allow_burst64
                                     ? std::max(cfg_.max_spec_factor, 2.25f)
@@ -677,7 +688,7 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
 }
 
 void SuffixDrafter::ingest_completed_sequence(const int32_t* tokens, size_t count) {
-  if (!cfg_.enabled || !tokens || count < 4) return;
+  if (!enabled_atomic_.load(std::memory_order_acquire) || !tokens || count < 4) return;
   corpus_.ingest_document(tokens, count);
 }
 

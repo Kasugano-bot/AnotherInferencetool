@@ -2,6 +2,18 @@
 
 namespace ait {
 
+JsonValue optimizations_to_json(const EngineOptimizations& opt) {
+  JsonValue j = JsonValue::object();
+  j["frspec_available"] = opt.frspec_available;
+  j["frspec_enabled"] = opt.frspec_enabled;
+  j["draft_vocab_size"] = opt.draft_vocab_size;
+  j["suffix_spec"] = opt.suffix_spec;
+  j["suffix_burst"] = opt.suffix_burst;
+  j["int8_prefill"] = opt.int8_prefill;
+  j["deltanet_fast_scan"] = opt.deltanet_fast_scan;
+  return j;
+}
+
 JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   JsonValue root = JsonValue::object();
   root["timestamp_ms"] = snap.timestamp_ms;
@@ -23,6 +35,7 @@ JsonValue telemetry_to_json(const TelemetrySnapshot& snap) {
   eng["active_requests"] = snap.engine.active_requests;
   eng["queued_requests"] = snap.engine.queued_requests;
   eng["total_requests"] = snap.engine.total_requests;
+  eng["optimizations"] = optimizations_to_json(snap.engine.optimizations);
   root["engine"] = std::move(eng);
 
   JsonValue gpus = JsonValue::array();

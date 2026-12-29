@@ -1,10 +1,19 @@
 import './styles/main.css';
 
-import { cancelAllRequests, switchProfile, TelemetryStreamClient } from './api';
+import {
+  cancelAllRequests,
+  switchProfile,
+  TelemetryStreamClient,
+  updateOptimizations,
+} from './api';
+import { normalizeOptimizations } from './normalize';
 import { ToastManager } from './toast';
 import type {
   ConnectionMode,
+  EngineOptimizations,
+  KvMode,
   NormalizedTelemetry,
+  OptimizationToggleKey,
   PrecisionProfile,
   TpsHistoryPoint,
 } from './types';
@@ -15,11 +24,52 @@ import { TelemetryView } from './views/telemetryView';
 const HISTORY_WINDOW_MS = 60_000;
 const MAX_HISTORY_POINTS = 260;
 
+const KV_MODE_LABELS: Record<KvMode, string> = {
+  'fp8-tiered': 'FP8 分层（高保真默认）',
+  'fwht4-vram': 'FWHT-4 全显存',
+  'fwht-k4v3-vram': 'FWHT-K4V3 全显存',
+  'fp4-vram': 'FP4 全显存（极速默认）',
+  'fp8-vram': 'FP8 全显存',
+  'bf16-tiered': 'BF16 分层',
+};
+
+const OPT_LABELS: Record<OptimizationToggleKey, { name: string; onHint: string; offHint: string }> = {
+  frspec_enabled: {
+    name: 'FR-Spec 128K 草稿裁剪',
+    onHint: '已切回 128K 频次裁剪草稿（零重载生效）',
+    offHint: '已切换为 248K 全词表草稿（零重载生效）',
+  },
+  suffix_spec: {
+    name: 'CPU SuffixDecoding 混合投机',
+    onHint: '已开启零显存 CPU 后缀投机',
+    offHint: '已关闭 CPU 后缀投机',
+  },
+  suffix_burst: {
+    name: '高阶后缀突发验证 (K≤63)',
+    onHint: '已开启高阶突发验证（K=20..63）',
+    offHint: '已收紧为 CUDA-Graph 桶验证（K≤15）',
+  },
+  int8_prefill: {
+    name: 'sm_86 INT8-TC 预填充',
+    onHint: '已开启 INT8-TC 预填充与融合 AR+HC',
+    offHint: '已切回 BF16/FP16-TC 预填充路径',
+  },
+  deltanet_fast_scan: {
+    name: 'DeltaNet FP16-TC 快速扫描',
+    onHint: '已开启 FP16-TC 分块-64 扫描（下个分块即生效）',
+    offHint: '已切回 BF16 基准扫描（下个分块即生效）',
+  },
+};
+
 class ConsoleApp {
   private connectionMode: ConnectionMode = 'reconnecting';
   private activeProfile: PrecisionProfile = 'speed';
+  private activeKvMode: KvMode = 'fp4-vram';
+  private activeMtpSteps = 3;
+  private activeOptimizations: EngineOptimizations = normalizeOptimizations();
   private activeModelId = 'Qwen/Qwen4-35B-A3B';
   private switchingProfile = false;
+  private pendingOptKeys = new Set<OptimizationToggleKey>();
   private cancellingAll = false;
   private totalInFlight = 0;
   private latestSnapshot: NormalizedTelemetry | null = null;
@@ -47,7 +97,12 @@ class ConsoleApp {
     );
 
     this.telemetryView = new TelemetryView(
-      document.getElementById('telemetry-mount') as HTMLElement
+      document.getElementById('telemetry-mount') as HTMLElement,
+      {
+        onKvModeChange: (kvMode) => void this.performKvModeSwitch(kvMode),
+        onMtpStepsChange: (steps) => void this.performMtpStepsSwitch(steps),
+        onOptimizationToggle: (key, enabled) => void this.performOptimizationToggle(key, enabled),
+      }
     );
 
     this.playgroundView = new PlaygroundView(
@@ -55,7 +110,7 @@ class ConsoleApp {
       document.getElementById('playground-controls-mount') as HTMLElement,
       {
         getModelId: () => this.activeModelId,
-        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? 4,
+        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? this.activeMtpSteps,
         announce: (msg) => this.toast.announce(msg),
         notify: (msg, variant) => this.toast.show(msg, variant),
       }
@@ -65,7 +120,7 @@ class ConsoleApp {
       document.getElementById('playground-bench-mount') as HTMLElement,
       {
         getProfile: () => this.activeProfile,
-        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? 4,
+        getMtpSteps: () => this.latestSnapshot?.engine.mtpSteps ?? this.activeMtpSteps,
         notify: (msg, variant) => this.toast.show(msg, variant),
       }
     );
@@ -100,6 +155,8 @@ class ConsoleApp {
       selectTab: (id: 'tab-telemetry' | 'tab-playground') => this.selectTab(id, false),
       getConnectionMode: () => this.connectionMode,
       getActiveCount: () => this.totalInFlight,
+      getKvMode: () => this.activeKvMode,
+      getOptimizations: () => ({ ...this.activeOptimizations }),
     };
   }
 
@@ -187,13 +244,15 @@ class ConsoleApp {
 
   private async performProfileSwitch(target: PrecisionProfile): Promise<void> {
     this.switchingProfile = true;
-    const prev = this.activeProfile;
-    this.updateProfileButtons(target, true);
-
-    const kvMode = target === 'speed' ? 'fp4-vram' : 'fp8-tiered';
+    const prevProfile = this.activeProfile;
+    const prevKv = this.activeKvMode;
+    const kvMode: KvMode = target === 'speed' ? 'fp4-vram' : 'fp8-tiered';
     const engramMode = this.latestSnapshot?.engine.engramMode ?? 'ram-fp8';
-    const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? 4;
+    const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? this.activeMtpSteps;
     const label = target === 'speed' ? '极速 W4' : '高保真 W8';
+
+    this.updateProfileButtons(target, true);
+    this.telemetryView.setControlBusy(true, `正在热切换至 ${label}…`);
 
     try {
       const res = await switchProfile({
@@ -203,11 +262,20 @@ class ConsoleApp {
         mtp_steps: mtpSteps,
       });
       this.activeProfile = res.profile;
+      this.activeKvMode = res.kv_mode;
+      this.activeMtpSteps = res.mtp_steps;
+      this.telemetryView.syncControlState({
+        kvMode: res.kv_mode,
+        mtpSteps: res.mtp_steps,
+      });
+      this.playgroundView.setMtpSteps(res.mtp_steps);
       const reload = res.reload_ms ? `（热切换耗时 ${res.reload_ms.toFixed(0)} ms）` : '';
-      this.toast.show(`已切换至 ${label} 档位${reload}`, 'success');
+      this.toast.show(`已切换至 ${label} 档位 · KV ${KV_MODE_LABELS[res.kv_mode] ?? res.kv_mode}${reload}`, 'success');
       void this.streamClient.refreshOnce();
     } catch (err) {
-      this.activeProfile = prev;
+      this.activeProfile = prevProfile;
+      this.activeKvMode = prevKv;
+      this.telemetryView.syncControlState({ kvMode: prevKv, mtpSteps: this.activeMtpSteps });
       this.toast.show(
         `切换至 ${label} 失败：${err instanceof Error ? err.message : String(err)}`,
         'danger'
@@ -215,6 +283,124 @@ class ConsoleApp {
     } finally {
       this.switchingProfile = false;
       this.updateProfileButtons(this.activeProfile, false);
+      this.telemetryView.setControlBusy(false);
+    }
+  }
+
+  private async performKvModeSwitch(targetKv: KvMode): Promise<void> {
+    if (this.switchingProfile || targetKv === this.activeKvMode) return;
+    this.switchingProfile = true;
+    const prevKv = this.activeKvMode;
+    const profile = this.latestSnapshot?.engine.profile ?? this.activeProfile;
+    const engramMode = this.latestSnapshot?.engine.engramMode ?? 'ram-fp8';
+    const mtpSteps = this.latestSnapshot?.engine.mtpSteps ?? this.activeMtpSteps;
+    const kvLabel = KV_MODE_LABELS[targetKv] ?? targetKv;
+
+    this.updateProfileButtons(profile, true);
+    this.telemetryView.syncControlState({ kvMode: targetKv });
+    this.telemetryView.setControlBusy(true, `正在切换 KV 缓存为 ${kvLabel}…`);
+
+    try {
+      const res = await switchProfile({
+        profile,
+        kv_mode: targetKv,
+        engram_mode: engramMode,
+        mtp_steps: mtpSteps,
+      });
+      this.activeProfile = res.profile;
+      this.activeKvMode = res.kv_mode;
+      this.activeMtpSteps = res.mtp_steps;
+      this.telemetryView.syncControlState({
+        kvMode: res.kv_mode,
+        mtpSteps: res.mtp_steps,
+      });
+      const reload = res.reload_ms ? `（热切换耗时 ${res.reload_ms.toFixed(0)} ms）` : '';
+      this.toast.show(`已切换 KV 缓存模式为 ${KV_MODE_LABELS[res.kv_mode] ?? res.kv_mode}${reload}`, 'success');
+      void this.streamClient.refreshOnce();
+    } catch (err) {
+      this.activeKvMode = prevKv;
+      this.telemetryView.syncControlState({ kvMode: prevKv });
+      this.toast.show(
+        `切换 KV 缓存失败：${err instanceof Error ? err.message : String(err)}`,
+        'danger'
+      );
+    } finally {
+      this.switchingProfile = false;
+      this.updateProfileButtons(this.activeProfile, false);
+      this.telemetryView.setControlBusy(false);
+    }
+  }
+
+  private async performMtpStepsSwitch(targetSteps: number): Promise<void> {
+    const clamped = Math.max(0, Math.min(4, Math.round(targetSteps)));
+    if (this.switchingProfile || clamped === this.activeMtpSteps) return;
+    this.switchingProfile = true;
+    const prevSteps = this.activeMtpSteps;
+    const profile = this.latestSnapshot?.engine.profile ?? this.activeProfile;
+    const kvMode = this.latestSnapshot?.engine.kvMode ?? this.activeKvMode;
+    const engramMode = this.latestSnapshot?.engine.engramMode ?? 'ram-fp8';
+
+    this.updateProfileButtons(profile, true);
+    this.telemetryView.syncControlState({ mtpSteps: clamped });
+    this.telemetryView.setControlBusy(true, clamped === 0 ? '正在关闭 MTP…' : `正在调整 MTP 深度为 K=${clamped}…`);
+
+    try {
+      const res = await switchProfile({
+        profile,
+        kv_mode: kvMode,
+        engram_mode: engramMode,
+        mtp_steps: clamped,
+      });
+      this.activeMtpSteps = res.mtp_steps;
+      this.activeKvMode = res.kv_mode;
+      this.telemetryView.syncControlState({
+        kvMode: res.kv_mode,
+        mtpSteps: res.mtp_steps,
+      });
+      this.playgroundView.setMtpSteps(res.mtp_steps);
+      this.toast.show(
+        res.mtp_steps === 0 ? '已关闭 MTP 多词元投机（K=0）' : `已将 MTP 投机步数设为 K=${res.mtp_steps}`,
+        'success'
+      );
+      void this.streamClient.refreshOnce();
+    } catch (err) {
+      this.activeMtpSteps = prevSteps;
+      this.telemetryView.syncControlState({ mtpSteps: prevSteps });
+      this.toast.show(
+        `调整 MTP 投机步数失败：${err instanceof Error ? err.message : String(err)}`,
+        'danger'
+      );
+    } finally {
+      this.switchingProfile = false;
+      this.updateProfileButtons(this.activeProfile, false);
+      this.telemetryView.setControlBusy(false);
+    }
+  }
+
+  private async performOptimizationToggle(
+    key: OptimizationToggleKey,
+    enabled: boolean
+  ): Promise<void> {
+    if (this.pendingOptKeys.has(key)) return;
+    this.pendingOptKeys.add(key);
+    this.telemetryView.setOptimizationPending(key, true);
+    const meta = OPT_LABELS[key];
+
+    try {
+      const res = await updateOptimizations({ [key]: enabled });
+      this.activeOptimizations = normalizeOptimizations(res.optimizations);
+      this.telemetryView.syncControlState({ optimizations: this.activeOptimizations });
+      this.toast.show(`${meta.name}：${enabled ? meta.onHint : meta.offHint}`, 'success');
+      void this.streamClient.refreshOnce();
+    } catch (err) {
+      this.telemetryView.syncControlState({ optimizations: this.activeOptimizations });
+      this.toast.show(
+        `${meta.name} 切换失败：${err instanceof Error ? err.message : String(err)}`,
+        'danger'
+      );
+    } finally {
+      this.pendingOptKeys.delete(key);
+      this.telemetryView.setOptimizationPending(key, false);
     }
   }
 
@@ -311,8 +497,16 @@ class ConsoleApp {
     this.latestSnapshot = snap;
     this.activeModelId = snap.engine.modelId;
 
-    if (!this.switchingProfile && snap.engine.profile !== this.activeProfile) {
-      this.updateProfileButtons(snap.engine.profile, false);
+    if (!this.switchingProfile) {
+      if (snap.engine.profile !== this.activeProfile) {
+        this.updateProfileButtons(snap.engine.profile, false);
+      }
+      this.activeKvMode = snap.engine.kvMode;
+      this.activeMtpSteps = snap.engine.mtpSteps;
+    }
+
+    if (this.pendingOptKeys.size === 0) {
+      this.activeOptimizations = snap.engine.optimizations;
     }
 
     this.updateCancelAllButton(snap.engine.activeRequests, snap.engine.queuedRequests);

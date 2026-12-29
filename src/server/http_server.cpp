@@ -1754,13 +1754,15 @@ struct ServerContext {
 
   static std::string allowed_methods_for_known_route(const std::string& path) {
     if (path == "/health" || path == "/api/telemetry" || path == "/api/telemetry/stream" ||
+        path == "/v1/telemetry" || path == "/v1/telemetry/stream" ||
         path == "/api/requests" || path == "/api/web-search" || path == "/v1/models" ||
         path.rfind("/api/benchmark/", 0) == 0) {
       return "GET, OPTIONS";
     }
     if (path == "/api/requests/cancel-all" || path == "/api/benchmark" ||
-        path == "/api/config/profile" || path == "/v1/chat/completions" ||
-        path == "/v1/responses" || path == "/v1/messages") {
+        path == "/api/config/profile" || path == "/v1/control/switch" ||
+        path == "/api/config/optimizations" || path == "/v1/control/optimizations" ||
+        path == "/v1/chat/completions" || path == "/v1/responses" || path == "/v1/messages") {
       return "POST, OPTIONS";
     }
     return "";
@@ -1823,8 +1825,8 @@ struct ServerContext {
       return;
     }
 
-    // 2. GET /api/telemetry
-    if (req.method == "GET" && req.path == "/api/telemetry") {
+    // 2. GET /api/telemetry (and /v1/telemetry alias)
+    if (req.method == "GET" && (req.path == "/api/telemetry" || req.path == "/v1/telemetry")) {
       send_json(cfd, 200, host::telemetry_snapshot_enriched_json(*telemetry));
       ::close(cfd);
       return;
@@ -1873,8 +1875,9 @@ struct ServerContext {
       return;
     }
 
-    // 3. GET /api/telemetry/stream (SSE on dedicated detached thread so WebUI tabs NEVER starve pools!)
-    if (req.method == "GET" && req.path == "/api/telemetry/stream") {
+    // 3. GET /api/telemetry/stream (and /v1/telemetry/stream alias; dedicated detached thread)
+    if (req.method == "GET" &&
+        (req.path == "/api/telemetry/stream" || req.path == "/v1/telemetry/stream")) {
       int32_t cur_sse = active_sse_streams.load(std::memory_order_relaxed);
       while (cur_sse < kMaxTelemetrySseClients &&
              !active_sse_streams.compare_exchange_weak(cur_sse, cur_sse + 1,
@@ -1978,8 +1981,9 @@ struct ServerContext {
       return;
     }
 
-    // 6. POST /api/config/profile
-    if (req.method == "POST" && req.path == "/api/config/profile") {
+    // 6. POST /api/config/profile (and /v1/control/switch alias)
+    if (req.method == "POST" &&
+        (req.path == "/api/config/profile" || req.path == "/v1/control/switch")) {
       JsonValue body;
       std::string perr;
       if (!parse_json(req.body, body, perr) || !body.is_object()) {
@@ -2036,6 +2040,56 @@ struct ServerContext {
       resp["engram_mode"] = engram_mode_name(neng);
       resp["mtp_steps"] = nmtp;
       resp["reload_ms"] = reload_ms;
+      send_json(cfd, 200, resp);
+      ::close(cfd);
+      return;
+    }
+
+    // 6a. POST /v1/control/optimizations (and /api/config/optimizations alias): zero-reload toggles
+    if (req.method == "POST" &&
+        (req.path == "/v1/control/optimizations" || req.path == "/api/config/optimizations")) {
+      JsonValue body;
+      std::string perr;
+      if (!parse_json(req.body, body, perr) || !body.is_object()) {
+        send_error_json(cfd, 400, "Invalid JSON body: " + perr);
+        ::close(cfd);
+        return;
+      }
+      runtime::RuntimeOptimizationPatch patch;
+      auto parse_bool_field = [&](const char* key, bool& has_flag, bool& out_val) -> bool {
+        const auto* v = body.find(key);
+        if (!v) return true;
+        if (!v->is_bool()) {
+          send_error_json(cfd, 400,
+                          std::string("Invalid type for '") + key + "' (expected boolean)");
+          return false;
+        }
+        has_flag = true;
+        out_val = v->as_bool();
+        return true;
+      };
+      if (!parse_bool_field("frspec_enabled", patch.set_frspec_enabled, patch.frspec_enabled) ||
+          !parse_bool_field("suffix_spec", patch.set_suffix_spec, patch.suffix_spec) ||
+          !parse_bool_field("suffix_burst", patch.set_suffix_burst, patch.suffix_burst) ||
+          !parse_bool_field("int8_prefill", patch.set_int8_prefill, patch.int8_prefill) ||
+          !parse_bool_field("deltanet_fast_scan", patch.set_deltanet_fast_scan,
+                            patch.deltanet_fast_scan)) {
+        ::close(cfd);
+        return;
+      }
+
+      EngineOptimizations updated;
+      Status st = runner->update_optimizations(patch, updated);
+      if (!st) {
+        send_error_json(cfd, 400, st.message);
+        ::close(cfd);
+        return;
+      }
+
+      JsonValue resp = JsonValue::object();
+      resp["ok"] = true;
+      resp["status"] = "ok";
+      resp["optimizations"] = optimizations_to_json(updated);
       send_json(cfd, 200, resp);
       ::close(cfd);
       return;

@@ -154,6 +154,19 @@ class MtpScheduler {
   std::unique_ptr<Impl> impl_;
 };
 
+struct RuntimeOptimizationPatch {
+  bool set_frspec_enabled = false;
+  bool frspec_enabled = false;
+  bool set_suffix_spec = false;
+  bool suffix_spec = true;
+  bool set_suffix_burst = false;
+  bool suffix_burst = true;
+  bool set_int8_prefill = false;
+  bool int8_prefill = true;
+  bool set_deltanet_fast_scan = false;
+  bool deltanet_fast_scan = true;
+};
+
 // End-to-end Dual RTX 3060 Qwen4-35B-A3B inference engine coordinator.
 class ModelRunner {
  public:
@@ -171,6 +184,11 @@ class ModelRunner {
                         EngramMode new_engram_mode,
                         uint32_t new_mtp_steps,
                         double& reload_ms);
+
+  // Zero-reload atomic runtime toggles for FR-Spec, SuffixDecoding, INT8 prefill, DeltaNet fast scan.
+  EngineOptimizations runtime_optimizations() const;
+  Status update_optimizations(const RuntimeOptimizationPatch& patch,
+                              EngineOptimizations& out_current);
 
   Status generate(const GenerationRequest& req, const TokenCallback& on_token);
   Status run_benchmark(const BenchmarkRequest& req, BenchmarkResult& out);
