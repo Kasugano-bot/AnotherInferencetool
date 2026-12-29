@@ -9,16 +9,25 @@
 namespace ait::runtime {
 
 struct SuffixDraftConfig {
+  static constexpr int32_t kMaxGraphDraft = 15;  // Max CUDA-Graph decode draft (M = 16)
+  static constexpr int32_t kMaxBurstDraft = 63;  // Max Tensor-Core burst verify draft (M = 64)
+
   bool enabled = true;
+  bool enable_burst = true;           // Allow high-order TC burst verify K=31/63 (M=32/64)
   int32_t min_draft = 2;              // Minimum draft length K to trigger (M = K + 1 >= 3)
-  int32_t max_draft = 15;             // Hard cap on K_suf (M <= 16 = kMaxSoloOrderRows)
+  int32_t max_draft = 63;             // Hard cap on K_suf (1..63; clamped to 15 if !enable_burst)
   int32_t min_match_tier1 = 5;        // Cold-start min match len in active slot (4 allowed if multi-hit consensus or hot streak)
   int32_t min_match_tier2 = 5;        // Cold-start min match len in shared session corpus
   float max_spec_factor = 1.50f;      // ArcticInference adaptive K <= floor(max_spec_factor * match_len)
   float min_confidence = 0.65f;       // Min step-0 continuation vote share
   int32_t long_boost_min_match = 12;  // Min match len + hot streak required to cross M>8 split cliff to K=15 (M=16)
   int32_t long_boost_min_streak = 6;  // Prev suffix accepted drafts required before boosting K=7 -> K=15
-  bool snap_to_graph_buckets = true;  // Snap K into Dual-3060 CUDA Graph buckets {2,4,7,15} (M={3,5,8,16})
+  int32_t burst32_min_match = 12;     // Dual-3060 calibrated: M=24..32 FP16-TC (~24.5ms) <= M=16 graph (25.4ms)!
+  int32_t burst32_min_streak = 6;     // Verified K=7 streak (>=6/7 >=85%) skips redundant 25.4ms K=15 rung -> K=20..31!
+  int32_t burst64_min_match = 24;     // Min exact match len required to escalate K=24..31 -> K=63 (M=64)
+  int32_t burst64_min_streak = 18;    // Prev burst accepted drafts required before K=63 (M=64, ~30-32ms)
+  float burst_min_accept_rate = 0.85f;  // Sustained previous-step accept ratio required to enter/stay in burst
+  bool snap_to_graph_buckets = true;  // Snap K<=19 to CUDA-Graph buckets {2,4,7,15}; K>=20 uses dynamic eager TC burst
   size_t shared_corpus_capacity = 1ULL << 20;  // 1,048,576 tokens (~24 MiB RAM, 0 GPU VRAM)
 };
 
@@ -33,7 +42,9 @@ struct SuffixDraftResult {
 
 struct SuffixSlotFeedback {
   int32_t last_accepted_drafts = 0;  // Accepted draft tokens on last suffix step (streak hysteresis)
-  int32_t fail_streak = 0;           // Consecutive 0-accept suffix attempts (anti-thrashing cooldown)
+  int32_t last_proposed_drafts = 0;  // Proposed draft tokens on last suffix step (accept-ratio check)
+  int32_t fail_streak = 0;           // Consecutive low-yield suffix attempts (anti-thrashing cooldown)
+  int32_t burst_streak = 0;          // Consecutive >=85% high-accept suffix steps
 };
 
 struct SuffixTelemetry {
@@ -41,8 +52,11 @@ struct SuffixTelemetry {
   uint64_t hits = 0;
   uint64_t tier1_hits = 0;
   uint64_t tier2_hits = 0;
+  uint64_t burst_hits = 0;
   uint64_t proposed_tokens = 0;
   uint64_t accepted_tokens = 0;
+  uint64_t burst_proposed_tokens = 0;
+  uint64_t burst_accepted_tokens = 0;
   double lookup_us_sum = 0.0;
 
   double hit_rate() const {
@@ -68,7 +82,7 @@ class SlotSuffixIndex {
   static constexpr size_t kBucketCount = 1ULL << 16;  // 65,536 buckets (512 KiB; fits in L2/L3)
   static constexpr size_t kBucketMask = kBucketCount - 1;
   static constexpr int32_t kMaxChainScan = 64;
-  static constexpr int32_t kMaxMatchLen = 64;
+  static constexpr int32_t kMaxMatchLen = 128;
 
   SlotSuffixIndex() = default;
 
@@ -117,7 +131,7 @@ class SlotSuffixIndex {
 class SharedSuffixCorpus {
  public:
   static constexpr int32_t kMaxChainScan = 64;
-  static constexpr int32_t kMaxMatchLen = 64;
+  static constexpr int32_t kMaxMatchLen = 128;
 
   explicit SharedSuffixCorpus(size_t capacity = 1ULL << 20);
 
@@ -175,8 +189,8 @@ class SuffixDrafter {
   void configure(const SuffixDraftConfig& cfg);
   const SuffixDraftConfig& config() const noexcept { return cfg_; }
 
-  // Snap draft length K into Dual-3060 discrete CUDA Graph buckets {2, 4, 7, 15}
-  // (verifying M = K + 1 in {3, 5, 8, 16}: M=3,5 already captured by MTP; only 2 new graphs!).
+  // Snap draft length K into Dual-3060 discrete verify buckets {2, 4, 7, 15, 31, 63}
+  // (M = K + 1 in {3, 5, 8, 16} via CUDA Graph decode; M in {32, 64} via DeviceArena TC burst).
   static int32_t snap_draft_length(int32_t raw_k, int32_t max_allowed_k, bool snap_buckets);
 
   // Query Tier-1 (slot) + Tier-2 (shared corpus) and return a calibrated linear draft.

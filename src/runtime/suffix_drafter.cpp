@@ -453,12 +453,17 @@ bool SharedSuffixCorpus::query_draft(const int32_t* ctx,
 // ===========================================================================
 
 SuffixDrafter::SuffixDrafter(const SuffixDraftConfig& cfg)
-    : cfg_(cfg), corpus_(cfg.shared_corpus_capacity) {}
+    : cfg_(cfg), corpus_(cfg.shared_corpus_capacity) {
+  configure(cfg);
+}
 
 void SuffixDrafter::configure(const SuffixDraftConfig& cfg) {
   cfg_ = cfg;
-  cfg_.min_draft = std::clamp<int32_t>(cfg_.min_draft, 1, 15);
-  cfg_.max_draft = std::clamp<int32_t>(cfg_.max_draft, cfg_.min_draft, 15);
+  const int32_t hard_cap =
+      cfg_.enable_burst ? SuffixDraftConfig::kMaxBurstDraft : SuffixDraftConfig::kMaxGraphDraft;
+  cfg_.min_draft = std::clamp<int32_t>(cfg_.min_draft, 1, hard_cap);
+  cfg_.max_draft = std::clamp<int32_t>(cfg_.max_draft, cfg_.min_draft, hard_cap);
+  cfg_.burst_min_accept_rate = std::clamp<float>(cfg_.burst_min_accept_rate, 0.50f, 1.0f);
   if (corpus_.capacity() != round_down_pow2(cfg_.shared_corpus_capacity)) {
     corpus_.reset(cfg_.shared_corpus_capacity);
   }
@@ -470,9 +475,12 @@ int32_t SuffixDrafter::snap_draft_length(int32_t raw_k, int32_t max_allowed_k, b
   if (!snap_buckets) return k;
   // Dual-3060 physics & VRAM guard:
   //   - M=3 (K=2) and M=5 (K=4) are ALREADY captured by baseline MTP (0 MiB extra VRAM).
-  //   - M=8 (K=7, 14.3ms -> 552 tok/s) and M=16 (K=15, 26.4ms -> 600 tok/s) are the ONLY
-  //     2 extra graph buckets (~16-20 MiB/GPU total across both fidelity & speed!).
-  //   - Avoids M=4/M=6 extra graph bloat AND avoids the M=9..12 split-tile cliff!
+  //   - M=8 (K=7, 14.3ms -> 552 tok/s) and M=16 (K=15, 25.4ms -> 630 tok/s) are the ONLY
+  //     2 extra decode graph buckets (strictly snap K <= 19 to {2,4,7,15} -> 0 extra graphs!).
+  //   - K >= 20 (M=21..64) uses the dynamic DeviceArena FP16-TC prefill/grouped-MoE path
+  //     (0 CUDA Graphs, 0 permanent VRAM, ~24.5ms @ M=32, ~30-32ms @ M=64!), so pass exact K
+  //     through unchanged (never wastefully truncate K=55->31 near EOF/stop or K=24->15!).
+  if (k >= 20) return k;
   if (k >= 15) return 15;
   if (k >= 7) return 7;
   if (k >= 4) return 4;
@@ -490,30 +498,61 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
   SuffixDraftResult res;
   if (!cfg_.enabled || !ctx || ctx_len < 3) return res;
 
-  const int32_t max_k = std::min<int32_t>(cfg_.max_draft, max_draft_override);
+  const int32_t hard_cap =
+      cfg_.enable_burst ? SuffixDraftConfig::kMaxBurstDraft : SuffixDraftConfig::kMaxGraphDraft;
+  const int32_t max_k = std::min<int32_t>(std::min<int32_t>(cfg_.max_draft, hard_cap),
+                                          max_draft_override);
   if (max_k < cfg_.min_draft) return res;
 
   const auto t0 = std::chrono::steady_clock::now();
 
   // Hysteresis & anti-thrashing thresholds:
   // - Hot streak (prev suffix accepted >= 3 tokens): relax min_match slightly to stay in groove.
-  // - Zero-accept fail_streak >= 1: raise bar cleanly so diverging spans don't thrash.
+  // - Zero/low-accept fail_streak >= 1: raise bar cleanly so diverging spans don't thrash.
+  // - Burst Verify (K=20..63, M=21..64): requires an ALREADY verified verbatim streak with
+  //   sustained >= burst_min_accept_rate (default 85%), dropping back immediately on any break!
   const int32_t cooldown = std::min<int32_t>(feedback.fail_streak, 2);
   const bool hot_streak = (feedback.fail_streak == 0 && feedback.last_accepted_drafts >= 3);
+  const float last_acc_rate =
+      (feedback.last_proposed_drafts > 0)
+          ? (static_cast<float>(feedback.last_accepted_drafts) /
+             static_cast<float>(feedback.last_proposed_drafts))
+          : 1.0f;
+  const bool sustained_high_acc =
+      (feedback.fail_streak == 0 && last_acc_rate + 1e-4f >= cfg_.burst_min_accept_rate);
   const bool allow_long_boost =
       (feedback.fail_streak == 0 && feedback.last_accepted_drafts >= cfg_.long_boost_min_streak);
-  const float eff_spec_factor = hot_streak ? std::max(cfg_.max_spec_factor, 1.75f)
-                                           : cfg_.max_spec_factor;
+  const bool allow_burst32 =
+      (cfg_.enable_burst && max_k >= 20 && sustained_high_acc &&
+       feedback.last_accepted_drafts >= cfg_.burst32_min_streak);
+  const bool allow_burst64 =
+      (cfg_.enable_burst && max_k >= 32 && sustained_high_acc &&
+       feedback.last_accepted_drafts >= cfg_.burst64_min_streak);
+  const float eff_spec_factor = allow_burst64
+                                    ? std::max(cfg_.max_spec_factor, 2.25f)
+                                    : (allow_burst32
+                                           ? std::max(cfg_.max_spec_factor, 2.00f)
+                                           : (hot_streak ? std::max(cfg_.max_spec_factor, 1.75f)
+                                                         : cfg_.max_spec_factor));
   const int32_t eff_min_t1 = hot_streak ? std::max<int32_t>(3, cfg_.min_match_tier1 - 1)
                                         : (cfg_.min_match_tier1 + cooldown);
   const int32_t eff_min_t2 = cfg_.min_match_tier2 + cooldown;
 
-  // Dual-3060 cap:
+  // Dual-3060 physics-calibrated adaptive ladder:
   //   - Cold-start 5-token match probes safely at K=4 (M=5 = 10.8ms < MTP K=4's 13.7ms!).
   //   - Longer matches (mlen >= 6) or hot streaks scale immediately to K=7 (M=8 = 14.3ms -> 552 tok/s).
-  //   - Verified long verbatim streaks (mlen >= 12 & prev_acc >= 6) jump over M>8 cliff to K=15 (M=16 -> 600 tok/s).
+  //   - Verified verbatim streaks escalate (skipping redundant 25.4ms K=15 when burst is enabled!):
+  //       mlen >= 12 & prev_acc >= 6  & acc >= 85% -> K=20..31 (M=21..32 FP16-TC burst, ~24.5ms!)
+  //       mlen >= 24 & prev_acc >= 18 & acc >= 85% -> K=32..63 (M=33..64 FP16-TC burst, ~30-32ms!)
+  //     (When burst is disabled, falls back cleanly to K=15 [M=16 graph].)
   auto cap_for_match = [&](int32_t mlen) -> int32_t {
     if (!cfg_.snap_to_graph_buckets) return max_k;
+    if (allow_burst64 && mlen >= cfg_.burst64_min_match && max_k >= 32) {
+      return std::min<int32_t>(max_k, 63);
+    }
+    if (allow_burst32 && mlen >= cfg_.burst32_min_match && max_k >= 20) {
+      return std::min<int32_t>(max_k, 31);
+    }
     if (allow_long_boost && mlen >= cfg_.long_boost_min_match && max_k >= 15) {
       return std::min<int32_t>(max_k, 15);
     }
@@ -574,17 +613,24 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
     }
   }
 
-  // 2. Tier-2: Shared session corpus lookup (skip when Tier-1 already has a long >=8-tok match!)
+  // 2. Tier-2: Shared session corpus lookup (skip when Tier-1 already has a long >=8-tok match!).
+  //    Keep Tier-2 strictly within the bit-exact match_solo=true CUDA-Graph envelope (K <= 15):
+  //    cross-request prose matches carry razor-thin natural-language ties where Tensor-Core MMA
+  //    reduction order can flip a greedy token, whereas Tier-1 in-context copy/edit tokens are
+  //    overwhelmingly sharp and escalate freely into K=20..63 FP16-TC burst!
   SuffixDraftResult t2_res;
   bool t2_ok = false;
   if ((!t1_ok || t1_res.match_len < 8) && corpus_.capacity() > 0) {
-    const int32_t t2_max_k = (allow_long_boost && max_k >= 15) ? max_k
-                                                               : std::min<int32_t>(max_k, 7);
+    const int32_t t2_hard = std::min<int32_t>(max_k, SuffixDraftConfig::kMaxGraphDraft);
+    const int32_t t2_max_k = (allow_long_boost && t2_hard >= 15) ? t2_hard
+                                                                 : std::min<int32_t>(t2_hard, 7);
+    const float t2_spec_factor =
+        hot_streak ? std::max(cfg_.max_spec_factor, 1.75f) : cfg_.max_spec_factor;
     t2_ok = corpus_.query_draft(ctx, ctx_len, t2_max_k, eff_min_t2,
-                                /*allow_consensus_minus1=*/(cooldown == 0), eff_spec_factor,
+                                /*allow_consensus_minus1=*/(cooldown == 0), t2_spec_factor,
                                 cfg_.min_draft, stop_ids, num_stop_ids, t2_res);
     if (t2_ok && cfg_.snap_to_graph_buckets) {
-      const int32_t cap = cap_for_match(t2_res.match_len);
+      const int32_t cap = std::min<int32_t>(cap_for_match(t2_res.match_len), t2_hard);
       if (static_cast<int32_t>(t2_res.tokens.size()) > cap) {
         t2_res.tokens.resize(static_cast<size_t>(cap));
       }
@@ -622,6 +668,9 @@ SuffixDraftResult SuffixDrafter::draft(const SlotSuffixIndex& slot_index,
       stats_.hits += 1;
       if (res.tier == 1) stats_.tier1_hits += 1;
       else if (res.tier == 2) stats_.tier2_hits += 1;
+      if (static_cast<int32_t>(res.tokens.size()) > SuffixDraftConfig::kMaxGraphDraft) {
+        stats_.burst_hits += 1;
+      }
     }
   }
   return res;
@@ -637,17 +686,29 @@ void SuffixDrafter::record_outcome(uint32_t proposed,
                                    SuffixSlotFeedback& feedback) {
   if (proposed == 0) return;
   const uint32_t clamped = std::min(accepted, proposed);
+  feedback.last_proposed_drafts = static_cast<int32_t>(proposed);
   feedback.last_accepted_drafts = static_cast<int32_t>(clamped);
+  const float acc_rate = static_cast<float>(clamped) / static_cast<float>(proposed);
   // Treat 0 accepted OR <= 1 accepted on a >= 4-token draft (<25% yield) as a false trigger
   // so noisy 5-token boilerplate matches in novel code immediately cool down instead of thrashing!
   if (clamped == 0 || (proposed >= 4 && clamped <= 1)) {
     feedback.fail_streak = std::min<int32_t>(feedback.fail_streak + 1, 4);
+    feedback.burst_streak = 0;
   } else {
     feedback.fail_streak = 0;
+    if (acc_rate + 1e-4f >= cfg_.burst_min_accept_rate && clamped >= 4) {
+      feedback.burst_streak = std::min<int32_t>(feedback.burst_streak + 1, 16);
+    } else {
+      feedback.burst_streak = 0;
+    }
   }
   std::unique_lock<std::shared_mutex> lock(stats_mu_);
   stats_.proposed_tokens += proposed;
   stats_.accepted_tokens += clamped;
+  if (static_cast<int32_t>(proposed) > SuffixDraftConfig::kMaxGraphDraft) {
+    stats_.burst_proposed_tokens += proposed;
+    stats_.burst_accepted_tokens += clamped;
+  }
 }
 
 void SuffixDrafter::clear_corpus() { corpus_.clear(); }

@@ -2845,73 +2845,178 @@ void test_suffix_drafter() {
     CHECK(fb.fail_streak == 0 && fb.last_accepted_drafts == 5);
   }
 
-  // 4. Latency benchmark on 32K-token sequence (MUST be < 30 us/step!)
+  // 4. High-order Burst Escalation Ladder (K=7 -> K=31 [M=32] -> K=63 [M=64]) & Instant Drop-Back
+  {
+    SuffixDraftConfig cfg;
+    cfg.shared_corpus_capacity = 0;  // Isolate Tier-1
+    cfg.enable_burst = true;
+    cfg.max_draft = 63;
+    SuffixDrafter drafter(cfg);
+    SlotSuffixIndex idx;
+
+    // Build a 200-token verbatim block followed by a separator and an exact prefix match of 40 tokens.
+    std::vector<int32_t> seq;
+    for (int32_t i = 0; i < 200; ++i) seq.push_back(2000 + i);
+    seq.push_back(9999);
+    for (int32_t i = 0; i < 40; ++i) seq.push_back(2000 + i);
+    idx.append_batch(seq.data(), seq.size());
+
+    // Cold start (m=40, prev_acc=0): MUST probe safely at K=7, never jump straight to burst!
+    SuffixSlotFeedback fb{};
+    auto r0 = drafter.draft(idx, seq.data(), seq.size(), 63, fb);
+    CHECK(r0.tier == 1 && r0.match_len == 40 && r0.tokens.size() == 7);
+    drafter.record_outcome(7, 7, fb);
+    CHECK(fb.burst_streak == 1 && fb.last_accepted_drafts == 7 && fb.last_proposed_drafts == 7);
+
+    // Step 2 (prev_acc=7/7 >= 85%, m=40 >= 12): skips redundant 25.4ms K=15 -> K=31 (M=32 burst!)
+    auto r1 = drafter.draft(idx, seq.data(), seq.size(), 63, fb);
+    CHECK(r1.tier == 1 && r1.tokens.size() == 31);
+    CHECK(r1.tokens.front() == 2040 && r1.tokens.back() == 2070);
+    drafter.record_outcome(31, 29, fb);  // 29/31 = 93.5% >= 85%, >= 18!
+    CHECK(fb.burst_streak == 2);
+
+    // Step 3 (prev_acc=29/31 >= 85%, m=40 >= 24): escalates K=31 -> K=63 (M=64 burst!)
+    auto r2 = drafter.draft(idx, seq.data(), seq.size(), 63, fb);
+    CHECK(r2.tier == 1 && r2.tokens.size() == 63);
+    CHECK(r2.tokens.front() == 2040 && r2.tokens.back() == 2102);
+
+    // Horizon clamp mid-burst (e.g. only 40 tokens left -> dynamic eager K=40, zero wasted truncation!)
+    auto r_clamp = drafter.draft(idx, seq.data(), seq.size(), 40, fb);
+    CHECK(r_clamp.tier == 1 && r_clamp.tokens.size() == 40);
+
+    // Stop token at position 20 -> 21 tokens (>=20 dynamic eager burst); at position 17 -> 18 tokens snaps to K=15!
+    const int32_t stop_burst = 2060;  // offset 20 -> 21 tokens drafted -> stays K=21
+    auto r_stop_b = drafter.draft(idx, seq.data(), seq.size(), 63, fb, &stop_burst, 1);
+    CHECK(r_stop_b.tier == 1 && r_stop_b.tokens.size() == 21);
+    const int32_t stop_graph = 2057;  // offset 17 -> 18 tokens drafted (<20) -> snaps cleanly to K=15!
+    auto r_stop_g = drafter.draft(idx, seq.data(), seq.size(), 63, fb, &stop_graph, 1);
+    CHECK(r_stop_g.tier == 1 && r_stop_g.tokens.size() == 15);
+
+    // Partial accept break mid-burst (29/63 = 46% < 85%): drops IMMEDIATELY out of burst!
+    drafter.record_outcome(63, 29, fb);
+    CHECK(fb.burst_streak == 0 && fb.fail_streak == 0);
+    auto r_break = drafter.draft(idx, seq.data(), seq.size(), 63, fb);
+    CHECK(r_break.tier == 1 && r_break.tokens.size() <= 15);
+
+    // Telemetry counts burst steps/tokens accurately!
+    const auto tel = drafter.telemetry();
+    CHECK(tel.burst_hits >= 4);
+    CHECK(tel.burst_proposed_tokens == 31 + 63);
+    CHECK(tel.burst_accepted_tokens == 29 + 29);
+
+    // Disabling burst clamps strictly to K <= 15 even on verified hot streak!
+    cfg.enable_burst = false;
+    drafter.configure(cfg);
+    CHECK(drafter.config().max_draft == 15);
+    SuffixSlotFeedback hot_fb{};
+    hot_fb.last_accepted_drafts = 31;
+    hot_fb.last_proposed_drafts = 31;
+    auto r_noburst = drafter.draft(idx, seq.data(), seq.size(), 63, hot_fb);
+    CHECK(r_noburst.tier == 1 && r_noburst.tokens.size() == 15);
+
+    // Tier-2 shared corpus stays capped strictly at K <= 15 (match_solo=true bit-exact envelope)
+    // even when burst is enabled and feedback is on a verified hot streak!
+    SuffixDraftConfig t2_cfg;
+    t2_cfg.shared_corpus_capacity = 1ULL << 14;
+    t2_cfg.enable_burst = true;
+    t2_cfg.max_draft = 63;
+    SuffixDrafter t2_drafter(t2_cfg);
+    t2_drafter.ingest_completed_sequence(seq.data(), 200);
+    SlotSuffixIndex empty_slot;
+    std::vector<int32_t> q_t2(seq.begin(), seq.begin() + 40);
+    auto r_t2 = t2_drafter.draft(empty_slot, q_t2.data(), q_t2.size(), 63, hot_fb);
+    CHECK(r_t2.tier == 2 && r_t2.tokens.size() == 15);
+  }
+
+  // 4b. Latency benchmark on 32K-token sequence at K=63 burst (MUST be < 30 us/step!)
   {
     SuffixDraftConfig cfg;
     cfg.shared_corpus_capacity = 1ULL << 16;
+    cfg.enable_burst = true;
+    cfg.max_draft = 63;
     SuffixDrafter drafter(cfg);
     SlotSuffixIndex idx;
     std::vector<int32_t> big(32768);
     for (size_t i = 0; i < big.size(); ++i) {
       big[i] = static_cast<int32_t>((i * 2654435761ULL >> 16) % 50000);
     }
-    // Inject a matching 10-token suffix at tail
-    for (int i = 0; i < 10; ++i) big[big.size() - 10 + static_cast<size_t>(i)] = big[4096 + static_cast<size_t>(i)];
+    // Inject a matching 40-token suffix at tail
+    for (int i = 0; i < 40; ++i) {
+      big[big.size() - 40 + static_cast<size_t>(i)] = big[4096 + static_cast<size_t>(i)];
+    }
     idx.append_batch(big.data(), big.size());
 
     SuffixSlotFeedback fb{};
+    fb.last_accepted_drafts = 31;
+    fb.last_proposed_drafts = 31;
     constexpr int kIters = 1000;
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < kIters; ++it) {
-      auto r = drafter.draft(idx, big.data(), big.size(), 15, fb);
-      CHECK(r.tier == 1 && r.tokens.size() == 7);
+      auto r = drafter.draft(idx, big.data(), big.size(), 63, fb);
+      CHECK(r.tier == 1 && r.tokens.size() == 63);
     }
     const double avg_us =
         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() /
         static_cast<double>(kIters);
     CHECK(avg_us < 30.0);
-    std::cout << "[INFO] SuffixDrafter 32K-tok avg lookup latency: " << avg_us << " us\n";
+    std::cout << "[INFO] SuffixDrafter 32K-tok K=63 burst avg lookup latency: " << avg_us << " us\n";
   }
 
-  // 5. CLI flag parsing (--suffix-spec / --no-suffix-spec / --suffix-max-draft)
+  // 5. CLI flag parsing (--suffix-spec / --no-suffix-spec / --suffix-burst / --suffix-max-draft)
   {
     ait::RuntimeConfig def_cfg;
     CHECK(def_cfg.enable_suffix_spec);
     CHECK(!def_cfg.enable_suffix_spec_explicit);
-    CHECK(def_cfg.suffix_max_draft == 15u);
+    CHECK(def_cfg.enable_suffix_burst);
+    CHECK(!def_cfg.enable_suffix_burst_explicit);
+    CHECK(def_cfg.suffix_max_draft == 63u);
 
-    const char* argv_off[] = {"ait-server", "--no-suffix-spec", "--suffix-max-draft", "7"};
+    const char* argv_off[] = {"ait-server", "--no-suffix-spec", "--no-suffix-burst",
+                              "--suffix-max-draft", "7"};
     ait::RuntimeConfig cfg_off;
     std::string err;
-    CHECK(ait::parse_cli_args(4, const_cast<char**>(argv_off), cfg_off, err));
+    CHECK(ait::parse_cli_args(5, const_cast<char**>(argv_off), cfg_off, err));
     CHECK(!cfg_off.enable_suffix_spec);
     CHECK(cfg_off.enable_suffix_spec_explicit);
+    CHECK(!cfg_off.enable_suffix_burst);
+    CHECK(cfg_off.enable_suffix_burst_explicit);
     CHECK(cfg_off.suffix_max_draft == 7u);
     CHECK(cfg_off.suffix_max_draft_explicit);
 
-    const char* argv_on[] = {"ait-server", "--suffix-spec"};
+    const char* argv_on[] = {"ait-server", "--suffix-spec", "--suffix-burst",
+                             "--suffix-max-draft", "31"};
     ait::RuntimeConfig cfg_on;
-    CHECK(ait::parse_cli_args(2, const_cast<char**>(argv_on), cfg_on, err));
+    CHECK(ait::parse_cli_args(5, const_cast<char**>(argv_on), cfg_on, err));
     CHECK(cfg_on.enable_suffix_spec);
     CHECK(cfg_on.enable_suffix_spec_explicit);
+    CHECK(cfg_on.enable_suffix_burst);
+    CHECK(cfg_on.enable_suffix_burst_explicit);
+    CHECK(cfg_on.suffix_max_draft == 31u);
 
-    const char* argv_bad[] = {"ait-server", "--suffix-max-draft", "20"};
+    const char* argv_bad[] = {"ait-server", "--suffix-max-draft", "64"};
     ait::RuntimeConfig cfg_bad;
     CHECK(!ait::parse_cli_args(3, const_cast<char**>(argv_bad), cfg_bad, err));
   }
 
-  // 6. Bucket snapping invariants ({2, 4, 7, 15} -> M in {3, 5, 8, 16})
-  CHECK(SuffixDrafter::snap_draft_length(2, 15, true) == 2);
-  CHECK(SuffixDrafter::snap_draft_length(3, 15, true) == 2);
-  CHECK(SuffixDrafter::snap_draft_length(4, 15, true) == 4);
-  CHECK(SuffixDrafter::snap_draft_length(5, 15, true) == 4);
-  CHECK(SuffixDrafter::snap_draft_length(6, 15, true) == 4);
-  CHECK(SuffixDrafter::snap_draft_length(7, 15, true) == 7);
-  CHECK(SuffixDrafter::snap_draft_length(11, 15, true) == 7);
-  CHECK(SuffixDrafter::snap_draft_length(15, 15, true) == 15);
+  // 6. Bucket snapping invariants (K<=19 -> CUDA-Graph {2,4,7,15}; K>=20 -> exact dynamic TC burst)
+  CHECK(SuffixDrafter::snap_draft_length(2, 63, true) == 2);
+  CHECK(SuffixDrafter::snap_draft_length(3, 63, true) == 2);
+  CHECK(SuffixDrafter::snap_draft_length(4, 63, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(5, 63, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(6, 63, true) == 4);
+  CHECK(SuffixDrafter::snap_draft_length(7, 63, true) == 7);
+  CHECK(SuffixDrafter::snap_draft_length(11, 63, true) == 7);
+  CHECK(SuffixDrafter::snap_draft_length(15, 63, true) == 15);
+  CHECK(SuffixDrafter::snap_draft_length(19, 63, true) == 15);
+  CHECK(SuffixDrafter::snap_draft_length(20, 63, true) == 20);
+  CHECK(SuffixDrafter::snap_draft_length(25, 63, true) == 25);
+  CHECK(SuffixDrafter::snap_draft_length(31, 63, true) == 31);
+  CHECK(SuffixDrafter::snap_draft_length(50, 63, true) == 50);
+  CHECK(SuffixDrafter::snap_draft_length(63, 63, true) == 63);
+  CHECK(SuffixDrafter::snap_draft_length(63, 40, true) == 40);
   CHECK(SuffixDrafter::snap_draft_length(15, 10, true) == 7);
 
-  std::cout << "[PASS] CPU SuffixDecoding (Tier-1/Tier-2, rollback, LRU eviction, <30us latency, CLI)\n";
+  std::cout << "[PASS] CPU SuffixDecoding + Burst (Tier-1/2, K=31/63 ladder, rollback, <30us, CLI)\n";
 }
 
 void test_int8_prefill_config_and_policy() {
