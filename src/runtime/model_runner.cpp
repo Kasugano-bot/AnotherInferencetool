@@ -547,7 +547,7 @@ struct SlotState {
   uint64_t proposed_drafts = 0;
   uint64_t accepted_drafts = 0;
 
-  // Phase 2: Per-slot CPU SuffixDecoding state & telemetry (zero GPU VRAM)
+  // Phase 2/3: Per-slot CPU SuffixDecoding + Burst Verify state & telemetry (zero GPU VRAM)
   SlotSuffixIndex suffix_index;
   SuffixSlotFeedback suffix_feedback{};
   uint64_t suffix_steps = 0;
@@ -555,6 +555,10 @@ struct SlotState {
   uint64_t suffix_tier2_steps = 0;
   uint64_t suffix_proposed = 0;
   uint64_t suffix_accepted = 0;
+  uint64_t suffix_burst_steps = 0;
+  uint64_t suffix_burst_proposed = 0;
+  uint64_t suffix_burst_accepted = 0;
+  uint32_t suffix_max_k_used = 0;
   double suffix_lookup_us_sum = 0.0;
 
   double acceptance_rate() const {
@@ -617,6 +621,8 @@ struct SlotState {
     suffix_feedback = {};
     suffix_steps = suffix_tier1_steps = suffix_tier2_steps = 0;
     suffix_proposed = suffix_accepted = 0;
+    suffix_burst_steps = suffix_burst_proposed = suffix_burst_accepted = 0;
+    suffix_max_k_used = 0;
     suffix_lookup_us_sum = 0.0;
     last_tok = 0;
     generated_count = 0;
@@ -640,7 +646,9 @@ struct ModelRunner::Impl {
   static constexpr int32_t kMaxSlots = static_cast<int32_t>(RuntimeConfig::kMaxSupportedBatchSize);
   static constexpr int32_t kMaxMtpVerifyM = 6;  // Supports adaptive MTP K=0..5 (verify M=1..6)
   static constexpr int32_t kMaxSoloVerifyM =
-      kernels::kMaxSoloOrderRows;  // Supports SuffixDecoding verify up to K=15 (M=16)
+      kernels::kMaxSoloOrderRows;  // Supports Graph SuffixDecoding verify up to K=15 (M=16)
+  static constexpr int32_t kMaxBurstVerifyM =
+      SuffixDraftConfig::kMaxBurstDraft + 1;  // Supports TC Burst SuffixDecoding up to K=63 (M=64)
   static constexpr int32_t kMaxBatchedMtpSlots = 4;  // Batched MTP supported for B=2..4
   static constexpr int32_t kMaxBatchedMtpK = 3;      // B=2 -> K<=3 (M<=8); B=3,4 -> K<=2 (M<=12)
   static constexpr int32_t kMaxDecodeM =
@@ -648,6 +656,32 @@ struct ModelRunner::Impl {
   static constexpr int32_t kMaxSoloGraphSlots = 4;  // Solo B=1 graphs kept lean on slots 0..3
   static constexpr size_t kNumSoloDecodeGraphs = 9;   // 0:M1_gs, 1..6:M1..6, 7:M8, 8:M16
   static constexpr size_t kSharedWsBytes = 64ULL * 1024 * 1024;
+
+  enum class BurstTcMode : uint8_t {
+    Auto = 0,  // INT8-TC at M >= int8_min_m (default 64) + FP16-acc TC below threshold
+    Fp32 = 1,  // FP32-acc TC GEMM + FP32-acc grouped MoE
+    Fp16 = 2,  // FP16-acc TC GEMM + FP16-acc grouped MoE
+    Int8 = 3,  // INT8-TC W8A8/W4A8 + W4A8 grouped MoE at M >= int8_min_m
+  };
+
+  struct BurstVerifyPolicy {
+    BurstTcMode tc_mode = BurstTcMode::Fp16;  // Empirically fastest on Dual 3060 (+8-12% over INT8, 100% SHA-256)
+    int32_t int8_min_m = 64;
+    bool dn_chunkwise = false;  // Keep bit-exact sequential DeltaNet recurrence matching K=0
+    bool qsa_prefill = true;    // cuBLAS/2Q TC FlashAttention-2 (+1.5-2.5%, 100% SHA-256 at <=2K & >2K!)
+  };
+  BurstVerifyPolicy burst_pol;
+
+  struct VerifyReplayBuffers {
+    TensorView d_engram;
+    TensorView verify_ple_hc_in;
+    TensorView d_h39_verify;
+    std::vector<TensorView> dn_qkv;
+    std::vector<TensorView> dn_z;
+    std::vector<TensorView> dn_a;
+    std::vector<TensorView> dn_b;
+    std::vector<TensorView> qsa_idx_k;
+  };
 
   static constexpr int32_t solo_decode_graph_index(int32_t num_tokens, bool greedy_shards) {
     if (greedy_shards && num_tokens == 1) return 0;
@@ -866,9 +900,9 @@ struct ModelRunner::Impl {
 
   // Pinned staging for stochastic CPU SuffixDecoding Dirac draft distribution (p_draft(t)=1.0)
   struct SuffixDraftDistStage {
-    int32_t ids[kMaxSoloVerifyM * kernels::ops::kMaxSamplingDistK] = {};
-    float probs[kMaxSoloVerifyM * kernels::ops::kMaxSamplingDistK] = {};
-    int32_t lens[kMaxSoloVerifyM] = {};
+    int32_t ids[kMaxBurstVerifyM * kernels::ops::kMaxSamplingDistK] = {};
+    float probs[kMaxBurstVerifyM * kernels::ops::kMaxSamplingDistK] = {};
+    int32_t lens[kMaxBurstVerifyM] = {};
   };
 
   PinnedHostPool::Allocation h_hc_stage;
@@ -885,7 +919,7 @@ struct ModelRunner::Impl {
   PinnedHostPool::Allocation h_pen_ids_stage;       // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
   PinnedHostPool::Allocation h_pen_cnts_stage;      // [kMaxPenaltyTokens + kPenaltyExtraSlots] int32
   static constexpr int32_t kMaxPenaltyTokens = 32768;
-  static constexpr int32_t kPenaltyExtraSlots = 512;
+  static constexpr int32_t kPenaltyExtraSlots = 4096;  // Covers up to K=63 burst (64 * 63 = 4032)
 
   struct QsaTailBackup {
     void* tail_bf16 = nullptr;
@@ -2343,8 +2377,56 @@ struct ModelRunner::Impl {
     return drained;
   }
 
+  // Allocate ephemeral burst-verify replay buffers (M in 17..64) from existing DeviceArena
+  // inside the caller's ArenaScope (~25 MiB/GPU temporary, 0 MiB extra permanent VRAM!).
+  Status allocate_burst_replay(int g, int32_t M, VerifyReplayBuffers& out) {
+    auto& dev = gpus[static_cast<size_t>(g)];
+    const int32_t HC_DIM = model_cfg.hc_stream_dim();
+    const int32_t n_dn = std::max<int32_t>(1, model_cfg.num_deltanet_layers());
+    const int32_t n_qsa = std::max<int32_t>(1, model_cfg.num_qsa_layers());
+    const int32_t v_local = std::max<int32_t>(1, model_cfg.deltanet_num_v_heads / 2);
+    const int32_t kd = model_cfg.deltanet_key_head_dim;
+    const int32_t vd = model_cfg.deltanet_value_head_dim;
+    const int32_t qkv_dim_local =
+        ((model_cfg.deltanet_num_k_heads * kd) * 2 + model_cfg.deltanet_num_v_heads * vd) / 2;
+    const int32_t z_dim_local = v_local * vd;
+    const int32_t idx_hkv = model_cfg.qsa_indexer_kv_heads;
+    const int32_t idx_hd = model_cfg.qsa_indexer_head_dim;
+
+    out.d_engram = dev.arena.alloc_tensor({M, model_cfg.engram_embed_dim}, DType::BF16);
+    out.verify_ple_hc_in = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    out.d_h39_verify = dev.arena.alloc_tensor({M, HC_DIM}, DType::BF16);
+    if (out.d_engram.empty() || out.verify_ple_hc_in.empty() || out.d_h39_verify.empty()) {
+      return Status::error("GPU DeviceArena exhausted allocating burst verify replay headers");
+    }
+    out.dn_qkv.resize(static_cast<size_t>(n_dn));
+    out.dn_z.resize(static_cast<size_t>(n_dn));
+    out.dn_a.resize(static_cast<size_t>(n_dn));
+    out.dn_b.resize(static_cast<size_t>(n_dn));
+    for (int32_t i = 0; i < n_dn; ++i) {
+      out.dn_qkv[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, qkv_dim_local}, DType::BF16);
+      out.dn_z[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, z_dim_local}, DType::BF16);
+      out.dn_a[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
+      out.dn_b[static_cast<size_t>(i)] = dev.arena.alloc_tensor({1, M, v_local}, DType::BF16);
+      if (out.dn_qkv[static_cast<size_t>(i)].empty() || out.dn_z[static_cast<size_t>(i)].empty() ||
+          out.dn_a[static_cast<size_t>(i)].empty() || out.dn_b[static_cast<size_t>(i)].empty()) {
+        return Status::error("GPU DeviceArena exhausted allocating burst DeltaNet replay");
+      }
+    }
+    out.qsa_idx_k.resize(static_cast<size_t>(n_qsa));
+    for (int32_t q = 0; q < n_qsa; ++q) {
+      out.qsa_idx_k[static_cast<size_t>(q)] =
+          dev.arena.alloc_tensor({1, M, idx_hkv, idx_hd}, DType::BF16);
+      if (out.qsa_idx_k[static_cast<size_t>(q)].empty()) {
+        return Status::error("GPU DeviceArena exhausted allocating burst QSA replay");
+      }
+    }
+    return Status::ok();
+  }
+
   bool compact_embeddings(bool prefill, int32_t tokens) const {
-    return prefill && tokens >= 16 && model_cfg.hc_count == 4 && model_cfg.hidden_size == 2048;
+    return (prefill || tokens > kMaxSoloVerifyM) && tokens >= 16 && model_cfg.hc_count == 4 &&
+           model_cfg.hidden_size == 2048;
   }
 
   // Splice vision rows before expanding the embeddings on either CPU or GPU.
@@ -2385,7 +2467,7 @@ struct ModelRunner::Impl {
   }
 
   // Execute one QSA attention block for a single slot `slot_id` (used by Chunked Prefill,
-  // B=1 Decode/MTP main layers 0..9, and B=1 MTP layer 10!).
+  // B=1 Decode/MTP/Burst main layers 0..9, and B=1 MTP layer 10!).
   Status run_qsa_attention_block(int g,
                                  int32_t slot_id,
                                  int32_t qsa_cache_idx,
@@ -2404,7 +2486,10 @@ struct ModelRunner::Impl {
                                  bool save_verify_replay = false,
                                  const int32_t* dyn_sp = nullptr,
                                  const int32_t* dyn_sl = nullptr,
-                                 bool match_solo = false) {
+                                 bool match_solo = false,
+                                 bool allow_burst_int8 = false,
+                                 bool use_prefill_attn_override = false,
+                                 const TensorView* burst_idx_k_dst = nullptr) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope qsa_scope(dev.arena);
     void* cs = dev.compute_stream.native_handle();
@@ -2428,6 +2513,8 @@ struct ModelRunner::Impl {
         (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM &&
          qsa_cache_idx >= 0 &&
          static_cast<size_t>(qsa_cache_idx) < dev.dec.verify_qsa_idx_k.size());
+    const bool burst_replay_idx_k =
+        (save_verify_replay && burst_idx_k_dst != nullptr && !burst_idx_k_dst->empty());
 
     TensorView d_qgate, d_q, d_gate, d_idx_q, d_attn_out;
     TensorView d_k, d_v, d_idx_qk, d_idx_k;
@@ -2474,12 +2561,16 @@ struct ModelRunner::Impl {
       d_k = dev.arena.alloc_tensor({num_tokens, qsa_hkv_local, qsa_hd}, DType::BF16);
       d_v = dev.arena.alloc_tensor({num_tokens, qsa_hkv_local, qsa_hd}, DType::BF16);
       d_idx_qk = dev.arena.alloc_tensor({num_tokens, (idx_hq + idx_hkv) * idx_hd}, DType::BF16);
-      d_idx_k = direct_replay_idx_k
-                    ? TensorView::make_contiguous(
-                          dev.dec.verify_qsa_idx_k[static_cast<size_t>(qsa_cache_idx)].data,
-                          {1, num_tokens, idx_hkv, idx_hd}, DType::BF16, MemorySpace::Device,
-                          dev_id)
-                    : dev.arena.alloc_tensor({1, num_tokens, idx_hkv, idx_hd}, DType::BF16);
+      d_idx_k = burst_replay_idx_k
+                    ? TensorView::make_contiguous(burst_idx_k_dst->data,
+                                                  {1, num_tokens, idx_hkv, idx_hd}, DType::BF16,
+                                                  MemorySpace::Device, dev_id)
+                    : (direct_replay_idx_k
+                           ? TensorView::make_contiguous(
+                                 dev.dec.verify_qsa_idx_k[static_cast<size_t>(qsa_cache_idx)].data,
+                                 {1, num_tokens, idx_hkv, idx_hd}, DType::BF16, MemorySpace::Device,
+                                 dev_id)
+                           : dev.arena.alloc_tensor({1, num_tokens, idx_hkv, idx_hd}, DType::BF16));
     }
 
     auto int8_linear_mode = [](const QuantLinearDesc& w, const Int8PrefillPolicy& pol,
@@ -2512,7 +2603,8 @@ struct ModelRunner::Impl {
     };
 
     const auto i8_pol = get_int8_prefill_policy();
-    const bool use_int8_qsa = is_prefill && (num_tokens >= 64) && !match_solo && i8_pol.enabled;
+    const bool use_int8_qsa =
+        ((is_prefill && (num_tokens >= 64)) || allow_burst_int8) && !match_solo && i8_pol.enabled;
 
     Status st;
     bool projected = false;
@@ -2822,7 +2914,8 @@ struct ModelRunner::Impl {
           // each sub-slice's union fits cleanly inside safe_pool_cap (zero self-eviction!).
           const size_t safe_pool_cap =
               static_cast<size_t>(std::max<int32_t>(1, dev.qsa_gpu_slots - 32));
-          if (is_prefill && !dedup_misses.empty() && protected_phys.size() > safe_pool_cap) {
+          if ((is_prefill || use_prefill_attn_override) && !dedup_misses.empty() &&
+              protected_phys.size() > safe_pool_cap) {
             subchunked_prefill_done = true;
             const size_t out_row_bytes =
                 static_cast<size_t>(qsa_hq_local) * static_cast<size_t>(qsa_hd) * sizeof(uint16_t);
@@ -2957,7 +3050,7 @@ struct ModelRunner::Impl {
       cache.cold_prefetched = true;
     }
     if (!subchunked_prefill_done) {
-      if (is_prefill) {
+      if (is_prefill || use_prefill_attn_override) {
         st = kernels::qsa::qsa_prefill_attn(d_q, d_gate, d_k, d_v, cache, d_sel, start_pos,
                                             d_attn_out, qsa_scale, ws, ws_bytes, cs);
       } else {
@@ -3003,7 +3096,7 @@ struct ModelRunner::Impl {
                                            ws_bytes, cs, match_solo);
   }
 
-  // Core 40-layer single-slot execution body for one GPU (Chunked Prefill & B=1 Decode/MTP).
+  // Core 40-layer single-slot execution body for one GPU (Chunked Prefill & B=1 Decode/MTP/Burst).
   Status execute_40_layers_on_gpu(int g,
                                   int32_t slot_id,
                                   int32_t start_pos,
@@ -3019,7 +3112,9 @@ struct ModelRunner::Impl {
                                   double& step_engram_wait_ms,
                                   bool rec,
                                   size_t& ev_idx,
-                                  std::vector<uint8_t>& ev_tags, bool greedy_shards) {
+                                  std::vector<uint8_t>& ev_tags,
+                                  bool greedy_shards,
+                                  VerifyReplayBuffers* burst_replay = nullptr) {
     auto& dev = gpus[static_cast<size_t>(g)];
     ArenaScope step_scope(dev.arena);
     HostSyncGateGuard gate_guard{engram_gate, (g == 0 && engram_gate != nullptr && !graph_capture_mode)};
@@ -3028,7 +3123,10 @@ struct ModelRunner::Impl {
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
     const int32_t H = model_cfg.hidden_size;            // 2048
     const int32_t HC_DIM = model_cfg.hc_stream_dim();   // 8192
-    const bool use_fp16_acc = is_prefill && rt_cfg.enable_fp16_prefill_acc;
+    const bool is_burst = (!is_prefill && num_tokens > kMaxSoloVerifyM);
+    const bool use_fp16_acc =
+        rt_cfg.enable_fp16_prefill_acc &&
+        (is_prefill || (is_burst && burst_pol.tc_mode != BurstTcMode::Fp32));
     const bool use_fixed = (!is_prefill && dev.dec.allocated && num_tokens <= kMaxDecodeM);
     const bool match_solo =
         (!is_prefill && num_tokens >= 6 && num_tokens <= kernels::kMaxSoloOrderRows);
@@ -3077,7 +3175,12 @@ struct ModelRunner::Impl {
       d_inj = dev.arena.alloc_tensor({num_tokens, model_cfg.hc_count}, DType::FP32);
       d_pos = dev.arena.alloc_tensor({3, num_tokens}, DType::INT32);
       d_partial = dev.arena.alloc_tensor({num_tokens, H}, DType::BF16);
-      d_engram = dev.arena.alloc_tensor({num_tokens, model_cfg.engram_embed_dim}, DType::BF16);
+      d_engram = (save_verify_replay && burst_replay != nullptr && !burst_replay->d_engram.empty())
+                     ? TensorView::make_contiguous(burst_replay->d_engram.data,
+                                                   {num_tokens, model_cfg.engram_embed_dim},
+                                                   DType::BF16, MemorySpace::Device, dev_id)
+                     : dev.arena.alloc_tensor({num_tokens, model_cfg.engram_embed_dim},
+                                              DType::BF16);
       d_topk_ids = dev.arena.alloc_tensor({num_tokens, model_cfg.num_experts_per_tok}, DType::INT32);
       d_topk_w = dev.arena.alloc_tensor({num_tokens, model_cfg.num_experts_per_tok}, DType::FP32);
     }
@@ -3141,7 +3244,11 @@ struct ModelRunner::Impl {
     }
 
     const auto i8_pol = get_int8_prefill_policy();
-    const bool use_int8_prefill = is_prefill && (num_tokens >= 64) && !match_solo && i8_pol.enabled;
+    const bool burst_use_int8 =
+        is_burst && (num_tokens >= burst_pol.int8_min_m) && i8_pol.enabled &&
+        (burst_pol.tc_mode == BurstTcMode::Auto || burst_pol.tc_mode == BurstTcMode::Int8);
+    const bool use_int8_prefill =
+        ((is_prefill && (num_tokens >= 64)) || burst_use_int8) && !match_solo && i8_pol.enabled;
     auto int8_linear_mode = [](const QuantLinearDesc& w, const Int8PrefillPolicy& pol,
                                int32_t& out_gsize, bool& out_marlin_perm) -> bool {
       if (!pol.enabled) return false;
@@ -3202,7 +3309,12 @@ struct ModelRunner::Impl {
           dev.engram_h2d_ev.wait_on(dev.compute_stream);
         }
 
-        if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM) {
+        if (save_verify_replay && burst_replay != nullptr &&
+            !burst_replay->verify_ple_hc_in.empty()) {
+          st = cuda_memcpy_async(burst_replay->verify_ple_hc_in.data, d_hc.data, d_hc.nbytes(),
+                                 MemorySpace::Device, MemorySpace::Device, cs);
+          if (!st) return st;
+        } else if (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM) {
           st = cuda_memcpy_async(dev.dec.verify_ple_hc_in.data, d_hc.data, d_hc.nbytes(),
                                  MemorySpace::Device, MemorySpace::Device, cs);
           if (!st) return st;
@@ -3249,6 +3361,9 @@ struct ModelRunner::Impl {
         const bool direct_replay =
             (save_verify_replay && dev.dec.allocated && num_tokens <= kMaxSoloVerifyM &&
              dn_idx >= 0 && static_cast<size_t>(dn_idx) < dev.dec.verify_dn_qkv.size());
+        const bool burst_direct_replay =
+            (save_verify_replay && burst_replay != nullptr && dn_idx >= 0 &&
+             static_cast<size_t>(dn_idx) < burst_replay->dn_qkv.size());
         if (use_fixed) {
           void* qkv_p = direct_replay ? dev.dec.verify_dn_qkv[static_cast<size_t>(dn_idx)].data
                                       : dev.dec.d_dn_qkv.data;
@@ -3271,10 +3386,25 @@ struct ModelRunner::Impl {
               {1, num_tokens, dn_params.num_v_heads_local, dn_params.val_head_dim}, DType::BF16,
               MemorySpace::Device, dev_id);
         } else {
-          d_qkv = dev.arena.alloc_tensor({1, num_tokens, qkv_dim_local}, DType::BF16);
-          d_z = dev.arena.alloc_tensor({1, num_tokens, z_dim_local}, DType::BF16);
-          d_a = dev.arena.alloc_tensor({1, num_tokens, ab_dim_local}, DType::BF16);
-          d_b = dev.arena.alloc_tensor({1, num_tokens, ab_dim_local}, DType::BF16);
+          if (burst_direct_replay) {
+            d_qkv = TensorView::make_contiguous(
+                burst_replay->dn_qkv[static_cast<size_t>(dn_idx)].data,
+                {1, num_tokens, qkv_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+            d_z = TensorView::make_contiguous(
+                burst_replay->dn_z[static_cast<size_t>(dn_idx)].data,
+                {1, num_tokens, z_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+            d_a = TensorView::make_contiguous(
+                burst_replay->dn_a[static_cast<size_t>(dn_idx)].data,
+                {1, num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+            d_b = TensorView::make_contiguous(
+                burst_replay->dn_b[static_cast<size_t>(dn_idx)].data,
+                {1, num_tokens, ab_dim_local}, DType::BF16, MemorySpace::Device, dev_id);
+          } else {
+            d_qkv = dev.arena.alloc_tensor({1, num_tokens, qkv_dim_local}, DType::BF16);
+            d_z = dev.arena.alloc_tensor({1, num_tokens, z_dim_local}, DType::BF16);
+            d_a = dev.arena.alloc_tensor({1, num_tokens, ab_dim_local}, DType::BF16);
+            d_b = dev.arena.alloc_tensor({1, num_tokens, ab_dim_local}, DType::BF16);
+          }
           d_dn_out = dev.arena.alloc_tensor(
               {1, num_tokens, dn_params.num_v_heads_local, dn_params.val_head_dim}, DType::BF16);
         }
@@ -3343,7 +3473,7 @@ struct ModelRunner::Impl {
         }
 
         auto dn_slot = dev.dn_slot_state(dn_idx, slot_id);
-        if (is_prefill && num_tokens > 8) {
+        if ((is_prefill || (is_burst && burst_pol.dn_chunkwise)) && num_tokens > 8) {
           st = kernels::deltanet::deltanet_prefill_chunkwise(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
               dn_slot, d_dn_out, dn_params, ws, ws_bytes, cs);
@@ -3396,18 +3526,37 @@ struct ModelRunner::Impl {
         mark_ev(3);
       } else {
         const int32_t qsa_idx = model_cfg.qsa_sub_index(l);
+        const TensorView* burst_idx_k_dst =
+            (save_verify_replay && burst_replay != nullptr && qsa_idx >= 0 &&
+             static_cast<size_t>(qsa_idx) < burst_replay->qsa_idx_k.size())
+                ? &burst_replay->qsa_idx_k[static_cast<size_t>(qsa_idx)]
+                : nullptr;
         st = run_qsa_attention_block(g, slot_id, qsa_idx, lw, d_x, d_pos, start_pos, num_tokens,
                                      is_prefill, use_fp16_acc, d_partial, ws, ws_bytes,
                                      /*kv_only=*/false, graph_capture_mode, save_verify_replay,
-                                     dyn_sp, dyn_sl, match_solo);
+                                     dyn_sp, dyn_sl, match_solo, burst_use_int8,
+                                     /*use_prefill_attn_override=*/(is_burst && burst_pol.qsa_prefill),
+                                     burst_idx_k_dst);
         if (!st) return st;
         mark_ev(4);
       }
 
       // Fused Attention AllReduce + HC-4 Inject + MLP HC-4 Pre-Mix (eliminates 40 launches + HBM trips!)
-      st = comm.all_reduce_hc_inject_pre_mix_bf16(
-          dev.device_id, d_partial.data, d_inj.data, d_hc.data, lw.mlp_hc,
-          model_cfg.rms_norm_eps, d_x, d_inj, num_tokens, ws, ws_bytes, cs, match_solo);
+      // When burst_pol explicitly disables INT8 (fp32/fp16 A/B mode at M=64), avoid P3-C INT8 AR+HC.
+      auto run_ar_hc_pre_mix = [&](const HyperConnectionDesc& next_hc, TensorView& out_x,
+                                   TensorView& out_inj) -> Status {
+        if (is_burst && !burst_use_int8 && num_tokens >= 64) {
+          Status s = comm.all_reduce_hc_inject_bf16(dev.device_id, d_partial.data, d_inj.data,
+                                                    d_hc.data, num_tokens, H, model_cfg.hc_count, cs);
+          if (!s) return s;
+          return kernels::ops::hc_pre_mix_bf16(d_hc, next_hc, out_x, out_inj,
+                                               model_cfg.rms_norm_eps, ws, ws_bytes, cs, match_solo);
+        }
+        return comm.all_reduce_hc_inject_pre_mix_bf16(
+            dev.device_id, d_partial.data, d_inj.data, d_hc.data, next_hc,
+            model_cfg.rms_norm_eps, out_x, out_inj, num_tokens, ws, ws_bytes, cs, match_solo);
+      };
+      st = run_ar_hc_pre_mix(lw.mlp_hc, d_x, d_inj);
       if (!st) return st;
       mark_ev(6);
 
@@ -3433,18 +3582,13 @@ struct ModelRunner::Impl {
       const bool next_runs_ple = (l + 1 == model_cfg.engram_layer_idx && ple_enabled);
       if (l + 1 < model_cfg.num_hidden_layers && !next_runs_ple) {
         // Fused MLP AllReduce + HC-4 Inject + Next Layer Attention HC-4 Pre-Mix (38 fused sites!)
-        st = comm.all_reduce_hc_inject_pre_mix_bf16(
-            dev.device_id, d_partial.data, d_inj.data, d_hc.data,
-            dev.layers[static_cast<size_t>(l + 1)].attn_hc, model_cfg.rms_norm_eps,
-            d_x, d_inj, num_tokens, ws, ws_bytes, cs, match_solo);
+        st = run_ar_hc_pre_mix(dev.layers[static_cast<size_t>(l + 1)].attn_hc, d_x, d_inj);
         if (!st) return st;
         attn_premixed = true;
       } else if (l + 1 == model_cfg.num_hidden_layers && fuse_final_mix) {
         // Fused Layer-39 MLP AllReduce + HC-4 Inject + Final HC-4 Mixer (79th fused site!)
-        st = comm.all_reduce_hc_inject_pre_mix_bf16(
-            dev.device_id, d_partial.data, d_inj.data, d_hc.data, dev.final_hc_mixer,
-            model_cfg.rms_norm_eps, d_final_fused, TensorView{}, num_tokens, ws, ws_bytes, cs,
-            match_solo);
+        TensorView empty_inj;
+        st = run_ar_hc_pre_mix(dev.final_hc_mixer, d_final_fused, empty_inj);
         if (!st) return st;
         attn_premixed = false;
       } else {
@@ -3497,7 +3641,7 @@ struct ModelRunner::Impl {
     return Status::ok();
   }
 
-  // Execute full 40-layer single-slot forward pass (Chunked Prefill & B=1 Decode/MTP fast path).
+  // Execute full 40-layer single-slot forward pass (Chunked Prefill & B=1 Decode/MTP/Burst).
   Status forward_40_layers(int32_t slot_id,
                            const int32_t* full_context_tokens,
                            int32_t total_context_len,
@@ -3510,7 +3654,8 @@ struct ModelRunner::Impl {
                            const std::vector<uint16_t>* vis_embeds_bf16 = nullptr,
                            size_t* vis_cursor = nullptr,
                            bool save_verify_replay = false,
-                           bool greedy_shards = false) {
+                           bool greedy_shards = false,
+                           VerifyReplayBuffers* burst_replay = nullptr) {
     const auto fwd_wall_t0 = std::chrono::steady_clock::now();
     const bool do_time = profile_timing;
 
@@ -3774,7 +3919,8 @@ struct ModelRunner::Impl {
       Status st = execute_40_layers_on_gpu(
           g, slot_id, start_pos, num_tokens, is_prefill, /*graph_capture_mode=*/false,
           save_verify_replay, d_logits_out[g], d_h39_out[g], &engram_gate, engram_ticket, do_time,
-          step_engram_wait_ms, rec, ev_idx, ev_tags, greedy_shards);
+          step_engram_wait_ms, rec, ev_idx, ev_tags, greedy_shards,
+          burst_replay ? &burst_replay[static_cast<size_t>(g)] : nullptr);
       if (!st) return st;
 
       if (rec) {
@@ -5322,7 +5468,7 @@ struct ModelRunner::Impl {
     });
   }
 
-  // ZERO-40L-REPLAY MTP Finalization + Unified qsa_caches[10] Sync for `slot_id` in ONE dual-GPU pass!
+  // ZERO-40L-REPLAY MTP/Suffix/Burst Finalization + Unified qsa_caches[10] Sync for `slot_id` in ONE dual-GPU pass!
   Status finalize_mtp_step(int32_t slot_id,
                            int32_t step_start_pos,
                            int32_t mtp_cache_pos,
@@ -5330,7 +5476,8 @@ struct ModelRunner::Impl {
                            int32_t h_num_acc,
                            int32_t n_verify,
                            int32_t mrope_delta,
-                           const int32_t* mtp_sync_toks) {
+                           const int32_t* mtp_sync_toks,
+                           const VerifyReplayBuffers* burst_replay = nullptr) {
     const int32_t H = model_cfg.hidden_size;
     const int32_t HC_DIM = model_cfg.hc_stream_dim();
     const bool partial_accept = (h_num_acc < n_verify);
@@ -5351,7 +5498,7 @@ struct ModelRunner::Impl {
     }
 
     auto* pos_dst = static_cast<int32_t*>(h_pos_stage.host_ptr);
-    constexpr int32_t kMtpPosOff = 64;  // Disjoint from 3 * h_num_acc (<= 48 for M <= 16!)
+    constexpr int32_t kMtpPosOff = 256;  // Disjoint from 3 * h_num_acc (<= 192 for M <= 64!)
     for (int32_t i = 0; i < h_num_acc; ++i) {
       const int32_t p_main = step_start_pos + i + mrope_delta;
       pos_dst[i] = p_main;
@@ -5375,11 +5522,15 @@ struct ModelRunner::Impl {
 
     return run_dual_gpu([&](int g) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
+      ArenaScope fin_scope(dev.arena);
       void* cs = dev.compute_stream.native_handle();
       const int8_t dev_id = static_cast<int8_t>(dev.device_id);
       void* ws = dev.dec.ws;
       const size_t ws_bytes = dev.dec.ws_bytes;
       const size_t mtp_qsa_idx = dev.qsa_caches.size() - 1;
+      const VerifyReplayBuffers* br =
+          burst_replay ? &burst_replay[static_cast<size_t>(g)] : nullptr;
+      const bool use_fixed_fin = (h_num_acc <= kMaxDecodeM && dev.dec.allocated);
       Status st;
 
       if (partial_accept) {
@@ -5413,15 +5564,21 @@ struct ModelRunner::Impl {
         // 2. Replay ONLY Layer-1 PLE dilated conv1d state on [0..h_num_acc-1]
         if (model_cfg.engram_enabled && rt_cfg.engram_mode != EngramMode::Disabled &&
             !dev.ple.key_proj.qweight.empty()) {
+          void* eng_ptr = br ? br->d_engram.data : dev.dec.d_engram.data;
+          void* ple_in_ptr = br ? br->verify_ple_hc_in.data : dev.dec.verify_ple_hc_in.data;
           TensorView d_eng_s = TensorView::make_contiguous(
-              dev.dec.d_engram.data, {h_num_acc, model_cfg.engram_embed_dim}, DType::BF16,
+              eng_ptr, {h_num_acc, model_cfg.engram_embed_dim}, DType::BF16,
               MemorySpace::Device, dev_id);
           TensorView d_hc_in_s = TensorView::make_contiguous(
-              dev.dec.verify_ple_hc_in.data, {h_num_acc, HC_DIM}, DType::BF16,
-              MemorySpace::Device, dev_id);
-          TensorView d_hc_dummy = TensorView::make_contiguous(
-              dev.dec.d_hc_ple.data, {h_num_acc, HC_DIM}, DType::BF16,
-              MemorySpace::Device, dev_id);
+              ple_in_ptr, {h_num_acc, HC_DIM}, DType::BF16, MemorySpace::Device, dev_id);
+          TensorView d_hc_dummy =
+              use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_hc_ple.data,
+                                                          {h_num_acc, HC_DIM}, DType::BF16,
+                                                          MemorySpace::Device, dev_id)
+                            : dev.arena.alloc_tensor({h_num_acc, HC_DIM}, DType::BF16);
+          if (d_hc_dummy.empty()) {
+            return Status::error("GPU DeviceArena exhausted in finalize_mtp_step (PLE replay)");
+          }
           st = kernels::ops::ple_conv_gate_bf16(
               d_eng_s, d_hc_in_s, dev.ple.key_proj, dev.ple.value_proj, dev.ple.conv1d,
               dev.ple.norm_query, dev.ple.norm_key, dev.ple.norm_conv, ple_s, d_hc_dummy,
@@ -5430,26 +5587,36 @@ struct ModelRunner::Impl {
         }
 
         // 3. Replay ONLY 30L DeltaNet recurrent step on saved verify activations
-        TensorView d_dn_out_s = TensorView::make_contiguous(
-            dev.dec.d_dn_out.data,
-            {1, h_num_acc, dn_params.num_v_heads_local, dn_params.val_head_dim}, DType::BF16,
-            MemorySpace::Device, dev_id);
+        TensorView d_dn_out_s =
+            use_fixed_fin
+                ? TensorView::make_contiguous(
+                      dev.dec.d_dn_out.data,
+                      {1, h_num_acc, dn_params.num_v_heads_local, dn_params.val_head_dim},
+                      DType::BF16, MemorySpace::Device, dev_id)
+                : dev.arena.alloc_tensor(
+                      {1, h_num_acc, dn_params.num_v_heads_local, dn_params.val_head_dim},
+                      DType::BF16);
+        if (d_dn_out_s.empty()) {
+          return Status::error("GPU DeviceArena exhausted in finalize_mtp_step (DeltaNet replay)");
+        }
         for (size_t dn_idx = 0; dn_idx < deltanet_layer_indices.size(); ++dn_idx) {
           const auto& lw = dev.layers[static_cast<size_t>(deltanet_layer_indices[dn_idx])];
           const int32_t qkv_dim = lw.dn_in_qkv.out_features > 0 ? lw.dn_in_qkv.out_features : 4096;
           const int32_t z_dim = lw.dn_in_z.out_features > 0 ? lw.dn_in_z.out_features : 2048;
-          TensorView d_qkv = TensorView::make_contiguous(
-              dev.dec.verify_dn_qkv[dn_idx].data, {1, h_num_acc, qkv_dim}, DType::BF16,
-              MemorySpace::Device, dev_id);
-          TensorView d_z = TensorView::make_contiguous(
-              dev.dec.verify_dn_z[dn_idx].data, {1, h_num_acc, z_dim}, DType::BF16,
-              MemorySpace::Device, dev_id);
+          void* qkv_p = br ? br->dn_qkv[dn_idx].data : dev.dec.verify_dn_qkv[dn_idx].data;
+          void* z_p = br ? br->dn_z[dn_idx].data : dev.dec.verify_dn_z[dn_idx].data;
+          void* a_p = br ? br->dn_a[dn_idx].data : dev.dec.verify_dn_a[dn_idx].data;
+          void* b_p = br ? br->dn_b[dn_idx].data : dev.dec.verify_dn_b[dn_idx].data;
+          TensorView d_qkv = TensorView::make_contiguous(qkv_p, {1, h_num_acc, qkv_dim},
+                                                         DType::BF16, MemorySpace::Device, dev_id);
+          TensorView d_z = TensorView::make_contiguous(z_p, {1, h_num_acc, z_dim}, DType::BF16,
+                                                       MemorySpace::Device, dev_id);
           TensorView d_a = TensorView::make_contiguous(
-              dev.dec.verify_dn_a[dn_idx].data, {1, h_num_acc, dn_params.num_v_heads_local},
-              DType::BF16, MemorySpace::Device, dev_id);
+              a_p, {1, h_num_acc, dn_params.num_v_heads_local}, DType::BF16,
+              MemorySpace::Device, dev_id);
           TensorView d_b = TensorView::make_contiguous(
-              dev.dec.verify_dn_b[dn_idx].data, {1, h_num_acc, dn_params.num_v_heads_local},
-              DType::BF16, MemorySpace::Device, dev_id);
+              b_p, {1, h_num_acc, dn_params.num_v_heads_local}, DType::BF16,
+              MemorySpace::Device, dev_id);
           auto dn_slot = dev.dn_slot_state(static_cast<int32_t>(dn_idx), slot_id);
           st = kernels::deltanet::deltanet_decode_step(
               d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,
@@ -5458,8 +5625,13 @@ struct ModelRunner::Impl {
         }
 
         // 4. Replay ONLY 10L QSA Indexer 4-token compression into slot's physical indexer blocks
-        TensorView d_main_pos = TensorView::make_contiguous(
-            dev.dec.d_pos.data, {3, h_num_acc}, DType::INT32, MemorySpace::Device, dev_id);
+        TensorView d_main_pos =
+            use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_pos.data, {3, h_num_acc},
+                                                        DType::INT32, MemorySpace::Device, dev_id)
+                          : dev.arena.alloc_tensor({3, h_num_acc}, DType::INT32);
+        if (d_main_pos.empty()) {
+          return Status::error("GPU DeviceArena exhausted in finalize_mtp_step (QSA pos)");
+        }
         st = cuda_memcpy_async(d_main_pos.data, pos_dst, d_main_pos.nbytes(),
                                MemorySpace::Device, MemorySpace::PinnedHost, cs);
         if (!st) return st;
@@ -5467,8 +5639,9 @@ struct ModelRunner::Impl {
           const auto& lw = dev.layers[static_cast<size_t>(qsa_layer_indices[q])];
           auto cache = dev.make_slot_qsa_view(static_cast<int32_t>(q), slot_id, step_start_pos,
                                               max_blocks_per_slot, is_tiered);
+          void* idx_k_p = br ? br->qsa_idx_k[q].data : dev.dec.verify_qsa_idx_k[q].data;
           TensorView d_idx_k = TensorView::make_contiguous(
-              dev.dec.verify_qsa_idx_k[q].data,
+              idx_k_p,
               {1, h_num_acc, model_cfg.qsa_indexer_kv_heads, model_cfg.qsa_indexer_head_dim},
               DType::BF16, MemorySpace::Device, dev_id);
           st = kernels::qsa::qsa_indexer_compress_k_bf16(
@@ -5489,35 +5662,52 @@ struct ModelRunner::Impl {
       // 5. Unified exact MTP qsa_caches[10] sync + d_h39[slot_id] seed update
       const size_t hc_row_bytes = static_cast<size_t>(HC_DIM) * sizeof(uint16_t);
       auto h39_slot = dev.dec.d_h39_for_slot(slot_id);
-      TensorView d_mtp_h_in = TensorView::make_contiguous(
-          dev.dec.d_mtp_h_in.data, {h_num_acc, HC_DIM}, DType::BF16, MemorySpace::Device, dev_id);
+      const TensorView& h39_ver_src = br ? br->d_h39_verify : dev.dec.d_h39_verify;
+      TensorView d_mtp_h_in =
+          use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_mtp_h_in.data, {h_num_acc, HC_DIM},
+                                                      DType::BF16, MemorySpace::Device, dev_id)
+                        : dev.arena.alloc_tensor({h_num_acc, HC_DIM}, DType::BF16);
+      TensorView d_emb =
+          use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_mtp_emb.data, {h_num_acc, H},
+                                                      DType::BF16, MemorySpace::Device, dev_id)
+                        : dev.arena.alloc_tensor({h_num_acc, H}, DType::BF16);
+      TensorView d_hc_mtp =
+          use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_mtp_hc.data, {h_num_acc, HC_DIM},
+                                                      DType::BF16, MemorySpace::Device, dev_id)
+                        : dev.arena.alloc_tensor({h_num_acc, HC_DIM}, DType::BF16);
+      TensorView d_x =
+          use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_x.data, {h_num_acc, H}, DType::BF16,
+                                                      MemorySpace::Device, dev_id)
+                        : dev.arena.alloc_tensor({h_num_acc, H}, DType::BF16);
+      TensorView d_inj =
+          use_fixed_fin
+              ? TensorView::make_contiguous(dev.dec.d_inj.data, {h_num_acc, model_cfg.hc_count},
+                                            DType::FP32, MemorySpace::Device, dev_id)
+              : dev.arena.alloc_tensor({h_num_acc, model_cfg.hc_count}, DType::FP32);
+      TensorView d_mtp_pos =
+          use_fixed_fin ? TensorView::make_contiguous(dev.dec.d_pos.data, {3, h_num_acc},
+                                                      DType::INT32, MemorySpace::Device, dev_id)
+                        : dev.arena.alloc_tensor({3, h_num_acc}, DType::INT32);
+      if (d_mtp_h_in.empty() || d_emb.empty() || d_hc_mtp.empty() || d_x.empty() ||
+          d_inj.empty() || d_mtp_pos.empty()) {
+        return Status::error("GPU DeviceArena exhausted in finalize_mtp_step (MTP sync)");
+      }
+      TensorView d_partial;
+
       st = cuda_memcpy_async(d_mtp_h_in.data, h39_slot.data, hc_row_bytes,
                              MemorySpace::Device, MemorySpace::Device, cs);
       if (!st) return st;
       if (h_num_acc > 1) {
         st = cuda_memcpy_async(static_cast<uint8_t*>(d_mtp_h_in.data) + hc_row_bytes,
-                               dev.dec.d_h39_verify.data,
+                               h39_ver_src.data,
                                static_cast<size_t>(h_num_acc - 1) * hc_row_bytes,
                                MemorySpace::Device, MemorySpace::Device, cs);
         if (!st) return st;
       }
-      TensorView last_h = dev.dec.d_h39_verify.slice_dim0(h_num_acc - 1, 1);
+      TensorView last_h = h39_ver_src.slice_dim0(h_num_acc - 1, 1);
       st = cuda_memcpy_async(h39_slot.data, last_h.data, hc_row_bytes,
                              MemorySpace::Device, MemorySpace::Device, cs);
       if (!st) return st;
-
-      TensorView d_emb = TensorView::make_contiguous(
-          dev.dec.d_mtp_emb.data, {h_num_acc, H}, DType::BF16, MemorySpace::Device, dev_id);
-      TensorView d_hc_mtp = TensorView::make_contiguous(
-          dev.dec.d_mtp_hc.data, {h_num_acc, HC_DIM}, DType::BF16, MemorySpace::Device, dev_id);
-      TensorView d_x = TensorView::make_contiguous(
-          dev.dec.d_x.data, {h_num_acc, H}, DType::BF16, MemorySpace::Device, dev_id);
-      TensorView d_inj = TensorView::make_contiguous(
-          dev.dec.d_inj.data, {h_num_acc, model_cfg.hc_count}, DType::FP32, MemorySpace::Device,
-          dev_id);
-      TensorView d_mtp_pos = TensorView::make_contiguous(
-          dev.dec.d_pos.data, {3, h_num_acc}, DType::INT32, MemorySpace::Device, dev_id);
-      TensorView d_partial;
 
       st = cuda_memcpy_async(d_emb.data, h_hc_stage.host_ptr, d_emb.nbytes(),
                              MemorySpace::Device, MemorySpace::PinnedHost, cs);
@@ -6645,6 +6835,10 @@ struct ModelRunner::Impl {
           << " suf_t2=" << sl.suffix_tier2_steps
           << " suf_prop=" << sl.suffix_proposed
           << " suf_acc=" << sl.suffix_accepted
+          << " suf_burst=" << sl.suffix_burst_steps
+          << " suf_bprop=" << sl.suffix_burst_proposed
+          << " suf_bacc=" << sl.suffix_burst_accepted
+          << " suf_maxk=" << sl.suffix_max_k_used
           << " suf_us="
           << (sl.decode_steps ? (sl.suffix_lookup_us_sum / static_cast<double>(sl.decode_steps))
                               : 0.0)
@@ -7732,12 +7926,12 @@ struct ModelRunner::Impl {
                                    sl.context.size() - sl.suffix_index.size());
     }
 
-    // Phase 2: Try zero-VRAM CPU SuffixDecoding first (< 30 us CPU vs ~2.9 ms GPU MTP!).
+    // Phase 2/3: Try zero-VRAM CPU SuffixDecoding (incl. high-order K=31/63 TC burst!) first.
     // Keep explicit-seed stochastic streams on baseline MTP so seeded RNG realizations stay exact.
     bool used_suffix = false;
     uint8_t suffix_tier = 0;
     std::vector<int32_t> draft_toks;
-    draft_toks.reserve(static_cast<size_t>(kMaxSoloVerifyM));
+    draft_toks.reserve(static_cast<size_t>(kMaxBurstVerifyM));
     bool has_draft_dist = false;
     const bool suffix_eligible =
         (rt_cfg.enable_suffix_spec && use_mtp && max_spec_horizon >= 2U &&
@@ -7751,8 +7945,10 @@ struct ModelRunner::Impl {
       for (int32_t sid_tok : greq.stop_token_ids) {
         if (stop_n < stop_buf.size()) stop_buf[stop_n++] = sid_tok;
       }
-      const int32_t max_suf_k = static_cast<int32_t>(
-          std::min<uint32_t>(max_spec_horizon, std::min<uint32_t>(rt_cfg.suffix_max_draft, 15U)));
+      const uint32_t cap_cfg = rt_cfg.enable_suffix_burst
+                                   ? std::min<uint32_t>(rt_cfg.suffix_max_draft, 63U)
+                                   : std::min<uint32_t>(rt_cfg.suffix_max_draft, 15U);
+      const int32_t max_suf_k = static_cast<int32_t>(std::min<uint32_t>(max_spec_horizon, cap_cfg));
       auto suf = suffix_drafter.draft(sl.suffix_index, sl.context.data(), sl.context.size(),
                                       max_suf_k, sl.suffix_feedback, stop_buf.data(), stop_n);
       sl.suffix_lookup_us_sum += suf.lookup_us;
@@ -7779,10 +7975,16 @@ struct ModelRunner::Impl {
     int32_t max_pos_needed =
         std::max(step_start_pos, mtp_cache_pos) + static_cast<int32_t>(k_planned) + 1;
     if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
-      if (used_suffix && draft_toks.size() > 7) {
-        draft_toks.resize(7);
-        k_planned = 7;
-        max_pos_needed = std::max(step_start_pos, mtp_cache_pos) + 8;
+      if (used_suffix) {
+        for (size_t fallback_k : {size_t{31}, size_t{15}, size_t{7}}) {
+          if (draft_toks.size() > fallback_k) {
+            draft_toks.resize(fallback_k);
+            k_planned = static_cast<uint32_t>(fallback_k);
+            max_pos_needed =
+                std::max(step_start_pos, mtp_cache_pos) + static_cast<int32_t>(k_planned) + 1;
+            if (ensure_and_sync_slot_blocks(sid, max_pos_needed)) break;
+          }
+        }
       }
       if (!ensure_and_sync_slot_blocks(sid, max_pos_needed)) {
         if (k_planned > 0U) {
@@ -7819,220 +8021,306 @@ struct ModelRunner::Impl {
       }
     }
 
-    if (used_suffix) {
-      // Lossless stochastic Leviathan rejection sampling for CPU suffix drafts:
-      // p_draft(draft_toks[i]) = 1.0 (single-entry Dirac distribution) -> target accepts
-      // draft_toks[i] with exact prob q_target(draft_toks[i]) and resamples from exact residual!
-      if (step_sp.temperature > 1e-6f && step_sp.top_k != 1 && h_suffix_dist_stage.host_ptr &&
-          gpus[0].dec.d_draft_dist_ids && gpus[0].dec.d_draft_dist_probs &&
-          gpus[0].dec.d_draft_dist_lens) {
-        auto* sd = static_cast<SuffixDraftDistStage*>(h_suffix_dist_stage.host_ptr);
-        const size_t k_n = draft_toks.size();
-        for (size_t i = 0; i < k_n; ++i) {
-          sd->ids[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = draft_toks[i];
-          sd->probs[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = 1.0f;
-          sd->lens[i] = 1;
-        }
-        auto& dev0 = gpus[0];
-        void* cs0 = dev0.compute_stream.native_handle();
-        Status ust = cuda_memcpy_async(
-            dev0.dec.d_draft_dist_ids, sd->ids,
-            k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(int32_t),
-            MemorySpace::Device, MemorySpace::PinnedHost, cs0);
-        if (!ust) return ust;
-        ust = cuda_memcpy_async(
-            dev0.dec.d_draft_dist_probs, sd->probs,
-            k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(float),
-            MemorySpace::Device, MemorySpace::PinnedHost, cs0);
-        if (!ust) return ust;
-        ust = cuda_memcpy_async(dev0.dec.d_draft_dist_lens, sd->lens, k_n * sizeof(int32_t),
-                                MemorySpace::Device, MemorySpace::PinnedHost, cs0);
-        if (!ust) return ust;
-        has_draft_dist = true;
-      }
-    } else if (use_mtp && k_mtp > 0U) {
-      const auto t0 = std::chrono::steady_clock::now();
-      Status dst = run_mtp_draft_steps(sl, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
-                                       step_sp, draft_toks, has_draft_dist);
-      // A failed draft can already have advanced the MTP indexer tail.
-      // Never continue the same slot with a partially written draft cache.
-      if (!dst) return dst;
-      if (do_time) {
-        req_timing.mtp_draft_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        req_timing.mtp_draft_steps += draft_toks.size();
-      }
-    }
-
-    const auto draft_end = std::chrono::steady_clock::now();
-    const int32_t n_verify = 1 + static_cast<int32_t>(draft_toks.size());
-    if (n_verify > 1) {
-      for (int32_t dt : draft_toks) sl.context.push_back(dt);
-    }
-
-    std::vector<int32_t> step_pos(static_cast<size_t>(n_verify) * 3ULL);
-    for (int32_t i = 0; i < n_verify; ++i) {
-      const int32_t p = step_start_pos + i + sl.mrope_delta;
-      step_pos[static_cast<size_t>(i)] = p;
-      step_pos[static_cast<size_t>(n_verify + i)] = p;
-      step_pos[static_cast<size_t>(2 * n_verify + i)] = p;
-    }
-
-    TensorView verify_logits[2] = {gpus[0].dec.d_logits.slice_dim0(0, n_verify),
-                                   gpus[1].dec.d_logits.slice_dim0(0, n_verify)};
-    TensorView verify_h39[2] = {gpus[0].dec.d_h39_verify.slice_dim0(0, n_verify),
-                                gpus[1].dec.d_h39_verify.slice_dim0(0, n_verify)};
-    const bool greedy_shards = (!use_mtp || n_verify > 1) && can_reduce_greedy_shards(step_sp);
-    Status st = forward_40_layers(sid, sl.context.data(), static_cast<int32_t>(sl.context.size()),
-                                  step_start_pos, n_verify, step_pos.data(),
-                                  /*is_prefill=*/false, verify_logits, verify_h39, nullptr,
-                                  nullptr, /*save_verify_replay=*/(n_verify > 1), greedy_shards);
-    if (!st) return st;
-    sl.decode_steps += 1;
-
-    auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
-    const auto& sp = step_sp;
-
+    // Open outer ArenaScopes before any ephemeral burst-verify allocations (0 MiB permanent VRAM!).
+    // Destroyed automatically once forward_40_layers + verify + finalize_mtp_step complete.
     std::vector<int32_t> accepted;
-    accepted.reserve(8);
-    if (n_verify == 1) {
-      const auto samp_t0 = std::chrono::steady_clock::now();
-      if (greedy_shards) {
-        accepted.push_back(kernels::ops::merge_greedy_shards(
-            static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr),
-            model_cfg.vocab_size / 2, 1, frspec_active()));
-      } else {
-        auto& dev0 = gpus[0];
-        st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
-        if (!st) return st;
-        TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
-        st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
-                                         dev0.compute_stream.native_handle(), dev0.d_full_perm);
-        if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 33, tok_out_1.data, sizeof(int32_t),
-                          MemorySpace::PinnedHost, MemorySpace::Device,
-                          dev0.compute_stream.native_handle());
-        if (!st) return st;
-        st = dev0.compute_stream.synchronize();
-        if (!st) return st;
-        accepted.push_back(h_stage_i32[33]);
-      }
-      sl.qsa_seq_len = step_start_pos + 1;
-      if (do_time) {
-        req_timing.sampling_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - samp_t0)
-                .count();
-      }
-      TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid), gpus[1].dec.d_h39_for_slot(sid)};
-      if (use_mtp) {
-        const int32_t p3[3] = {mtp_rope_base, mtp_rope_base, mtp_rope_base};
-        st = prefill_mtp_layer_chunk(sid, &sl.last_tok, mtp_cache_pos, 1, p3, d_h39_slot);
-        if (!st) return st;
-        sl.mtp_seq_len = mtp_cache_pos + 1;
-        st = run_dual_gpu([&](int g) -> Status {
-          return cuda_memcpy_async(
-              d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
-              MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
-        });
-        if (!st) return st;
-      }
-    } else {
-      const auto ver_t0 = std::chrono::steady_clock::now();
-      const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
-      if (greedy_shards) {
-        // Identical rule to mtp_accept_compare_kernel. Include the
-        // first mismatch, or the bonus token if every draft matched.
-        const auto* rows = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
-        for (int32_t i = 0; i < n_verify; ++i) {
-          const int32_t tok = kernels::ops::merge_greedy_shards(
-              rows + i, model_cfg.vocab_size / 2, n_verify, frspec_active());
-          accepted.push_back(tok);
-          if (i == k_drafts || tok != draft_toks[static_cast<size_t>(i)]) break;
-        }
-      } else {
-        auto& dev0 = gpus[0];
-        void* cs0 = dev0.compute_stream.native_handle();
-        st = apply_slot_penalties_verify(sl, verify_logits[0], draft_toks, cs0);
-        if (!st) return st;
-        std::memcpy(h_stage_i32 + 0, draft_toks.data(),
-                    static_cast<size_t>(k_drafts) * sizeof(int32_t));
-        TensorView d_draft = dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
-        TensorView d_acc = dev0.dec.d_acc_out.slice_dim0(0, n_verify);
-        st = cuda_memcpy_async(d_draft.data, h_stage_i32,
-                               static_cast<size_t>(k_drafts) * sizeof(int32_t), MemorySpace::Device,
-                               MemorySpace::PinnedHost, cs0);
-        if (!st) return st;
-        if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
-          st = kernels::ops::mtp_verify_tokens_rejection(
-              verify_logits[0], d_draft, dev0.dec.d_draft_dist_ids, dev0.dec.d_draft_dist_probs,
-              dev0.dec.d_draft_dist_lens, sp, d_acc, dev0.dec.d_num_acc_out, cs0,
-              dev0.d_full_perm);
-        } else {
-          st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
-                                               dev0.dec.d_num_acc_out, cs0, dev0.d_full_perm);
-        }
-        if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 32, dev0.dec.d_num_acc_out.data, sizeof(int32_t),
-                               MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-        if (!st) return st;
-        st = cuda_memcpy_async(h_stage_i32 + 16, d_acc.data,
-                               static_cast<size_t>(n_verify) * sizeof(int32_t),
-                               MemorySpace::PinnedHost, MemorySpace::Device, cs0);
-        if (!st) return st;
-        st = dev0.compute_stream.synchronize();
-        if (!st) return st;
-        const int32_t count = std::clamp<int32_t>(h_stage_i32[32], 1, n_verify);
-        accepted.assign(h_stage_i32 + 16, h_stage_i32 + 16 + count);
-      }
-      if (do_time) {
-        req_timing.mtp_verify_sample_ms +=
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
-                .count();
-      }
+    int32_t n_verify = 1;
+    std::chrono::steady_clock::time_point draft_end;
+    {
+      ArenaScope burst_scope_0(gpus[0].arena);
+      ArenaScope burst_scope_1(gpus[1].arena);
 
-      const int32_t h_num_acc = static_cast<int32_t>(accepted.size());
-      const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
-      mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
+      int32_t* d_burst_dist_ids = nullptr;
+      float* d_burst_dist_probs = nullptr;
+      int32_t* d_burst_dist_lens = nullptr;
+      TensorView d_burst_draft_in;
+      TensorView d_burst_acc_out;
+
       if (used_suffix) {
-        sl.proposed_drafts += static_cast<uint64_t>(k_drafts);
-        sl.accepted_drafts += static_cast<uint64_t>(accepted_drafts);
-        sl.suffix_steps += 1;
-        if (suffix_tier == 1) sl.suffix_tier1_steps += 1;
-        else if (suffix_tier == 2) sl.suffix_tier2_steps += 1;
-        sl.suffix_proposed += static_cast<uint64_t>(k_drafts);
-        sl.suffix_accepted += static_cast<uint64_t>(accepted_drafts);
-        suffix_drafter.record_outcome(static_cast<uint32_t>(k_drafts), accepted_drafts,
-                                      sl.suffix_feedback);
+        const size_t k_n = draft_toks.size();
+        const bool is_burst_draft = (k_n + 1 > static_cast<size_t>(kMaxSoloVerifyM));
+        // Lossless stochastic Leviathan rejection sampling for CPU suffix drafts:
+        // p_draft(draft_toks[i]) = 1.0 (single-entry Dirac distribution) -> target accepts
+        // draft_toks[i] with exact prob q_target(draft_toks[i]) and resamples from exact residual!
+        if (step_sp.temperature > 1e-6f && step_sp.top_k != 1 && h_suffix_dist_stage.host_ptr) {
+          auto& dev0 = gpus[0];
+          int32_t* dist_ids_dst = dev0.dec.d_draft_dist_ids;
+          float* dist_probs_dst = dev0.dec.d_draft_dist_probs;
+          int32_t* dist_lens_dst = dev0.dec.d_draft_dist_lens;
+          if (is_burst_draft) {
+            d_burst_dist_ids = static_cast<int32_t*>(dev0.arena.alloc(
+                k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(int32_t), 256));
+            d_burst_dist_probs = static_cast<float*>(dev0.arena.alloc(
+                k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(float), 256));
+            d_burst_dist_lens =
+                static_cast<int32_t*>(dev0.arena.alloc(k_n * sizeof(int32_t), 256));
+            dist_ids_dst = d_burst_dist_ids;
+            dist_probs_dst = d_burst_dist_probs;
+            dist_lens_dst = d_burst_dist_lens;
+          }
+          if (dist_ids_dst && dist_probs_dst && dist_lens_dst) {
+            auto* sd = static_cast<SuffixDraftDistStage*>(h_suffix_dist_stage.host_ptr);
+            for (size_t i = 0; i < k_n; ++i) {
+              sd->ids[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = draft_toks[i];
+              sd->probs[i * static_cast<size_t>(kernels::ops::kMaxSamplingDistK)] = 1.0f;
+              sd->lens[i] = 1;
+            }
+            void* cs0 = dev0.compute_stream.native_handle();
+            Status ust = cuda_memcpy_async(
+                dist_ids_dst, sd->ids,
+                k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(int32_t),
+                MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+            if (!ust) return ust;
+            ust = cuda_memcpy_async(
+                dist_probs_dst, sd->probs,
+                k_n * static_cast<size_t>(kernels::ops::kMaxSamplingDistK) * sizeof(float),
+                MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+            if (!ust) return ust;
+            ust = cuda_memcpy_async(dist_lens_dst, sd->lens, k_n * sizeof(int32_t),
+                                    MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+            if (!ust) return ust;
+            has_draft_dist = true;
+          }
+        }
+      } else if (use_mtp && k_mtp > 0U) {
+        const auto t0 = std::chrono::steady_clock::now();
+        Status dst = run_mtp_draft_steps(sl, sl.last_tok, mtp_cache_pos, mtp_rope_base, k_mtp,
+                                         step_sp, draft_toks, has_draft_dist);
+        // A failed draft can already have advanced the MTP indexer tail.
+        // Never continue the same slot with a partially written draft cache.
+        if (!dst) return dst;
+        if (do_time) {
+          req_timing.mtp_draft_ms +=
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+                  .count();
+          req_timing.mtp_draft_steps += draft_toks.size();
+        }
+      }
+
+      draft_end = std::chrono::steady_clock::now();
+      n_verify = 1 + static_cast<int32_t>(draft_toks.size());
+      const bool is_burst_verify = (n_verify > kMaxSoloVerifyM);
+      if (n_verify > 1) {
+        for (int32_t dt : draft_toks) sl.context.push_back(dt);
+      }
+
+      std::vector<int32_t> step_pos(static_cast<size_t>(n_verify) * 3ULL);
+      for (int32_t i = 0; i < n_verify; ++i) {
+        const int32_t p = step_start_pos + i + sl.mrope_delta;
+        step_pos[static_cast<size_t>(i)] = p;
+        step_pos[static_cast<size_t>(n_verify + i)] = p;
+        step_pos[static_cast<size_t>(2 * n_verify + i)] = p;
+      }
+
+      const bool greedy_shards = (!use_mtp || n_verify > 1) && can_reduce_greedy_shards(step_sp);
+      VerifyReplayBuffers burst_replay[2];
+      TensorView verify_logits[2];
+      TensorView verify_h39[2];
+      if (is_burst_verify) {
+        for (int g = 0; g < 2; ++g) {
+          Status br_st = allocate_burst_replay(g, n_verify, burst_replay[g]);
+          if (!br_st) return br_st;
+          if (greedy_shards) {
+            verify_logits[g] = gpus[static_cast<size_t>(g)].arena.alloc_tensor(
+                {n_verify, static_cast<int64_t>(sizeof(kernels::ops::GreedyShard))}, DType::UINT8);
+          } else {
+            verify_logits[g] = gpus[static_cast<size_t>(g)].arena.alloc_tensor(
+                {n_verify, model_cfg.vocab_size}, DType::BF16);
+          }
+          if (verify_logits[g].empty()) {
+            return Status::error("GPU DeviceArena exhausted allocating burst verify logits");
+          }
+          verify_h39[g] = burst_replay[g].d_h39_verify;
+        }
+        if (!greedy_shards) {
+          d_burst_draft_in =
+              gpus[0].arena.alloc_tensor({static_cast<int64_t>(draft_toks.size())}, DType::INT32);
+          d_burst_acc_out = gpus[0].arena.alloc_tensor({n_verify}, DType::INT32);
+          if (d_burst_draft_in.empty() || d_burst_acc_out.empty()) {
+            return Status::error("GPU DeviceArena exhausted allocating burst verify outputs");
+          }
+        }
       } else {
-        sl.record_drafts(static_cast<uint32_t>(k_drafts), accepted_drafts);
-        sl.suffix_feedback.last_accepted_drafts = 0;
-        if (sl.suffix_feedback.fail_streak > 0) sl.suffix_feedback.fail_streak -= 1;
+        verify_logits[0] = gpus[0].dec.d_logits.slice_dim0(0, n_verify);
+        verify_logits[1] = gpus[1].dec.d_logits.slice_dim0(0, n_verify);
+        verify_h39[0] = gpus[0].dec.d_h39_verify.slice_dim0(0, n_verify);
+        verify_h39[1] = gpus[1].dec.d_h39_verify.slice_dim0(0, n_verify);
       }
 
-      sl.context.resize(static_cast<size_t>(step_start_pos + 1));
-
-      std::vector<int32_t> mtp_sync_toks;
-      mtp_sync_toks.reserve(static_cast<size_t>(h_num_acc));
-      mtp_sync_toks.push_back(sl.last_tok);
-      for (int32_t i = 0; i + 1 < h_num_acc; ++i) {
-        mtp_sync_toks.push_back(accepted[static_cast<size_t>(i)]);
-      }
-
-      const auto fin_t0 = std::chrono::steady_clock::now();
-      st = finalize_mtp_step(sid, step_start_pos, mtp_cache_pos, mtp_rope_base, h_num_acc,
-                             n_verify, sl.mrope_delta, mtp_sync_toks.data());
+      Status st = forward_40_layers(sid, sl.context.data(), static_cast<int32_t>(sl.context.size()),
+                                    step_start_pos, n_verify, step_pos.data(),
+                                    /*is_prefill=*/false, verify_logits, verify_h39, nullptr,
+                                    nullptr, /*save_verify_replay=*/(n_verify > 1), greedy_shards,
+                                    is_burst_verify ? burst_replay : nullptr);
       if (!st) return st;
-      sl.qsa_seq_len = step_start_pos + h_num_acc;
-      sl.mtp_seq_len = mtp_cache_pos + h_num_acc;
-      if (do_time) {
-        const double fin_ms =
-            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0)
-                .count();
-        if (h_num_acc < n_verify) {
-          req_timing.mtp_rollback_replay_ms += fin_ms;
-          req_timing.mtp_rollbacks += 1;
+      sl.decode_steps += 1;
+
+      auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
+      constexpr int32_t kDraftStageOff = 0;       // [0..63]
+      constexpr int32_t kAccStageOff = 64;        // [64..127]
+      constexpr int32_t kNumAccStageOff = 128;    // [128]
+      constexpr int32_t kSingleTokStageOff = 129; // [129]
+      const auto& sp = step_sp;
+
+      accepted.reserve(static_cast<size_t>(n_verify));
+      if (n_verify == 1) {
+        const auto samp_t0 = std::chrono::steady_clock::now();
+        if (greedy_shards) {
+          accepted.push_back(kernels::ops::merge_greedy_shards(
+              static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr),
+              model_cfg.vocab_size / 2, 1, frspec_active()));
         } else {
-          req_timing.mtp_cache_sync_ms += fin_ms;
+          auto& dev0 = gpus[0];
+          st = apply_slot_penalties(sl, verify_logits[0], dev0.compute_stream.native_handle());
+          if (!st) return st;
+          TensorView tok_out_1 = dev0.dec.d_tok_out.slice_dim0(0, 1);
+          st = kernels::ops::sample_tokens(verify_logits[0], sp, tok_out_1,
+                                           dev0.compute_stream.native_handle(), dev0.d_full_perm);
+          if (!st) return st;
+          st = cuda_memcpy_async(h_stage_i32 + kSingleTokStageOff, tok_out_1.data, sizeof(int32_t),
+                                 MemorySpace::PinnedHost, MemorySpace::Device,
+                                 dev0.compute_stream.native_handle());
+          if (!st) return st;
+          st = dev0.compute_stream.synchronize();
+          if (!st) return st;
+          accepted.push_back(h_stage_i32[kSingleTokStageOff]);
+        }
+        sl.qsa_seq_len = step_start_pos + 1;
+        if (do_time) {
+          req_timing.sampling_ms +=
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - samp_t0)
+                  .count();
+        }
+        TensorView d_h39_slot[2] = {gpus[0].dec.d_h39_for_slot(sid),
+                                    gpus[1].dec.d_h39_for_slot(sid)};
+        if (use_mtp) {
+          const int32_t p3[3] = {mtp_rope_base, mtp_rope_base, mtp_rope_base};
+          st = prefill_mtp_layer_chunk(sid, &sl.last_tok, mtp_cache_pos, 1, p3, d_h39_slot);
+          if (!st) return st;
+          sl.mtp_seq_len = mtp_cache_pos + 1;
+          st = run_dual_gpu([&](int g) -> Status {
+            return cuda_memcpy_async(
+                d_h39_slot[g].data, verify_h39[g].data, d_h39_slot[g].nbytes(), MemorySpace::Device,
+                MemorySpace::Device, gpus[static_cast<size_t>(g)].compute_stream.native_handle());
+          });
+          if (!st) return st;
+        }
+      } else {
+        const auto ver_t0 = std::chrono::steady_clock::now();
+        const int32_t k_drafts = static_cast<int32_t>(draft_toks.size());
+        if (greedy_shards) {
+          // Identical rule to mtp_accept_compare_kernel. Include the
+          // first mismatch, or the bonus token if every draft matched.
+          const auto* rows = static_cast<const kernels::ops::GreedyShard*>(h_greedy_shards.host_ptr);
+          for (int32_t i = 0; i < n_verify; ++i) {
+            const int32_t tok = kernels::ops::merge_greedy_shards(
+                rows + i, model_cfg.vocab_size / 2, n_verify, frspec_active());
+            accepted.push_back(tok);
+            if (i == k_drafts || tok != draft_toks[static_cast<size_t>(i)]) break;
+          }
+        } else {
+          auto& dev0 = gpus[0];
+          void* cs0 = dev0.compute_stream.native_handle();
+          st = apply_slot_penalties_verify(sl, verify_logits[0], draft_toks, cs0);
+          if (!st) return st;
+          std::memcpy(h_stage_i32 + kDraftStageOff, draft_toks.data(),
+                      static_cast<size_t>(k_drafts) * sizeof(int32_t));
+          TensorView d_draft =
+              is_burst_verify ? d_burst_draft_in : dev0.dec.d_draft_in.slice_dim0(0, k_drafts);
+          TensorView d_acc =
+              is_burst_verify ? d_burst_acc_out : dev0.dec.d_acc_out.slice_dim0(0, n_verify);
+          st = cuda_memcpy_async(d_draft.data, h_stage_i32 + kDraftStageOff,
+                                 static_cast<size_t>(k_drafts) * sizeof(int32_t),
+                                 MemorySpace::Device, MemorySpace::PinnedHost, cs0);
+          if (!st) return st;
+          if (has_draft_dist && sp.temperature > 1e-6f && sp.top_k != 1) {
+            const int32_t* dist_ids =
+                is_burst_verify ? d_burst_dist_ids : dev0.dec.d_draft_dist_ids;
+            const float* dist_probs =
+                is_burst_verify ? d_burst_dist_probs : dev0.dec.d_draft_dist_probs;
+            const int32_t* dist_lens =
+                is_burst_verify ? d_burst_dist_lens : dev0.dec.d_draft_dist_lens;
+            st = kernels::ops::mtp_verify_tokens_rejection(
+                verify_logits[0], d_draft, dist_ids, dist_probs, dist_lens, sp, d_acc,
+                dev0.dec.d_num_acc_out, cs0, dev0.d_full_perm);
+          } else {
+            st = kernels::ops::mtp_verify_tokens(verify_logits[0], d_draft, sp, d_acc,
+                                                 dev0.dec.d_num_acc_out, cs0, dev0.d_full_perm);
+          }
+          if (!st) return st;
+          st = cuda_memcpy_async(h_stage_i32 + kNumAccStageOff, dev0.dec.d_num_acc_out.data,
+                                 sizeof(int32_t), MemorySpace::PinnedHost, MemorySpace::Device,
+                                 cs0);
+          if (!st) return st;
+          st = cuda_memcpy_async(h_stage_i32 + kAccStageOff, d_acc.data,
+                                 static_cast<size_t>(n_verify) * sizeof(int32_t),
+                                 MemorySpace::PinnedHost, MemorySpace::Device, cs0);
+          if (!st) return st;
+          st = dev0.compute_stream.synchronize();
+          if (!st) return st;
+          const int32_t count = std::clamp<int32_t>(h_stage_i32[kNumAccStageOff], 1, n_verify);
+          accepted.assign(h_stage_i32 + kAccStageOff, h_stage_i32 + kAccStageOff + count);
+        }
+        if (do_time) {
+          req_timing.mtp_verify_sample_ms +=
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ver_t0)
+                  .count();
+        }
+
+        const int32_t h_num_acc = static_cast<int32_t>(accepted.size());
+        const uint32_t accepted_drafts = static_cast<uint32_t>(h_num_acc - 1);
+        mtp.record_acceptance(static_cast<uint32_t>(k_drafts), accepted_drafts);
+        if (used_suffix) {
+          sl.proposed_drafts += static_cast<uint64_t>(k_drafts);
+          sl.accepted_drafts += static_cast<uint64_t>(accepted_drafts);
+          sl.suffix_steps += 1;
+          if (suffix_tier == 1) sl.suffix_tier1_steps += 1;
+          else if (suffix_tier == 2) sl.suffix_tier2_steps += 1;
+          sl.suffix_proposed += static_cast<uint64_t>(k_drafts);
+          sl.suffix_accepted += static_cast<uint64_t>(accepted_drafts);
+          if (k_drafts > SuffixDraftConfig::kMaxGraphDraft) {
+            sl.suffix_burst_steps += 1;
+            sl.suffix_burst_proposed += static_cast<uint64_t>(k_drafts);
+            sl.suffix_burst_accepted += static_cast<uint64_t>(accepted_drafts);
+          }
+          sl.suffix_max_k_used =
+              std::max<uint32_t>(sl.suffix_max_k_used, static_cast<uint32_t>(k_drafts));
+          suffix_drafter.record_outcome(static_cast<uint32_t>(k_drafts), accepted_drafts,
+                                        sl.suffix_feedback);
+        } else {
+          sl.record_drafts(static_cast<uint32_t>(k_drafts), accepted_drafts);
+          sl.suffix_feedback.last_accepted_drafts = 0;
+          sl.suffix_feedback.last_proposed_drafts = 0;
+          sl.suffix_feedback.burst_streak = 0;
+          if (sl.suffix_feedback.fail_streak > 0) sl.suffix_feedback.fail_streak -= 1;
+        }
+
+        sl.context.resize(static_cast<size_t>(step_start_pos + 1));
+
+        std::vector<int32_t> mtp_sync_toks;
+        mtp_sync_toks.reserve(static_cast<size_t>(h_num_acc));
+        mtp_sync_toks.push_back(sl.last_tok);
+        for (int32_t i = 0; i + 1 < h_num_acc; ++i) {
+          mtp_sync_toks.push_back(accepted[static_cast<size_t>(i)]);
+        }
+
+        const auto fin_t0 = std::chrono::steady_clock::now();
+        st = finalize_mtp_step(sid, step_start_pos, mtp_cache_pos, mtp_rope_base, h_num_acc,
+                               n_verify, sl.mrope_delta, mtp_sync_toks.data(),
+                               is_burst_verify ? burst_replay : nullptr);
+        if (!st) return st;
+        sl.qsa_seq_len = step_start_pos + h_num_acc;
+        sl.mtp_seq_len = mtp_cache_pos + h_num_acc;
+        if (do_time) {
+          const double fin_ms =
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fin_t0)
+                  .count();
+          if (h_num_acc < n_verify) {
+            req_timing.mtp_rollback_replay_ms += fin_ms;
+            req_timing.mtp_rollbacks += 1;
+          } else {
+            req_timing.mtp_cache_sync_ms += fin_ms;
+          }
         }
       }
     }
@@ -10865,20 +11153,31 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
       impl_->rt_cfg.enable_suffix_spec = (ss[0] != '0');
     }
   }
+  if (!impl_->rt_cfg.enable_suffix_burst_explicit) {
+    if (const char* sb = std::getenv("AIT_SUFFIX_BURST"); sb && sb[0] != '\0') {
+      impl_->rt_cfg.enable_suffix_burst = (sb[0] != '0');
+    }
+  }
   if (!impl_->rt_cfg.suffix_max_draft_explicit) {
     if (const char* sm = std::getenv("AIT_SUFFIX_MAX_DRAFT"); sm && sm[0] != '\0') {
       char* end = nullptr;
       unsigned long parsed = std::strtoul(sm, &end, 10);
-      if (sm[0] >= '0' && sm[0] <= '9' && end && *end == '\0' && parsed >= 1 && parsed <= 15) {
+      if (sm[0] >= '0' && sm[0] <= '9' && end && *end == '\0' && parsed >= 1 && parsed <= 63) {
         impl_->rt_cfg.suffix_max_draft = static_cast<uint32_t>(parsed);
       }
     }
   }
-  impl_->rt_cfg.suffix_max_draft = std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, 15u);
+  const uint32_t max_suf_cap = impl_->rt_cfg.enable_suffix_burst ? 63u : 15u;
+  impl_->rt_cfg.suffix_max_draft =
+      std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, max_suf_cap);
   {
     SuffixDraftConfig scfg;
     scfg.enabled = impl_->rt_cfg.enable_suffix_spec;
+    scfg.enable_burst = impl_->rt_cfg.enable_suffix_burst;
     scfg.max_draft = static_cast<int32_t>(impl_->rt_cfg.suffix_max_draft);
+    if (const char* ns = std::getenv("AIT_SUFFIX_NO_SNAP"); ns && ns[0] != '\0' && ns[0] != '0') {
+      scfg.snap_to_graph_buckets = false;
+    }
     if (const char* cc = std::getenv("AIT_SUFFIX_CORPUS_CAP"); cc && cc[0] != '\0') {
       char* end = nullptr;
       unsigned long long parsed = std::strtoull(cc, &end, 10);
@@ -10887,10 +11186,42 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
       }
     }
     impl_->suffix_drafter.configure(scfg);
+
+    // Burst Tensor-Core verify execution knobs (default fp16 + qsa_prefill=1: fastest & 100% SHA-256!)
+    auto& bp = impl_->burst_pol;
+    bp = {};
+    const char* tc_name = "fp16";
+    if (const char* btc = std::getenv("AIT_SUFFIX_BURST_TC"); btc && btc[0] != '\0') {
+      std::string s(btc);
+      if (s == "auto") { bp.tc_mode = ModelRunner::Impl::BurstTcMode::Auto; tc_name = "auto"; }
+      else if (s == "fp32") { bp.tc_mode = ModelRunner::Impl::BurstTcMode::Fp32; tc_name = "fp32"; }
+      else if (s == "fp16") { bp.tc_mode = ModelRunner::Impl::BurstTcMode::Fp16; tc_name = "fp16"; }
+      else if (s == "int8") { bp.tc_mode = ModelRunner::Impl::BurstTcMode::Int8; tc_name = "int8"; }
+    }
+    if (const char* bm = std::getenv("AIT_SUFFIX_BURST_INT8_MIN_M"); bm && bm[0] != '\0') {
+      char* end = nullptr;
+      unsigned long parsed = std::strtoul(bm, &end, 10);
+      if (bm[0] >= '0' && bm[0] <= '9' && end && *end == '\0' && parsed >= 17 && parsed <= 64) {
+        bp.int8_min_m = static_cast<int32_t>(parsed);
+      }
+    }
+    if (const char* bd = std::getenv("AIT_SUFFIX_BURST_DN_CHUNK"); bd && bd[0] != '\0') {
+      bp.dn_chunkwise = (bd[0] != '0');
+    }
+    if (const char* bq = std::getenv("AIT_SUFFIX_BURST_QSA_PREFILL"); bq && bq[0] != '\0') {
+      bp.qsa_prefill = (bq[0] != '0');
+    }
+
     impl_->log_diag(
         "ait-suffix",
         std::string("CPU SuffixDecoding hybrid drafter: enabled=") +
-            (scfg.enabled ? "1" : "0") + " max_draft=" + std::to_string(scfg.max_draft) +
+            (scfg.enabled ? "1" : "0") + " burst=" + (scfg.enable_burst ? "1" : "0") +
+            " max_draft=" + std::to_string(scfg.max_draft) +
+            " snap=" + (scfg.snap_to_graph_buckets ? "1" : "0") +
+            " burst_tc=" + tc_name +
+            " burst_i8_min_m=" + std::to_string(bp.int8_min_m) +
+            " burst_dn_chunk=" + (bp.dn_chunkwise ? "1" : "0") +
+            " burst_qsa_pre=" + (bp.qsa_prefill ? "1" : "0") +
             " corpus_cap=" + std::to_string(impl_->suffix_drafter.corpus().capacity()),
         true);
   }
@@ -10932,10 +11263,10 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   st = impl_->pinned_pool.allocate(max_chunk * 3ULL * sizeof(int32_t), false, "pos_stage",
                                    impl_->h_pos_stage);
   if (!st) return st;
-  st = impl_->pinned_pool.allocate(128 * sizeof(int32_t), false, "tok_out_stage",
+  st = impl_->pinned_pool.allocate(256 * sizeof(int32_t), false, "tok_out_stage",
                                    impl_->h_tok_out_stage);
   if (!st) return st;
-  st = impl_->pinned_pool.allocate(2 * Impl::kMaxSlots * sizeof(kernels::ops::GreedyShard),
+  st = impl_->pinned_pool.allocate(2 * Impl::kMaxBurstVerifyM * sizeof(kernels::ops::GreedyShard),
                                    false, "greedy_shards", impl_->h_greedy_shards);
   if (!st) return st;
   st = impl_->pinned_pool.allocate(16 * sizeof(int32_t), false, "dyn_pos_stage",

@@ -6285,11 +6285,463 @@ void test_w8a8_w4a8_kernels() {
   comm.shutdown();
 }
 
+// ===========================================================================
+// High-Order Suffix Burst Verify (K=31/63, M=32/64) & Exact Partial-Accept Rollback
+// ===========================================================================
+void test_burst_suffix_verify_and_rollback() {
+  std::printf("\n=== TEST: High-Order Suffix Burst Verify (M=32/64) & Partial-Accept Rollback ===\n");
+  CudaStream strm;
+  CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+  DevBuf<uint8_t> ws(64ULL * 1024 * 1024);
+
+  // 1. Greedy + Stochastic Leviathan Rejection Verify & Greedy Shards at K=31 (M=32) & K=63 (M=64)
+  for (int32_t K : {31, 63}) {
+    const int32_t M = K + 1;
+    const int32_t V = 4096;
+    const int32_t half_V = V / 2;
+    const int32_t reject_at = (K == 31) ? 17 : 29;
+
+    std::vector<int32_t> drafts(static_cast<size_t>(K));
+    std::vector<uint16_t> h_logits(static_cast<size_t>(M) * V, f32_to_bf16_bits(-8.0f));
+    for (int32_t i = 0; i < K; ++i) {
+      drafts[static_cast<size_t>(i)] = (i * 53 + 17) % V;
+      const int32_t target_tok = (i == reject_at) ? ((drafts[static_cast<size_t>(i)] + 7) % V)
+                                                  : drafts[static_cast<size_t>(i)];
+      h_logits[static_cast<size_t>(i) * V + static_cast<size_t>(target_tok)] =
+          f32_to_bf16_bits(12.0f);
+    }
+    const int32_t bonus_tok = 3333;
+    h_logits[static_cast<size_t>(K) * V + static_cast<size_t>(bonus_tok)] = f32_to_bf16_bits(12.0f);
+
+    DevBuf<uint16_t> d_logits(h_logits.size());
+    d_logits.copy_from(h_logits);
+    DevBuf<int32_t> d_draft(static_cast<size_t>(K));
+    d_draft.copy_from(drafts);
+    DevBuf<int32_t> d_acc(static_cast<size_t>(M));
+    DevBuf<int32_t> d_num_acc(1);
+
+    // 1a. Greedy verify partial accept (rejects cleanly at reject_at -> num_acc = reject_at + 1)
+    auto v_logits = TensorView::make_contiguous(d_logits.ptr, {M, V}, DType::BF16);
+    auto v_draft = TensorView::make_contiguous(d_draft.ptr, {K}, DType::INT32);
+    auto v_acc = TensorView::make_contiguous(d_acc.ptr, {M}, DType::INT32);
+    auto v_num_acc = TensorView::make_contiguous(d_num_acc.ptr, {1}, DType::INT32);
+    kernels::ops::SamplingParams sp_greedy;
+    sp_greedy.temperature = 0.0f;
+    CHECK_OK(kernels::ops::mtp_verify_tokens(v_logits, v_draft, sp_greedy, v_acc, v_num_acc, cs));
+    CHECK_OK(strm.synchronize());
+    const int32_t got_num = d_num_acc.copy_to()[0];
+    const auto got_acc = d_acc.copy_to();
+    if (got_num != reject_at + 1) {
+      std::fprintf(stderr, "FATAL: burst greedy K=%d expected num_acc=%d got %d\n", K,
+                   reject_at + 1, got_num);
+      std::exit(1);
+    }
+    for (int32_t i = 0; i < reject_at; ++i) {
+      if (got_acc[static_cast<size_t>(i)] != drafts[static_cast<size_t>(i)]) {
+        std::fprintf(stderr, "FATAL: burst greedy K=%d token mismatch at %d\n", K, i);
+        std::exit(1);
+      }
+    }
+    const int32_t expected_rep = (drafts[static_cast<size_t>(reject_at)] + 7) % V;
+    if (got_acc[static_cast<size_t>(reject_at)] != expected_rep) {
+      std::fprintf(stderr, "FATAL: burst greedy K=%d replacement mismatch\n", K);
+      std::exit(1);
+    }
+
+    // 1b. Stochastic Dirac Leviathan rejection verify (p_draft(draft[i]) = 1.0, sharp target peaks!)
+    std::vector<int32_t> h_dids(static_cast<size_t>(K) * kernels::ops::kMaxSamplingDistK, 0);
+    std::vector<float> h_dprobs(static_cast<size_t>(K) * kernels::ops::kMaxSamplingDistK, 0.0f);
+    std::vector<int32_t> h_dlens(static_cast<size_t>(K), 1);
+    for (int32_t i = 0; i < K; ++i) {
+      h_dids[static_cast<size_t>(i) * kernels::ops::kMaxSamplingDistK] =
+          drafts[static_cast<size_t>(i)];
+      h_dprobs[static_cast<size_t>(i) * kernels::ops::kMaxSamplingDistK] = 1.0f;
+    }
+    DevBuf<int32_t> d_dids(h_dids.size()), d_dlens(h_dlens.size());
+    DevBuf<float> d_dprobs(h_dprobs.size());
+    d_dids.copy_from(h_dids);
+    d_dprobs.copy_from(h_dprobs);
+    d_dlens.copy_from(h_dlens);
+
+    kernels::ops::SamplingParams sp_stoch;
+    sp_stoch.temperature = 0.6f;
+    sp_stoch.top_p = 0.95f;
+    sp_stoch.top_k = 20;
+    sp_stoch.seed = 424242ULL;
+    CHECK_OK(kernels::ops::mtp_verify_tokens_rejection(
+        v_logits, v_draft, d_dids.ptr, d_dprobs.ptr, d_dlens.ptr, sp_stoch, v_acc, v_num_acc, cs));
+    CHECK_OK(strm.synchronize());
+    const int32_t st_num = d_num_acc.copy_to()[0];
+    const auto st_acc = d_acc.copy_to();
+    if (st_num != reject_at + 1 || st_acc[static_cast<size_t>(reject_at)] != expected_rep) {
+      std::fprintf(stderr, "FATAL: burst stochastic Leviathan K=%d expected num_acc=%d got %d\n",
+                   K, reject_at + 1, st_num);
+      std::exit(1);
+    }
+
+    // 1c. Greedy shard reduction across 2 TP halves for M=32 / M=64 rows!
+    std::vector<uint16_t> sh0(static_cast<size_t>(M) * half_V), sh1(static_cast<size_t>(M) * half_V);
+    for (int32_t r = 0; r < M; ++r) {
+      std::memcpy(sh0.data() + static_cast<size_t>(r) * half_V,
+                  h_logits.data() + static_cast<size_t>(r) * V,
+                  static_cast<size_t>(half_V) * sizeof(uint16_t));
+      std::memcpy(sh1.data() + static_cast<size_t>(r) * half_V,
+                  h_logits.data() + static_cast<size_t>(r) * V + half_V,
+                  static_cast<size_t>(half_V) * sizeof(uint16_t));
+    }
+    DevBuf<uint16_t> d_sh0(sh0.size()), d_sh1(sh1.size());
+    d_sh0.copy_from(sh0);
+    d_sh1.copy_from(sh1);
+    DevBuf<uint8_t> d_gs_scr(static_cast<size_t>(M) * sizeof(kernels::ops::GreedyShard));
+    std::vector<kernels::ops::GreedyShard> h_gs(static_cast<size_t>(2 * M));
+    auto v_sh0 = TensorView::make_contiguous(d_sh0.ptr, {M, half_V}, DType::BF16);
+    auto v_sh1 = TensorView::make_contiguous(d_sh1.ptr, {M, half_V}, DType::BF16);
+    auto v_scr = TensorView::make_contiguous(
+        d_gs_scr.ptr, {M, static_cast<int64_t>(sizeof(kernels::ops::GreedyShard))}, DType::UINT8);
+    CHECK_OK(kernels::ops::greedy_shard_bf16(v_sh0, v_scr, h_gs.data(), cs));
+    CHECK_OK(strm.synchronize());
+    CHECK_OK(kernels::ops::greedy_shard_bf16(v_sh1, v_scr, h_gs.data() + M, cs));
+    CHECK_OK(strm.synchronize());
+    for (int32_t r = 0; r < M; ++r) {
+      const int32_t tok = kernels::ops::merge_greedy_shards(h_gs.data() + r, half_V, M, false);
+      const int32_t want = (r == K) ? bonus_tok
+                                    : ((r == reject_at) ? expected_rep : drafts[static_cast<size_t>(r)]);
+      if (tok != want) {
+        std::fprintf(stderr, "FATAL: burst greedy_shards M=%d row=%d expected %d got %d\n",
+                     M, r, want, tok);
+        std::exit(1);
+      }
+    }
+    std::printf("  [PASS] Verify & Leviathan Rejection & Greedy Shards at K=%d (M=%d, reject@%d)\n",
+                K, M, reject_at);
+  }
+
+  // 2. Bit-Exact DeltaNet Partial-Accept Rollback Equivalence (M=64 -> restore -> replay 29 == 29x M=1!)
+  {
+    const kernels::deltanet::DeltaNetParams p{8, 16, 128, 128, 4, 64, 1e-6f};
+    const int32_t conv_dim = (2 * p.num_k_heads_local + p.num_v_heads_local) * p.key_head_dim;  // 4096
+    const int32_t z_dim = p.num_v_heads_local * p.val_head_dim;                                  // 2048
+    const int32_t T_pre = 10, T_burst = 64, T_acc = 29;
+    const int32_t T_tot = T_pre + T_burst + 1;
+
+    auto h_qkv = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * conv_dim, 9101, 0.2f));
+    auto h_z = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * z_dim, 9102, 0.2f));
+    auto h_a = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * p.num_v_heads_local, 9103, 0.3f));
+    auto h_b = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * p.num_v_heads_local, 9104, 0.3f));
+    auto h_cw = to_bf16_vec(rand_vec(static_cast<size_t>(conv_dim) * 4, 9105, 0.2f));
+    auto h_alog = rand_vec(static_cast<size_t>(p.num_v_heads_local), 9106, 0.2f);
+    auto h_dt = rand_vec(static_cast<size_t>(p.num_v_heads_local), 9107, 0.2f);
+    auto h_nw = to_bf16_vec(rand_vec(static_cast<size_t>(p.val_head_dim), 9108, 0.2f));
+
+    DevBuf<uint16_t> d_qkv(h_qkv.size()), d_z(h_z.size()), d_a(h_a.size()), d_b(h_b.size());
+    DevBuf<uint16_t> d_cw(h_cw.size()), d_nw(h_nw.size());
+    DevBuf<float> d_alog(h_alog.size()), d_dt(h_dt.size());
+    d_qkv.copy_from(h_qkv); d_z.copy_from(h_z); d_a.copy_from(h_a); d_b.copy_from(h_b);
+    d_cw.copy_from(h_cw); d_nw.copy_from(h_nw); d_alog.copy_from(h_alog); d_dt.copy_from(h_dt);
+
+    const size_t ssm_n = static_cast<size_t>(p.num_v_heads_local) * 128 * 128;
+    const size_t conv_n = static_cast<size_t>(conv_dim) * 3;
+    DevBuf<float> ssm_ref(ssm_n), ssm_bst(ssm_n), ssm_bak(ssm_n);
+    DevBuf<uint16_t> conv_ref(conv_n), conv_bst(conv_n), conv_bak(conv_n);
+    DevBuf<uint16_t> out_ref(static_cast<size_t>(T_burst) * z_dim), out_bst(static_cast<size_t>(T_burst) * z_dim);
+    ssm_ref.copy_from_zero(); ssm_bst.copy_from_zero();
+    conv_ref.copy_from_zero(); conv_bst.copy_from_zero();
+
+    auto v_cw = TensorView::make_contiguous(d_cw.ptr, {conv_dim, 4}, DType::BF16);
+    auto v_al = TensorView::make_contiguous(d_alog.ptr, {p.num_v_heads_local}, DType::FP32);
+    auto v_dt = TensorView::make_contiguous(d_dt.ptr, {p.num_v_heads_local}, DType::FP32);
+    auto v_nw = TensorView::make_contiguous(d_nw.ptr, {p.val_head_dim}, DType::BF16);
+
+    kernels::deltanet::DeltaNetLayerState st_ref{
+        TensorView::make_contiguous(ssm_ref.ptr, {1, p.num_v_heads_local, 128, 128}, DType::FP32),
+        TensorView::make_contiguous(conv_ref.ptr, {1, conv_dim, 3}, DType::BF16)};
+    kernels::deltanet::DeltaNetLayerState st_bst{
+        TensorView::make_contiguous(ssm_bst.ptr, {1, p.num_v_heads_local, 128, 128}, DType::FP32),
+        TensorView::make_contiguous(conv_bst.ptr, {1, conv_dim, 3}, DType::BF16)};
+
+    auto run_dn = [&](kernels::deltanet::DeltaNetLayerState& st, int32_t t0, int32_t len,
+                      DevBuf<uint16_t>& out_buf) {
+      auto qv = TensorView::make_contiguous(d_qkv.ptr + static_cast<size_t>(t0) * conv_dim,
+                                            {1, len, conv_dim}, DType::BF16);
+      auto zv = TensorView::make_contiguous(d_z.ptr + static_cast<size_t>(t0) * z_dim,
+                                            {1, len, z_dim}, DType::BF16);
+      auto av = TensorView::make_contiguous(d_a.ptr + static_cast<size_t>(t0) * p.num_v_heads_local,
+                                            {1, len, p.num_v_heads_local}, DType::BF16);
+      auto bv = TensorView::make_contiguous(d_b.ptr + static_cast<size_t>(t0) * p.num_v_heads_local,
+                                            {1, len, p.num_v_heads_local}, DType::BF16);
+      auto ov = TensorView::make_contiguous(out_buf.ptr, {1, len, p.num_v_heads_local, 128}, DType::BF16);
+      CHECK_OK(kernels::deltanet::deltanet_decode_step(qv, zv, v_cw, av, bv, v_al, v_dt, v_nw, st, ov, p, cs));
+    };
+
+    // Advance both states by T_pre = 10 tokens
+    for (int32_t t = 0; t < T_pre; ++t) {
+      run_dn(st_ref, t, 1, out_ref);
+      run_dn(st_bst, t, 1, out_bst);
+    }
+    // Reference: advance T_acc = 29 tokens one-by-one (never sees rejected 35 tokens!)
+    for (int32_t t = 0; t < T_acc; ++t) run_dn(st_ref, T_pre + t, 1, out_ref);
+    // Burst: snapshot -> run full M=64 burst -> restore snapshot -> replay T_acc=29!
+    CHECK_CUDA(cudaMemcpyAsync(ssm_bak.ptr, ssm_bst.ptr, ssm_n * sizeof(float),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    CHECK_CUDA(cudaMemcpyAsync(conv_bak.ptr, conv_bst.ptr, conv_n * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    run_dn(st_bst, T_pre, T_burst, out_bst);
+    CHECK_CUDA(cudaMemcpyAsync(ssm_bst.ptr, ssm_bak.ptr, ssm_n * sizeof(float),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    CHECK_CUDA(cudaMemcpyAsync(conv_bst.ptr, conv_bak.ptr, conv_n * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    run_dn(st_bst, T_pre, T_acc, out_bst);
+    CHECK_OK(strm.synchronize());
+
+    // States MUST be 100% BIT-FOR-BIT IDENTICAL!
+    if (ssm_ref.copy_to() != ssm_bst.copy_to() || conv_ref.copy_to() != conv_bst.copy_to()) {
+      std::fprintf(stderr, "FATAL: DeltaNet M=64 partial-accept rollback state mismatch!\n");
+      std::exit(1);
+    }
+    // And next-token output after rollback MUST be bit-exact!
+    run_dn(st_ref, T_pre + T_acc, 1, out_ref);
+    run_dn(st_bst, T_pre + T_acc, 1, out_bst);
+    CHECK_OK(strm.synchronize());
+    const auto o_r = out_ref.copy_to();
+    const auto o_b = out_bst.copy_to();
+    if (!std::equal(o_r.begin(), o_r.begin() + z_dim, o_b.begin())) {
+      std::fprintf(stderr, "FATAL: DeltaNet post-rollback next-token output mismatch!\n");
+      std::exit(1);
+    }
+    std::printf("  [PASS] DeltaNet M=64 -> partial-accept (%d/64) rollback: 100%% bit-exact SSM/Conv/output\n",
+                T_acc);
+  }
+
+  // 3. Bit-Exact QSA KV + Indexer Partial-Accept Rollback Equivalence (M=64 -> rollback -> replay 29!)
+  {
+    const int32_t Hq = 8, Hkv = 1, D = 256, blk_sz = 4, K_sel = 512, max_blks = 128;
+    const int32_t T_pre = 17, T_burst = 64, T_acc = 29;  // 17%4=1, (17+29)=46 -> 11 blks + 2 tail!
+    const int32_t T_tot = T_pre + T_burst + 1;
+    const float qsa_scale = 1.0f / std::sqrt(float(D));
+    const std::array<int32_t, 3> msec = {11, 11, 10};
+
+    auto h_q = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * Hq * D, 9201, 0.25f));
+    auto h_k = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * Hkv * D, 9202, 0.25f));
+    auto h_v = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * Hkv * D, 9203, 0.25f));
+    auto h_iq = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * 4 * 128, 9204, 0.3f));
+    auto h_ik = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * 128, 9205, 0.3f));
+    auto h_knw = to_bf16_vec(rand_vec(128, 9206, 0.15f));
+
+    DevBuf<uint16_t> dq(h_q.size()), dk(h_k.size()), dv(h_v.size()), diq(h_iq.size()), dik(h_ik.size());
+    DevBuf<uint16_t> dknw(h_knw.size());
+    dq.copy_from(h_q); dk.copy_from(h_k); dv.copy_from(h_v);
+    diq.copy_from(h_iq); dik.copy_from(h_ik); dknw.copy_from(h_knw);
+    auto v_knw = TensorView::make_contiguous(dknw.ptr, {128}, DType::BF16);
+
+    auto make_qsa_cache = [&](DevBuf<uint8_t>& kp, DevBuf<uint8_t>& vp, DevBuf<uint16_t>& ks,
+                              DevBuf<uint16_t>& vs, DevBuf<uint8_t>& ik_fp8, DevBuf<uint16_t>& ik_sc,
+                              DevBuf<uint16_t>& tail, DevBuf<int32_t>& tpos) {
+      kp.copy_from_zero(); vp.copy_from_zero(); ks.copy_from_zero(); vs.copy_from_zero();
+      ik_fp8.copy_from_zero(); ik_sc.copy_from_zero(); tail.copy_from_zero(); tpos.copy_from_zero();
+      kernels::qsa::QsaLayerCacheView c;
+      c.kv_mode = KvMode::Fp8Vram;
+      c.max_blocks = max_blks;
+      c.block_size = blk_sz;
+      c.top_k_blocks = K_sel;
+      c.num_kv_heads_local = Hkv;
+      c.head_dim = D;
+      c.k_pool = TensorView::make_contiguous(kp.ptr, {max_blks, Hkv, blk_sz, D}, DType::UINT8);
+      c.v_pool = TensorView::make_contiguous(vp.ptr, {max_blks, Hkv, blk_sz, D}, DType::UINT8);
+      c.k_scales = TensorView::make_contiguous(ks.ptr, {max_blks, Hkv, blk_sz, 1}, DType::FP16);
+      c.v_scales = TensorView::make_contiguous(vs.ptr, {max_blks, Hkv, blk_sz, 1}, DType::FP16);
+      c.indexer_k_fp8 = TensorView::make_contiguous(ik_fp8.ptr, {max_blks, 1, 128}, DType::FP8_E4M3);
+      c.indexer_k_scales = TensorView::make_contiguous(ik_sc.ptr, {max_blks, 1}, DType::FP16);
+      c.indexer_k_tail_bf16 = TensorView::make_contiguous(tail.ptr, {1, blk_sz, 1, 128}, DType::BF16);
+      c.indexer_tail_start_pos = TensorView::make_contiguous(tpos.ptr, {3, 1}, DType::INT32);
+      return c;
+    };
+
+    DevBuf<uint8_t> kp_r(static_cast<size_t>(max_blks) * blk_sz * D), vp_r(static_cast<size_t>(max_blks) * blk_sz * D);
+    DevBuf<uint16_t> ks_r(static_cast<size_t>(max_blks) * blk_sz), vs_r(static_cast<size_t>(max_blks) * blk_sz);
+    DevBuf<uint8_t> ikf_r(static_cast<size_t>(max_blks) * 128);
+    DevBuf<uint16_t> iks_r(max_blks), tail_r(blk_sz * 128);
+    DevBuf<int32_t> tpos_r(3);
+    auto c_ref = make_qsa_cache(kp_r, vp_r, ks_r, vs_r, ikf_r, iks_r, tail_r, tpos_r);
+
+    DevBuf<uint8_t> kp_b(static_cast<size_t>(max_blks) * blk_sz * D), vp_b(static_cast<size_t>(max_blks) * blk_sz * D);
+    DevBuf<uint16_t> ks_b(static_cast<size_t>(max_blks) * blk_sz), vs_b(static_cast<size_t>(max_blks) * blk_sz);
+    DevBuf<uint8_t> ikf_b(static_cast<size_t>(max_blks) * 128);
+    DevBuf<uint16_t> iks_b(max_blks), tail_b(blk_sz * 128), tail_bak(blk_sz * 128);
+    DevBuf<int32_t> tpos_b(3), tpos_bak(3);
+    auto c_bst = make_qsa_cache(kp_b, vp_b, ks_b, vs_b, ikf_b, iks_b, tail_b, tpos_b);
+
+    auto append_range = [&](kernels::qsa::QsaLayerCacheView& c, int32_t sp, int32_t len, bool do_kv) {
+      std::vector<int32_t> h_p(static_cast<size_t>(3 * len));
+      for (int32_t i = 0; i < len; ++i) {
+        h_p[static_cast<size_t>(i)] = sp + i;
+        h_p[static_cast<size_t>(len + i)] = sp + i;
+        h_p[static_cast<size_t>(2 * len + i)] = sp + i;
+      }
+      DevBuf<int32_t> d_p(h_p.size());
+      d_p.copy_from(h_p);
+      auto vp = TensorView::make_contiguous(d_p.ptr, {3, len}, DType::INT32);
+      auto vik = TensorView::make_contiguous(dik.ptr + static_cast<size_t>(sp) * 128,
+                                             {1, len, 1, 128}, DType::BF16);
+      CHECK_OK(kernels::qsa::qsa_indexer_compress_k_bf16(vik, v_knw, vp, 1e7, msec, 1e-6f, c, sp, cs));
+      if (do_kv) {
+        TensorView empty;
+        auto vk = TensorView::make_contiguous(dk.ptr + static_cast<size_t>(sp) * Hkv * D,
+                                              {len, Hkv, D}, DType::BF16);
+        auto vv = TensorView::make_contiguous(dv.ptr + static_cast<size_t>(sp) * Hkv * D,
+                                              {len, Hkv, D}, DType::BF16);
+        CHECK_OK(kernels::qsa::qsa_kv_append(vk, vv, empty, c, sp, cs));
+        c.seq_len = sp + len;
+      }
+      CHECK_OK(strm.synchronize());
+    };
+
+    // Prefix 0..16 into both caches
+    append_range(c_ref, 0, T_pre, true);
+    append_range(c_bst, 0, T_pre, true);
+
+    // Reference: advance T_acc=29 cleanly
+    append_range(c_ref, T_pre, T_acc, true);
+
+    // Burst: snapshot tail -> append full M=64 burst -> restore tail -> replay compress on T_acc=29 -> rollback seq_len!
+    CHECK_CUDA(cudaMemcpyAsync(tail_bak.ptr, tail_b.ptr, tail_b.count * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    CHECK_CUDA(cudaMemcpyAsync(tpos_bak.ptr, tpos_b.ptr, tpos_b.count * sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    append_range(c_bst, T_pre, T_burst, true);
+    CHECK_CUDA(cudaMemcpyAsync(tail_b.ptr, tail_bak.ptr, tail_b.count * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    CHECK_CUDA(cudaMemcpyAsync(tpos_b.ptr, tpos_bak.ptr, tpos_b.count * sizeof(int32_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    append_range(c_bst, T_pre, T_acc, false);
+    c_bst.seq_len = T_pre + T_acc;
+
+    // Now append 1 new token at pos = T_pre + T_acc (overwriting rejected slot 2 in block 11!) and run attention!
+    const int32_t next_pos = T_pre + T_acc;
+    append_range(c_ref, next_pos, 1, true);
+    append_range(c_bst, next_pos, 1, true);
+
+    DevBuf<int32_t> dsel_r(K_sel), dsel_b(K_sel);
+    DevBuf<uint16_t> dout_r(Hq * D), dout_b(Hq * D);
+    TensorView empty;
+    auto viq1 = TensorView::make_contiguous(diq.ptr + static_cast<size_t>(next_pos) * 512,
+                                            {1, 4, 128}, DType::BF16);
+    auto vq1 = TensorView::make_contiguous(dq.ptr + static_cast<size_t>(next_pos) * Hq * D,
+                                           {1, Hq, D}, DType::BF16);
+    auto vsel_r = TensorView::make_contiguous(dsel_r.ptr, {1, K_sel}, DType::INT32);
+    auto vsel_b = TensorView::make_contiguous(dsel_b.ptr, {1, K_sel}, DType::INT32);
+    auto vo_r = TensorView::make_contiguous(dout_r.ptr, {1, Hq, D}, DType::BF16);
+    auto vo_b = TensorView::make_contiguous(dout_b.ptr, {1, Hq, D}, DType::BF16);
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(viq1, c_ref, vsel_r, empty, empty, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(vq1, empty, c_ref, vsel_r, vo_r, qsa_scale, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::qsa::qsa_indexer_topk(viq1, c_bst, vsel_b, empty, empty, ws.ptr, ws.count, cs));
+    CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(vq1, empty, c_bst, vsel_b, vo_b, qsa_scale, ws.ptr, ws.count, cs));
+    CHECK_OK(strm.synchronize());
+
+    const int32_t n_comp = c_ref.seq_len / blk_sz;
+    const auto hf_r = ikf_r.copy_to(), hf_b = ikf_b.copy_to();
+    const auto hs_r = iks_r.copy_to(), hs_b = iks_b.copy_to();
+    if (!std::equal(hf_r.begin(), hf_r.begin() + static_cast<size_t>(n_comp) * 128, hf_b.begin()) ||
+        !std::equal(hs_r.begin(), hs_r.begin() + n_comp, hs_b.begin()) ||
+        dout_r.copy_to() != dout_b.copy_to()) {
+      std::fprintf(stderr, "FATAL: QSA M=64 partial-accept rollback mismatch!\n");
+      std::exit(1);
+    }
+    std::printf("  [PASS] QSA KV+Indexer M=64 -> partial-accept (%d/64) rollback: 100%% bit-exact!\n",
+                T_acc);
+  }
+
+  // 4. Exact Layer-1 PLE 9-Tap Dilated Conv1D Partial-Accept Rollback Equivalence (M=64 -> 29/64)
+  {
+    const int32_t H = 2048, HC = 8192, T_pre = 10, T_burst = 64, T_acc = 29;
+    const int32_t T_tot = T_pre + T_burst + 1;
+    auto h_eng = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * H, 9301, 0.25f));
+    auto h_hc = to_bf16_vec(rand_vec(static_cast<size_t>(T_tot) * HC, 9302, 0.25f));
+    auto h_kp = to_bf16_vec(rand_vec(static_cast<size_t>(HC) * H, 9303, 0.05f));
+    auto h_vp = to_bf16_vec(rand_vec(static_cast<size_t>(H) * H, 9304, 0.05f));
+    auto h_cw = to_bf16_vec(rand_vec(static_cast<size_t>(HC) * 4, 9305, 0.2f));
+    auto h_nq = to_bf16_vec(rand_vec(HC, 9306, 0.1f));
+    auto h_nk = to_bf16_vec(rand_vec(HC, 9307, 0.1f));
+    auto h_nc = to_bf16_vec(rand_vec(HC, 9308, 0.1f));
+
+    DevBuf<uint16_t> d_eng(h_eng.size()), d_hc(h_hc.size()), d_kp(h_kp.size()), d_vp(h_vp.size());
+    DevBuf<uint16_t> d_cw(h_cw.size()), d_nq(h_nq.size()), d_nk(h_nk.size()), d_nc(h_nc.size());
+    d_eng.copy_from(h_eng); d_hc.copy_from(h_hc); d_kp.copy_from(h_kp); d_vp.copy_from(h_vp);
+    d_cw.copy_from(h_cw); d_nq.copy_from(h_nq); d_nk.copy_from(h_nk); d_nc.copy_from(h_nc);
+
+    QuantLinearDesc key_proj, val_proj;
+    key_proj.scheme = QuantScheme::None;
+    key_proj.in_features = H;
+    key_proj.out_features = HC;
+    key_proj.qweight = TensorView::make_contiguous(d_kp.ptr, {HC, H}, DType::BF16);
+    val_proj.scheme = QuantScheme::None;
+    val_proj.in_features = H;
+    val_proj.out_features = H;
+    val_proj.qweight = TensorView::make_contiguous(d_vp.ptr, {H, H}, DType::BF16);
+
+    auto v_cw = TensorView::make_contiguous(d_cw.ptr, {HC, 1, 4}, DType::BF16);
+    auto v_nq = TensorView::make_contiguous(d_nq.ptr, {HC}, DType::BF16);
+    auto v_nk = TensorView::make_contiguous(d_nk.ptr, {HC}, DType::BF16);
+    auto v_nc = TensorView::make_contiguous(d_nc.ptr, {HC}, DType::BF16);
+
+    const size_t st_n = static_cast<size_t>(HC) * 9;
+    DevBuf<uint16_t> st_ref(st_n), st_bst(st_n), st_bak(st_n);
+    DevBuf<uint16_t> out_ref(static_cast<size_t>(T_burst) * HC), out_bst(static_cast<size_t>(T_burst) * HC);
+    st_ref.copy_from_zero(); st_bst.copy_from_zero();
+    auto vst_ref = TensorView::make_contiguous(st_ref.ptr, {1, HC, 9}, DType::BF16);
+    auto vst_bst = TensorView::make_contiguous(st_bst.ptr, {1, HC, 9}, DType::BF16);
+
+    auto run_ple = [&](TensorView& st_v, int32_t t0, int32_t len, DevBuf<uint16_t>& out_buf) {
+      auto ve = TensorView::make_contiguous(d_eng.ptr + static_cast<size_t>(t0) * H,
+                                            {len, H}, DType::BF16);
+      auto vh = TensorView::make_contiguous(d_hc.ptr + static_cast<size_t>(t0) * HC,
+                                            {len, HC}, DType::BF16);
+      auto vo = TensorView::make_contiguous(out_buf.ptr, {len, HC}, DType::BF16);
+      CHECK_OK(kernels::ops::ple_conv_gate_bf16(ve, vh, key_proj, val_proj, v_cw, v_nq, v_nk, v_nc,
+                                                st_v, vo, 1e-6f, ws.ptr, ws.count, cs));
+    };
+
+    for (int32_t t = 0; t < T_pre; ++t) {
+      run_ple(vst_ref, t, 1, out_ref);
+      run_ple(vst_bst, t, 1, out_bst);
+    }
+    for (int32_t t = 0; t < T_acc; ++t) run_ple(vst_ref, T_pre + t, 1, out_ref);
+    CHECK_CUDA(cudaMemcpyAsync(st_bak.ptr, st_bst.ptr, st_n * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    run_ple(vst_bst, T_pre, T_burst, out_bst);
+    CHECK_CUDA(cudaMemcpyAsync(st_bst.ptr, st_bak.ptr, st_n * sizeof(uint16_t),
+                               cudaMemcpyDeviceToDevice, reinterpret_cast<cudaStream_t>(cs)));
+    run_ple(vst_bst, T_pre, T_acc, out_bst);
+    CHECK_OK(strm.synchronize());
+
+    const double ple_st_cos = cosine_sim(from_bf16_vec(st_ref.copy_to()), from_bf16_vec(st_bst.copy_to()));
+    run_ple(vst_ref, T_pre + T_acc, 1, out_ref);
+    run_ple(vst_bst, T_pre + T_acc, 1, out_bst);
+    CHECK_OK(strm.synchronize());
+    const auto po_r = from_bf16_vec(out_ref.copy_to());
+    const auto po_b = from_bf16_vec(out_bst.copy_to());
+    std::vector<float> p1_r(po_r.begin(), po_r.begin() + HC);
+    std::vector<float> p1_b(po_b.begin(), po_b.begin() + HC);
+    const double ple_out_cos = cosine_sim(p1_r, p1_b);
+    if (ple_st_cos < 0.99999 || ple_out_cos < 0.99999) {
+      std::fprintf(stderr, "FATAL: PLE M=64 partial-accept rollback mismatch st_cos=%.6f out_cos=%.6f\n",
+                   ple_st_cos, ple_out_cos);
+      std::exit(1);
+    }
+    std::printf("  [PASS] PLE 9-Tap Conv M=64 -> partial-accept (%d/64) rollback: st_cos=%.6f out_cos=%.6f\n",
+                T_acc, ple_st_cos, ple_out_cos);
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--int8-only") == 0) {
     test_w8a8_w4a8_kernels();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--burst-only") == 0) {
+    test_burst_suffix_verify_and_rollback();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--frspec-only") == 0) {
@@ -6351,6 +6803,7 @@ int main(int argc, char** argv) {
   test_decode_turbo_kernels();
   test_v2_comm_and_w8a16_tc();
   test_w8a8_w4a8_kernels();
+  test_burst_suffix_verify_and_rollback();
   std::printf("\nALL SM_86 KERNEL & COMM TESTS PASSED!\n");
   return 0;
 }

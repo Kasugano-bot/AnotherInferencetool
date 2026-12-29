@@ -256,11 +256,17 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
     } else if (arg == "--no-suffix-spec") {
       out.enable_suffix_spec = false;
       out.enable_suffix_spec_explicit = true;
+    } else if (arg == "--suffix-burst") {
+      out.enable_suffix_burst = true;
+      out.enable_suffix_burst_explicit = true;
+    } else if (arg == "--no-suffix-burst") {
+      out.enable_suffix_burst = false;
+      out.enable_suffix_burst_explicit = true;
     } else if (arg == "--suffix-max-draft") {
       std::string v;
       uint32_t n = 0;
-      if (!need_val(v) || !parse_u32(v, n) || n < 1 || n > 15) {
-        error_msg = "Invalid --suffix-max-draft (expected 1..15): " + v;
+      if (!need_val(v) || !parse_u32(v, n) || n < 1 || n > 63) {
+        error_msg = "Invalid --suffix-max-draft (expected 1..63): " + v;
         return false;
       }
       out.suffix_max_draft = n;

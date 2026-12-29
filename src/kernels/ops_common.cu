@@ -3526,7 +3526,7 @@ __global__ void quant_bf16_to_fp4_qat_kernel(
 // ===========================================================================
 constexpr int32_t kTopkMaxTotalBlocks = 128;
 constexpr int32_t kTopkMaxK = kMaxSamplingDistK;  // 128
-constexpr int32_t kMaxMtpVerifyRows = kMaxSoloOrderRows;
+constexpr int32_t kMaxMtpVerifyRows = 64;         // Covers MTP (<=6), Graph Suffix (<=16), TC Burst Suffix (<=64)
 constexpr uint64_t kSamplingGoldenRatio = 0x9e3779b97f4a7c15ULL;
 
 // Per-device static scratch (~137 KiB/GPU: zero cudaMalloc, 100% CUDA Graph capturable!)

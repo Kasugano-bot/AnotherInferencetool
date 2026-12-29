@@ -196,7 +196,9 @@ struct RuntimeConfig {
   bool draft_vocab_size_explicit = false;
   bool enable_suffix_spec = true;       // Zero-VRAM CPU SuffixDecoding hybrid drafter (ArcticInference style)
   bool enable_suffix_spec_explicit = false;
-  uint32_t suffix_max_draft = 15;       // Max CPU suffix draft tokens (clamped 1..15; verify M <= 16)
+  bool enable_suffix_burst = true;      // High-order Tensor-Core Suffix Burst Verify (K=31/63, M=32/64)
+  bool enable_suffix_burst_explicit = false;
+  uint32_t suffix_max_draft = 63;       // Max CPU suffix draft tokens (clamped 1..63; M <= 16 graph, M <= 64 TC burst)
   bool suffix_max_draft_explicit = false;
   uint32_t prefill_chunk_size = 2048;
   uint32_t max_batch_size = 16;  // Concurrent continuous-batching slots (clamped 1..16)
