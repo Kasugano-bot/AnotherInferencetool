@@ -887,6 +887,104 @@ void run_golden_layer3_qsa(const PackLoader& pack, const std::string& golden_dir
              d_bf16_to_f32(d_ar[0], size_t(T) * 2048),
              st_to_f32(sr, "attn_out_16_bf16"), 0.999);
 
+  // 4a-kv. Real Qwen4 L3 QSA KV-cache quantization fidelity A/B (100% from quantized KV cache!)
+  {
+    struct KvEvalCase {
+      const char* label;
+      KvMode mode;
+      int k_packed;
+      int v_packed;
+      int sc_per_tok;
+      double min_cos;
+    };
+    const KvEvalCase cases[] = {
+        {"L3 QSA Real-KV Decode (fp8-vram)", KvMode::Fp8Vram, 256, 256, 1, 0.999},
+        {"L3 QSA Real-KV Decode (fp4-vram g16)", KvMode::Fp4Vram, 128, 128, 16, 0.990},
+        {"L3 QSA Real-KV Decode (fwht4-vram g256)", KvMode::Fwht4Vram, 128, 128, 1, 0.990},
+        {"L3 QSA Real-KV Decode (fwht4-vram g64)", KvMode::Fwht4Vram, 128, 128, 4, 0.990},
+        {"L3 QSA Real-KV Decode (fwht-k4v3-vram g256)", KvMode::FwhtK4V3Vram, 128, 96, 1, 0.980},
+    };
+    const auto golden_out = st_to_f32(sr, "attn_out_16_bf16");
+    for (const auto& kc : cases) {
+      DevMem d_kv_ar[2];
+      std::thread kv_th[2];
+      for (int g = 0; g < 2; ++g) {
+        kv_th[g] = std::thread([&, g]() {
+          CHECK_CUDA(cudaSetDevice(g));
+          CudaStream strm; CHECK_OK(strm.create(g));
+          void* cs = strm.native_handle();
+          DevMem ws(32ULL * 1024 * 1024, g);
+          std::string gf = g == 0 ? "gpu0.bin" : "gpu1.bin";
+          std::string wf = g == 0 ? "dense_w8_gpu0.bin" : "dense_w8_gpu1.bin";
+          auto hc = upload_hc(pack, gpu_s[g], gf, w8_s[g], wf, "layers.3.attn_hyper_connection", g);
+          auto qp = upload_quant_linear(pack, w8_s[g], wf, "layers.3.self_attn.q_proj", g);
+          auto kp = upload_quant_linear(pack, w8_s[g], wf, "layers.3.self_attn.k_proj", g);
+          auto vp = upload_quant_linear(pack, w8_s[g], wf, "layers.3.self_attn.v_proj", g);
+          auto op = upload_quant_linear(pack, w8_s[g], wf, "layers.3.self_attn.o_proj", g);
+          auto qn = upload_pack_tensor(pack, gpu_s[g], gf, "layers.3.self_attn.q_norm.weight", g);
+          auto kn = upload_pack_tensor(pack, gpu_s[g], gf, "layers.3.self_attn.k_norm.weight", g);
+
+          DevMem d_h(T * 8192 * 2, g), d_x(T * 2048 * 2, g), d_inj(T * 4 * 4, g), d_pos(3 * T * 4, g);
+          d_h.h2d(sr.tensor_data(*eh), T * 8192 * 2);
+          d_pos.h2d(pos_i32.data(), 3 * T * 4);
+          auto vh = TensorView::make_contiguous(d_h.ptr, {T, 8192}, DType::BF16, MemorySpace::Device, g);
+          auto vx = TensorView::make_contiguous(d_x.ptr, {T, 2048}, DType::BF16, MemorySpace::Device, g);
+          auto vinj = TensorView::make_contiguous(d_inj.ptr, {T, 4}, DType::FP32, MemorySpace::Device, g);
+          auto vpos = TensorView::make_contiguous(d_pos.ptr, {3, T}, DType::INT32, MemorySpace::Device, g);
+          CHECK_OK(kernels::ops::hc_pre_mix_bf16(vh, hc.desc, vx, vinj, 1e-6f, ws.ptr, ws.bytes, cs));
+
+          DevMem d_qg(T * 8 * 512 * 2, g), d_q(T * 8 * 256 * 2, g), d_gt(T * 8 * 256 * 2, g);
+          DevMem d_k(T * 1 * 256 * 2, g), d_v(T * 1 * 256 * 2, g), d_ao(T * 8 * 256 * 2, g);
+          d_kv_ar[g] = DevMem(T * 2048 * 2, g);
+          auto vqg = TensorView::make_contiguous(d_qg.ptr, {T, 8, 512}, DType::BF16, MemorySpace::Device, g);
+          auto vq = TensorView::make_contiguous(d_q.ptr, {T, 8, 256}, DType::BF16, MemorySpace::Device, g);
+          auto vgt = TensorView::make_contiguous(d_gt.ptr, {T, 8, 256}, DType::BF16, MemorySpace::Device, g);
+          auto vk = TensorView::make_contiguous(d_k.ptr, {T, 1, 256}, DType::BF16, MemorySpace::Device, g);
+          auto vv = TensorView::make_contiguous(d_v.ptr, {T, 1, 256}, DType::BF16, MemorySpace::Device, g);
+          CHECK_OK(kernels::ops::quant_linear_bf16(vx, qp.desc, vqg, false, ws.ptr, ws.bytes, cs));
+          CHECK_OK(kernels::ops::qsa_split_q_gate_bf16(vqg, vq, vgt, cs));
+          CHECK_OK(kernels::ops::quant_linear_bf16(vx, kp.desc, vk, false, ws.ptr, ws.bytes, cs));
+          CHECK_OK(kernels::ops::quant_linear_bf16(vx, vp.desc, vv, false, ws.ptr, ws.bytes, cs));
+          CHECK_OK(kernels::ops::rmsnorm_bf16(vq, qn.view, vq, 1e-6f, true, 0, cs));
+          CHECK_OK(kernels::ops::rmsnorm_bf16(vk, kn.view, vk, 1e-6f, true, 0, cs));
+          std::array<int32_t, 3> msec = {11, 11, 10};
+          CHECK_OK(kernels::ops::apply_mrope_bf16(vq, vk, vpos, 1e7, 0.25f, true, msec, cs));
+
+          DevMem dk_pool(16 * 4 * kc.k_packed, g), dv_pool(16 * 4 * kc.v_packed, g);
+          DevMem dk_sc(16 * 4 * kc.sc_per_tok * 2, g), dv_sc(16 * 4 * kc.sc_per_tok * 2, g);
+          std::vector<int32_t> bt(16);
+          for (int i = 0; i < 16; ++i) bt[i] = i;
+          DevMem dbt(16 * 4, g); dbt.h2d(bt.data(), 64);
+
+          kernels::qsa::QsaLayerCacheView cache;
+          cache.kv_mode = kc.mode;
+          cache.seq_len = T; cache.max_blocks = 16; cache.block_size = 4; cache.top_k_blocks = 512;
+          cache.num_kv_heads_local = 1; cache.head_dim = 256;
+          cache.k_pool = TensorView::make_contiguous(dk_pool.ptr, {16, 1, 4, kc.k_packed}, DType::UINT8, MemorySpace::Device, g);
+          cache.v_pool = TensorView::make_contiguous(dv_pool.ptr, {16, 1, 4, kc.v_packed}, DType::UINT8, MemorySpace::Device, g);
+          cache.k_scales = TensorView::make_contiguous(dk_sc.ptr, {16, 1, 4, kc.sc_per_tok}, DType::FP16, MemorySpace::Device, g);
+          cache.v_scales = TensorView::make_contiguous(dv_sc.ptr, {16, 1, 4, kc.sc_per_tok}, DType::FP16, MemorySpace::Device, g);
+          cache.block_table = TensorView::make_contiguous(dbt.ptr, {16}, DType::INT32, MemorySpace::Device, g);
+
+          TensorView empty;
+          CHECK_OK(kernels::qsa::qsa_kv_append(vk, vv, empty, cache, 0, cs));
+
+          auto vao = TensorView::make_contiguous(d_ao.ptr, {T, 8, 256}, DType::BF16, MemorySpace::Device, g);
+          auto vao2d = TensorView::make_contiguous(d_ao.ptr, {T, 2048}, DType::BF16, MemorySpace::Device, g);
+          auto vpart = TensorView::make_contiguous(d_kv_ar[g].ptr, {T, 2048}, DType::BF16, MemorySpace::Device, g);
+          // Read 100% from quantized KV cache across all T=16 causal queries via qsa_sparse_decode_attn!
+          CHECK_OK(kernels::qsa::qsa_sparse_decode_attn(
+              vq, vgt, cache, empty, vao, 1.0f / std::sqrt(256.0f), ws.ptr, ws.bytes, cs));
+          CHECK_OK(kernels::ops::quant_linear_bf16(vao2d, op.desc, vpart, false, ws.ptr, ws.bytes, cs));
+          CHECK_OK(comm.all_reduce_sum_bf16(g, d_kv_ar[g].ptr, size_t(T) * 2048, cs));
+          CHECK_OK(strm.synchronize());
+        });
+      }
+      kv_th[0].join(); kv_th[1].join();
+      assert_cos(kc.label, d_bf16_to_f32(d_kv_ar[0], size_t(T) * 2048), golden_out, kc.min_cos);
+    }
+  }
+
   // Verify 4-token compressed Indexer K (FP8 dequant vs golden BF16 [1, 4, 128])
   std::vector<uint8_t> h_fp8(4 * 128);
   std::vector<uint16_t> h_sc(4);

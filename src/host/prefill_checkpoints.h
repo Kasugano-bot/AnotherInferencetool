@@ -68,8 +68,11 @@ class PrefillCheckpoints {
     // Keep old, possibly unaligned NVMe entries out of this namespace.
     // Bits 5..23 hold the tile size (at most 262143 for a split 256K
     // prompt). Bit 24 is reserved for requests with MTP disabled.
-    return 0x60000000U | ((static_cast<uint32_t>(tile_) & 0x7ffffU) << 5) |
-           (profile << 4) | (kv << 2) | engram;
+    // Bits 25..28 carry high kv_mode bits (kv >= 4) without changing
+    // legacy keys for kv in {0..3}.
+    return 0x60000000U | (((kv >> 2) & 0xfU) << 25) |
+           ((static_cast<uint32_t>(tile_) & 0x7ffffU) << 5) |
+           (profile << 4) | ((kv & 3U) << 2) | engram;
   }
 
   void align(std::vector<int32_t>& targets, int32_t restored) const {

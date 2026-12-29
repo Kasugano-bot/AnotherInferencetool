@@ -24,10 +24,12 @@ enum class EngramMode : uint8_t {
 };
 
 enum class KvMode : uint8_t {
-  Fp4Vram = 0,     // Full 256K QAT FP4-E2M1 resident in VRAM (~0.70 GiB/GPU)
-  Fp8Tiered = 1,   // 0.45 GiB/GPU Hot KV pool + full 256K FP8 cold archive in Pinned RAM
-  Fp8Vram = 2,     // Full 256K FP8-E4M3 resident in VRAM (~1.25 GiB/GPU)
-  Bf16Tiered = 3,  // 0.45 GiB/GPU Hot KV pool + full 256K lossless BF16 archive in Pinned RAM
+  Fp4Vram = 0,       // Full 256K QAT FP4-E2M1 resident in VRAM (~880 MiB/GPU)
+  Fp8Tiered = 1,     // 512 MiB/GPU Hot KV pool + full 256K FP8 cold archive in Pinned RAM
+  Fp8Vram = 2,       // Full 256K FP8-E4M3 resident in VRAM (~1496 MiB/GPU)
+  Bf16Tiered = 3,    // 512 MiB/GPU Hot KV pool + full 256K lossless BF16 archive in Pinned RAM
+  Fwht4Vram = 4,     // Full 256K FWHT-256 Rotated 4-bit Lloyd-Max KV in VRAM (~715 MiB/GPU)
+  FwhtK4V3Vram = 5,  // Full 256K FWHT-256 Rotated K=4-bit / V=3-bit Lloyd-Max KV in VRAM (~627 MiB/GPU)
 };
 
 enum class LayerType : uint8_t {

@@ -3,6 +3,7 @@
 #include "ait/pack_format.h"
 #include "ait/tensor.h"
 #include "fp8_encode.cuh"
+#include "qsa_fwht.cuh"
 #include "../runtime/frspec_vocab.h"
 
 #include <cuda_bf16.h>
@@ -1286,11 +1287,187 @@ void test_gated_deltanet() {
   }
 }
 
+__global__ void test_fwht256_invariants_kernel(
+    const float* __restrict__ in_vecs,     // [N, 256]
+    float* __restrict__ rot_warp,          // [N, 256] R x via warp_8f
+    float* __restrict__ rt_r_warp,         // [N, 256] R^T (R x) via warp_8f
+    float* __restrict__ rot_strided,       // [N, 256] R x via warp_strided32_8f
+    float* __restrict__ rt_r_strided,      // [N, 256] R^T (R x) via warp_strided32_8f
+    float* __restrict__ rot_blk,           // [N, 256] R x via block256
+    float* __restrict__ rt_r_blk,          // [N, 256] R^T (R x) via block256
+    uint16_t* __restrict__ lm4_deq_bits,   // [16] exact FP16 bits from prmt.b32
+    uint16_t* __restrict__ lm3_deq_bits,   // [64*2] exact FP16 bits from single-prmt.b32
+    int32_t N) {
+  const int32_t row = blockIdx.x;
+  if (row >= N) return;
+  const int32_t tid = threadIdx.x;  // 0..255
+  const int32_t lane = tid & 31;
+
+  // 1. Warp-8f (warp 0)
+  if (tid < 32) {
+    float f[8];
+    for (int j = 0; j < 8; ++j) f[j] = in_vecs[row * 256 + lane * 8 + j];
+    kernels::qsa::fwht256_forward_warp_8f(f, lane);
+    for (int j = 0; j < 8; ++j) rot_warp[row * 256 + lane * 8 + j] = f[j];
+    kernels::qsa::fwht256_inverse_warp_8f(f, lane);
+    for (int j = 0; j < 8; ++j) rt_r_warp[row * 256 + lane * 8 + j] = f[j];
+  }
+
+  // 2. Warp-strided32 (warp 1)
+  if (tid >= 32 && tid < 64) {
+    float f[8];
+    for (int r = 0; r < 8; ++r) f[r] = in_vecs[row * 256 + lane + r * 32];
+    kernels::qsa::fwht256_forward_warp_strided32_8f(f, lane);
+    for (int r = 0; r < 8; ++r) rot_strided[row * 256 + lane + r * 32] = f[r];
+    kernels::qsa::fwht256_inverse_warp_strided32_8f(f, lane);
+    for (int r = 0; r < 8; ++r) rt_r_strided[row * 256 + lane + r * 32] = f[r];
+  }
+
+  // 3. Block-256 (all 256 threads)
+  __shared__ float s_blk[8][36];
+  __shared__ float2 s_blk2[8][34];
+  const float x0 = in_vecs[row * 256 + tid];
+  const float sg = kernels::qsa::fwht256_sign_f32(tid);
+  const float2 r2 = kernels::qsa::fwht256_butterfly_block256_f2(make_float2(x0 * sg, x0 * sg), tid, s_blk2);
+  const float rx = r2.x * 0.0625f;
+  rot_blk[row * 256 + tid] = rx;
+  const float inv = kernels::qsa::fwht256_butterfly_block256(rx, tid, s_blk) * (0.0625f * sg);
+  rt_r_blk[row * 256 + tid] = inv;
+
+  // 4. Exact prmt.b32 bit check on row 0, warp 0
+  if (row == 0 && tid < 32) {
+    __shared__ __align__(16) __half s_lm4[256];
+    __shared__ __align__(16) __half s_lm3[256];
+    const __half one = __float2half(1.0f);
+    // Pack 16 codes across lanes 0..1 (8 nibbles/lane)
+    uint32_t p4 = 0u;
+    for (int j = 0; j < 8; ++j) {
+      const uint32_t code = static_cast<uint32_t>((lane * 8 + j) & 15);
+      p4 |= (code << (4 * j));
+    }
+    kernels::qsa::qsa_dequant_lm4_u32_to_f16_swizzled(p4, one, lane, 0, s_lm4);
+    if (lane < 2) {
+      for (int j = 0; j < 8; ++j) {
+        lm4_deq_bits[lane * 8 + j] = __half_as_ushort(s_lm4[lane * 8 + j]);
+      }
+    }
+    // Test all 64 (c0, c1) pairs for 3-bit across lanes 0..15 (4 pairs = 8 elems per lane)
+    uint32_t mag16 = 0u, sgn8 = 0u;
+    for (int p = 0; p < 4; ++p) {
+      const uint32_t pair_id = static_cast<uint32_t>((lane * 4 + p) & 63);
+      const uint32_t c0 = pair_id & 7u;
+      const uint32_t c1 = (pair_id >> 3) & 7u;
+      mag16 |= ((c0 & 3u) << (4 * p)) | ((c1 & 3u) << (4 * p + 2));
+      sgn8 |= (((c0 >> 2) & 1u) << (2 * p)) | (((c1 >> 2) & 1u) << (2 * p + 1));
+    }
+    kernels::qsa::qsa_dequant_lm3_to_f16_swizzled(mag16, sgn8, one, lane, 0, s_lm3);
+    if (lane < 16) {
+      for (int j = 0; j < 8; ++j) {
+        lm3_deq_bits[lane * 8 + j] = __half_as_ushort(s_lm3[lane * 8 + j]);
+      }
+    }
+  }
+}
+
+void test_qsa_fwht_math() {
+  std::printf("\n=== TEST 5-FWHT: FWHT-256 Orthogonality, Invariants & prmt.b32 Codecs ===\n");
+  CHECK_CUDA(cudaSetDevice(0));
+  CudaStream strm; CHECK_OK(strm.create(0));
+  void* cs = strm.native_handle();
+
+  const int32_t N = 16;
+  auto h_in = rand_vec(N * 256, 5170, 1.5f);
+  // Inject heavy channel outliers on channels 3, 17, 68, 201 to stress FWHT outlier smoothing
+  for (int i = 0; i < N; ++i) {
+    h_in[i * 256 + 3] *= 15.0f;
+    h_in[i * 256 + 17] *= 20.0f;
+    h_in[i * 256 + 68] *= 25.0f;
+    h_in[i * 256 + 201] *= 18.0f;
+  }
+
+  DevBuf<float> d_in(N * 256), d_rw(N * 256), d_iw(N * 256);
+  DevBuf<float> d_rs(N * 256), d_is(N * 256), d_rb(N * 256), d_ib(N * 256);
+  DevBuf<uint16_t> d_lm4(16), d_lm3(128);
+  d_in.copy_from(h_in);
+
+  test_fwht256_invariants_kernel<<<N, 256, 0, static_cast<cudaStream_t>(cs)>>>(
+      d_in.ptr, d_rw.ptr, d_iw.ptr, d_rs.ptr, d_is.ptr, d_rb.ptr, d_ib.ptr,
+      d_lm4.ptr, d_lm3.ptr, N);
+  CHECK_CUDA(cudaGetLastError());
+  CHECK_OK(strm.synchronize());
+
+  auto h_rw = d_rw.copy_to(), h_iw = d_iw.copy_to();
+  auto h_rs = d_rs.copy_to(), h_is = d_is.copy_to();
+  auto h_rb = d_rb.copy_to(), h_ib = d_ib.copy_to();
+
+  // 1. Verify R^T(R x) == x AND warp_8f == warp_strided32 == block256!
+  float max_inv_err = 0.0f, max_impl_diff = 0.0f;
+  for (int i = 0; i < N * 256; ++i) {
+    max_inv_err = std::max(max_inv_err, std::abs(h_iw[i] - h_in[i]));
+    max_inv_err = std::max(max_inv_err, std::abs(h_is[i] - h_in[i]));
+    max_inv_err = std::max(max_inv_err, std::abs(h_ib[i] - h_in[i]));
+    max_impl_diff = std::max(max_impl_diff, std::abs(h_rw[i] - h_rs[i]));
+    max_impl_diff = std::max(max_impl_diff, std::abs(h_rw[i] - h_rb[i]));
+  }
+  if (max_inv_err > 1e-4f || max_impl_diff > 1e-4f) {
+    std::fprintf(stderr, "FAIL: FWHT-256 orthogonality/equivalence err=%.6e diff=%.6e\n",
+                 max_inv_err, max_impl_diff);
+    std::exit(1);
+  }
+  std::printf("  [PARITY] %-44s max|R^T R x - x|=%.2e max_impl_diff=%.2e PASS\n",
+              "FWHT-256 Orthogonality (warp8/strided32/blk)", max_inv_err, max_impl_diff);
+
+  // 2. Verify (Rq)^T(Rk) == q^T k and R^T(sum_j p_j R v_j) == sum_j p_j v_j!
+  double max_dot_err = 0.0;
+  for (int i = 0; i < N; ++i) {
+    for (int j = 0; j < N; ++j) {
+      double d_orig = 0.0, d_rot = 0.0;
+      for (int d = 0; d < 256; ++d) {
+        d_orig += double(h_in[i * 256 + d]) * h_in[j * 256 + d];
+        d_rot += double(h_rw[i * 256 + d]) * h_rw[j * 256 + d];
+      }
+      max_dot_err = std::max(max_dot_err, std::abs(d_orig - d_rot) / (std::abs(d_orig) + 1.0));
+    }
+  }
+  if (max_dot_err > 1e-5) {
+    std::fprintf(stderr, "FAIL: FWHT-256 inner-product invariance rel_err=%.6e\n", max_dot_err);
+    std::exit(1);
+  }
+  std::printf("  [PARITY] %-44s max_rel_err=%.2e PASS\n",
+              "FWHT-256 Inner-Product Invariance (Rq)^T(Rk)", max_dot_err);
+
+  // 3. Verify prmt.b32 4-bit (16/16) & 3-bit (64/64) exact FP16 bit-parity on GPU!
+  static constexpr uint16_t kExpLm4[8] = {0x301c, 0x3636, 0x3941, 0x3b8a, 0x3d07, 0x3e79, 0x4023, 0x4177};
+  static constexpr uint16_t kExpLm3[4] = {0x33d8, 0x3a0c, 0x3d60, 0x404e};
+  auto h_lm4 = d_lm4.copy_to();
+  auto h_lm3 = d_lm3.copy_to();
+  for (int c = 0; c < 16; ++c) {
+    uint16_t exp = kExpLm4[c & 7] | ((c & 8) ? 0x8000u : 0u);
+    if (h_lm4[c] != exp) {
+      std::fprintf(stderr, "FAIL: LM4 prmt bit mismatch code=%d got=0x%04x exp=0x%04x\n",
+                   c, h_lm4[c], exp);
+      std::exit(1);
+    }
+  }
+  for (int pid = 0; pid < 64; ++pid) {
+    int c0 = pid & 7, c1 = (pid >> 3) & 7;
+    uint16_t e0 = kExpLm3[c0 & 3] | ((c0 & 4) ? 0x8000u : 0u);
+    uint16_t e1 = kExpLm3[c1 & 3] | ((c1 & 4) ? 0x8000u : 0u);
+    if (h_lm3[pid * 2] != e0 || h_lm3[pid * 2 + 1] != e1) {
+      std::fprintf(stderr, "FAIL: LM3 prmt bit mismatch pair=(%d,%d)\n", c0, c1);
+      std::exit(1);
+    }
+  }
+  std::printf("  [PARITY] %-44s 4-bit(16/16) & 3-bit(64/64) exact PASS\n",
+              "Gaussian Lloyd-Max prmt.b32 FP16 Codecs");
+}
+
 // ===========================================================================
 // TEST 5: QSA Sparse Attention + FP8 Indexer (2600-tok pruning & 256K Bench)
 // ===========================================================================
 void test_qsa_sparse_attn() {
-  std::printf("\n=== TEST 5: QSA Sparse Attention + FP8 Indexer (FP4/FP8/BF16 + 256K Bench) ===\n");
+  test_qsa_fwht_math();
+  std::printf("\n=== TEST 5: QSA Sparse Attention + FP8 Indexer (FP4/FP8/BF16/FWHT + 256K Bench) ===\n");
   CHECK_CUDA(cudaSetDevice(0));
   CudaStream strm; CHECK_OK(strm.create(0));
   void* cs = strm.native_handle();
@@ -1328,10 +1505,16 @@ void test_qsa_sparse_attn() {
     }
   }
 
-  for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram}) {
-    const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+  for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram,
+                      KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
+    const int k_packed = (mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram || mode == KvMode::FwhtK4V3Vram)
+                             ? (D / 2)
+                             : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+    const int v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
     const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
-    DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * d_packed), vp(max_blk * Hkv * blk_sz * d_packed);
+    const double cos_min = (mode == KvMode::FwhtK4V3Vram) ? 0.978
+                           : ((mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram) ? 0.99 : 0.9995);
+    DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * k_packed), vp(max_blk * Hkv * blk_sz * v_packed);
     DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz * sc_per_tok), vs(max_blk * Hkv * blk_sz * sc_per_tok);
     std::vector<int32_t> bt(max_blk);
     std::iota(bt.begin(), bt.end(), 0);
@@ -1345,8 +1528,8 @@ void test_qsa_sparse_attn() {
     cache.top_k_blocks = 512;
     cache.num_kv_heads_local = Hkv;
     cache.head_dim = D;
-    cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
-    cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+    cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, k_packed}, DType::UINT8);
+    cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, v_packed}, DType::UINT8);
     cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
     cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
     cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
@@ -1402,7 +1585,7 @@ void test_qsa_sparse_attn() {
     char label[64];
     std::snprintf(label, sizeof(label), "QSA Sparse Decode+Gate (%s, tail=3)", kv_mode_name(mode));
     auto h_m1 = dout.copy_to();
-    assert_cos(label, from_bf16_vec(h_m1), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+    assert_cos(label, from_bf16_vec(h_m1), ref_last, cos_min);
 
     // Verify Split-KV MTP K=4 (num_q=5) bit-exactness with num_q=1, plus num_q=8 determinism & parity!
     for (int32_t nq : {5, 8}) {
@@ -1440,7 +1623,7 @@ void test_qsa_sparse_attn() {
       }
       char nlabel[96];
       std::snprintf(nlabel, sizeof(nlabel), "QSA Split-KV num_q=%d (%s, tail=3)", nq, kv_mode_name(mode));
-      assert_cos(nlabel, from_bf16_vec(last_row), ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+      assert_cos(nlabel, from_bf16_vec(last_row), ref_last, cos_min);
     }
   }
 
@@ -1511,12 +1694,13 @@ void test_qsa_sparse_attn() {
     std::printf("  [BENCH]  QSA 256K FP8 Indexer Top-512 (65,536 blks): %.2f us\n",
                 CudaEvent::elapsed_ms(ev0, ev1) * 1000.0 / 200.0);
 
-    // Benchmark QSA Sparse Decode (Top-512 blocks = 2048 tokens) for FP4-VRAM & FP8-VRAM!
-    for (KvMode mode : {KvMode::Fp4Vram, KvMode::Fp8Vram}) {
+    // Benchmark QSA Sparse Decode (Top-512 blocks = 2048 tokens) for FP4, FP8, FWHT4 & FWHT-K4V3!
+    for (KvMode mode : {KvMode::Fp4Vram, KvMode::Fp8Vram, KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
       const int n_slots = 512;
-      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : D;
+      const int k_packed = (mode == KvMode::Fp8Vram) ? D : (D / 2);
+      const int v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
       const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
-      DevBuf<uint8_t> kp(n_slots * Hkv * blk_sz * d_packed), vp(n_slots * Hkv * blk_sz * d_packed);
+      DevBuf<uint8_t> kp(n_slots * Hkv * blk_sz * k_packed), vp(n_slots * Hkv * blk_sz * v_packed);
       DevBuf<uint16_t> ks(n_slots * Hkv * blk_sz * sc_per_tok), vs(n_slots * Hkv * blk_sz * sc_per_tok);
       kp.copy_from_zero(); vp.copy_from_zero(); ks.copy_from_zero(); vs.copy_from_zero();
       std::vector<int32_t> bt_s(n_slots); std::iota(bt_s.begin(), bt_s.end(), 0);
@@ -1525,8 +1709,8 @@ void test_qsa_sparse_attn() {
       kernels::qsa::QsaLayerCacheView c_b;
       c_b.kv_mode = mode; c_b.seq_len = n_slots * blk_sz; c_b.max_blocks = n_slots;
       c_b.block_size = blk_sz; c_b.top_k_blocks = 512; c_b.num_kv_heads_local = Hkv; c_b.head_dim = D;
-      c_b.k_pool = TensorView::make_contiguous(kp.ptr, {n_slots, Hkv, blk_sz, d_packed}, DType::UINT8);
-      c_b.v_pool = TensorView::make_contiguous(vp.ptr, {n_slots, Hkv, blk_sz, d_packed}, DType::UINT8);
+      c_b.k_pool = TensorView::make_contiguous(kp.ptr, {n_slots, Hkv, blk_sz, k_packed}, DType::UINT8);
+      c_b.v_pool = TensorView::make_contiguous(vp.ptr, {n_slots, Hkv, blk_sz, v_packed}, DType::UINT8);
       c_b.k_scales = TensorView::make_contiguous(ks.ptr, {n_slots, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       c_b.v_scales = TensorView::make_contiguous(vs.ptr, {n_slots, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       c_b.block_table = TensorView::make_contiguous(dbt_s.ptr, {n_slots}, DType::INT32);
@@ -2798,7 +2982,7 @@ void test_continuous_batching_b1_b4() {
   // 8d. QSA + Indexer Shared Physical Pool B=4 Isolation Parity (FP4 & FP8 & Tiered!)
   //     4 simultaneous seq_lens: {7, 19, 515, 2605} with randomized non-contiguous physical blocks!
   // -------------------------------------------------------------------------
-  for (KvMode mode : {KvMode::Fp4Vram, KvMode::Fp8Vram}) {
+  for (KvMode mode : {KvMode::Fp4Vram, KvMode::Fp8Vram, KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
     const int32_t max_slots = 4, Hq = 8, Hkv = 1, D = 256, blk_sz = 4, K_sel = 512;
     const int32_t max_blks_per_slot = 700;  // Non-multiple-of-4-checked via 701!
     const int32_t max_blks_stride = 701;    // Deliberately % 4 == 1 to test 4-float-aligned score_stride!
@@ -2806,7 +2990,8 @@ void test_continuous_batching_b1_b4() {
     const std::array<int32_t, 4> init_lens = {7, 19, 515, 2605};
     const int32_t decode_steps = 5;
     const float qsa_scale = 1.0f / std::sqrt(float(D));
-    const int32_t d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : D;
+    const int32_t k_packed = (mode == KvMode::Fp8Vram) ? D : (D / 2);
+    const int32_t v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
     const int32_t sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
 
     // Generate randomized disjoint non-contiguous physical block tables across all 4 slots!
@@ -2826,8 +3011,8 @@ void test_continuous_batching_b1_b4() {
     DevBuf<int32_t> d_all_bt(h_all_bt.size()); d_all_bt.copy_from(h_all_bt);
 
     // Shared 1-pool GPU memory for the batched 4-slot run
-    DevBuf<uint8_t> sh_kp(size_t(phys_pool_blks) * Hkv * blk_sz * d_packed);
-    DevBuf<uint8_t> sh_vp(size_t(phys_pool_blks) * Hkv * blk_sz * d_packed);
+    DevBuf<uint8_t> sh_kp(size_t(phys_pool_blks) * Hkv * blk_sz * k_packed);
+    DevBuf<uint8_t> sh_vp(size_t(phys_pool_blks) * Hkv * blk_sz * v_packed);
     DevBuf<uint16_t> sh_ks(size_t(phys_pool_blks) * Hkv * blk_sz * sc_per_tok);
     DevBuf<uint16_t> sh_vs(size_t(phys_pool_blks) * Hkv * blk_sz * sc_per_tok);
     DevBuf<uint8_t> sh_ik_fp8(size_t(phys_pool_blks) * 128);
@@ -2849,8 +3034,8 @@ void test_continuous_batching_b1_b4() {
     shared_cache.top_k_blocks = K_sel;
     shared_cache.num_kv_heads_local = Hkv;
     shared_cache.head_dim = D;
-    shared_cache.k_pool = TensorView::make_contiguous(sh_kp.ptr, {phys_pool_blks, Hkv, blk_sz, d_packed}, DType::UINT8);
-    shared_cache.v_pool = TensorView::make_contiguous(sh_vp.ptr, {phys_pool_blks, Hkv, blk_sz, d_packed}, DType::UINT8);
+    shared_cache.k_pool = TensorView::make_contiguous(sh_kp.ptr, {phys_pool_blks, Hkv, blk_sz, k_packed}, DType::UINT8);
+    shared_cache.v_pool = TensorView::make_contiguous(sh_vp.ptr, {phys_pool_blks, Hkv, blk_sz, v_packed}, DType::UINT8);
     shared_cache.k_scales = TensorView::make_contiguous(sh_ks.ptr, {phys_pool_blks, Hkv, blk_sz, sc_per_tok}, DType::FP16);
     shared_cache.v_scales = TensorView::make_contiguous(sh_vs.ptr, {phys_pool_blks, Hkv, blk_sz, sc_per_tok}, DType::FP16);
     shared_cache.indexer_k_fp8 = TensorView::make_contiguous(sh_ik_fp8.ptr, {phys_pool_blks, 1, 128}, DType::FP8_E4M3);
@@ -2862,16 +3047,16 @@ void test_continuous_batching_b1_b4() {
       DevBuf<uint16_t> ks, vs, ik_sc, tail;
       DevBuf<int32_t> tpos;
       kernels::qsa::QsaLayerCacheView cache;
-      RefSlot(int32_t nb, KvMode m, int32_t dp, int32_t sp)
-          : kp(size_t(nb) * 4 * dp), vp(size_t(nb) * 4 * dp), ik_fp8(size_t(nb) * 128),
+      RefSlot(int32_t nb, KvMode m, int32_t kdp, int32_t vdp, int32_t sp)
+          : kp(size_t(nb) * 4 * kdp), vp(size_t(nb) * 4 * vdp), ik_fp8(size_t(nb) * 128),
             ks(size_t(nb) * 4 * sp), vs(size_t(nb) * 4 * sp), ik_sc(nb), tail(4 * 128), tpos(3) {
         kp.copy_from_zero(); vp.copy_from_zero(); ik_fp8.copy_from_zero();
         ks.copy_from_zero(); vs.copy_from_zero(); ik_sc.copy_from_zero();
         tail.copy_from_zero(); tpos.copy_from_zero();
         cache.kv_mode = m; cache.max_blocks = nb; cache.block_size = 4; cache.top_k_blocks = 512;
         cache.num_kv_heads_local = 1; cache.head_dim = 256;
-        cache.k_pool = TensorView::make_contiguous(kp.ptr, {nb, 1, 4, dp}, DType::UINT8);
-        cache.v_pool = TensorView::make_contiguous(vp.ptr, {nb, 1, 4, dp}, DType::UINT8);
+        cache.k_pool = TensorView::make_contiguous(kp.ptr, {nb, 1, 4, kdp}, DType::UINT8);
+        cache.v_pool = TensorView::make_contiguous(vp.ptr, {nb, 1, 4, vdp}, DType::UINT8);
         cache.k_scales = TensorView::make_contiguous(ks.ptr, {nb, 1, 4, sp}, DType::FP16);
         cache.v_scales = TensorView::make_contiguous(vs.ptr, {nb, 1, 4, sp}, DType::FP16);
         cache.indexer_k_fp8 = TensorView::make_contiguous(ik_fp8.ptr, {nb, 1, 128}, DType::FP8_E4M3);
@@ -2882,7 +3067,7 @@ void test_continuous_batching_b1_b4() {
     };
     std::vector<std::unique_ptr<RefSlot>> refs;
     for (int s = 0; s < max_slots; ++s) {
-      refs.push_back(std::make_unique<RefSlot>(max_blks_per_slot, mode, d_packed, sc_per_tok));
+      refs.push_back(std::make_unique<RefSlot>(max_blks_per_slot, mode, k_packed, v_packed, sc_per_tok));
     }
 
     // Step 1: Prefill all 4 slots into BOTH the shared paged pool (using cache.indexer_block_table!)
@@ -6326,6 +6511,10 @@ int main(int argc, char** argv) {
   }
   if (argc == 2 && std::strcmp(argv[1], "--deltanet-only") == 0) {
     test_gated_deltanet();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--fwht-only") == 0) {
+    test_qsa_fwht_math();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--qsa-only") == 0) {

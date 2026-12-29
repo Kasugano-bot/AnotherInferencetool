@@ -1007,7 +1007,8 @@ void test_prefill_checkpoints() {
   ait::RuntimeConfig cfg;
   for (auto p : {ait::Profile::Fidelity, ait::Profile::Speed}) {
     for (auto k : {ait::KvMode::Fp8Tiered, ait::KvMode::Fp4Vram,
-                   ait::KvMode::Fp8Vram, ait::KvMode::Bf16Tiered}) {
+                   ait::KvMode::Fp8Vram, ait::KvMode::Bf16Tiered,
+                   ait::KvMode::Fwht4Vram, ait::KvMode::FwhtK4V3Vram}) {
       for (auto e : {ait::EngramMode::RamFp8, ait::EngramMode::NvmeBf16, ait::EngramMode::Disabled}) {
         cfg.profile = p;
         cfg.kv_mode = k;

@@ -392,6 +392,8 @@ struct KvTierState {
                          static_cast<size_t>(model_cfg.qsa_head_dim);
     switch (rt_cfg.kv_mode) {
       case KvMode::Fp4Vram:
+      case KvMode::Fwht4Vram:
+      case KvMode::FwhtK4V3Vram:
         return (elems + 1) / 2;  // 512 B/block
       case KvMode::Fp8Vram:
       case KvMode::Fp8Tiered:
@@ -412,6 +414,8 @@ struct KvTierState {
         break;
       case KvMode::Fp8Vram:
       case KvMode::Fp8Tiered:
+      case KvMode::Fwht4Vram:
+      case KvMode::FwhtK4V3Vram:
         scales_per_tok = 1;
         break;
       case KvMode::Bf16Tiered:

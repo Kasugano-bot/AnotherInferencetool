@@ -83,7 +83,7 @@ struct HostTelemetry {
 struct EngineTelemetry {
   std::string model_id = "Qwen/Qwen4-35B-A3B";
   std::string profile = "speed";        // "speed" | "fidelity"
-  std::string kv_mode = "fp4-vram";     // "fp4-vram" | "fp8-tiered" | "fp8-vram" | "bf16-tiered"
+  std::string kv_mode = "fp4-vram";     // "fp4-vram" | "fp8-tiered" | "fp8-vram" | "bf16-tiered" | "fwht4-vram" | "fwht-k4v3-vram"
   std::string engram_mode = "ram-fp8";  // "ram-fp8" | "nvme-bf16" | "disabled"
   uint32_t mtp_steps = 3;
   uint32_t max_context = 262144;
