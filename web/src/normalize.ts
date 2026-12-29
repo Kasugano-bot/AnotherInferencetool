@@ -1,14 +1,52 @@
 import type {
+  EngineOptimizations,
   EngramMode,
   GpuVramBreakdown,
   KvMode,
   NormalizedGpu,
   NormalizedTelemetry,
   PrecisionProfile,
+  RawEngineOptimizations,
   RawGpuTelemetry,
   RawTelemetrySnapshot,
   ThermalTier,
 } from './types';
+
+const VALID_KV_MODES: ReadonlySet<string> = new Set([
+  'fp4-vram',
+  'fp8-tiered',
+  'fp8-vram',
+  'bf16-tiered',
+  'fwht4-vram',
+  'fwht-k4v3-vram',
+]);
+
+export function normalizeOptimizations(raw?: RawEngineOptimizations | null): EngineOptimizations {
+  const o = raw ?? {};
+  const draftVocabRaw =
+    typeof o.draft_vocab_size === 'number' && Number.isFinite(o.draft_vocab_size)
+      ? Math.max(0, Math.round(o.draft_vocab_size))
+      : null;
+  const frspecAvailable =
+    typeof o.frspec_available === 'boolean'
+      ? o.frspec_available
+      : draftVocabRaw !== null
+        ? draftVocabRaw > 0
+        : true;
+  const frspecEnabled =
+    frspecAvailable && (typeof o.frspec_enabled === 'boolean' ? o.frspec_enabled : true);
+  const draftVocabSize =
+    draftVocabRaw !== null ? draftVocabRaw : frspecAvailable ? 131072 : 0;
+  return {
+    frspecAvailable,
+    frspecEnabled,
+    draftVocabSize,
+    suffixSpec: typeof o.suffix_spec === 'boolean' ? o.suffix_spec : true,
+    suffixBurst: typeof o.suffix_burst === 'boolean' ? o.suffix_burst : true,
+    int8Prefill: typeof o.int8_prefill === 'boolean' ? o.int8_prefill : true,
+    deltanetFastScan: typeof o.deltanet_fast_scan === 'boolean' ? o.deltanet_fast_scan : true,
+  };
+}
 
 function num(v: unknown, fallback = 0): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
@@ -192,7 +230,12 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
   const tiers = raw.tiers ?? {};
 
   const profile: PrecisionProfile = eng.profile === 'fidelity' ? 'fidelity' : 'speed';
-  const kvMode = (eng.kv_mode as KvMode) || (profile === 'fidelity' ? 'fp8-tiered' : 'fp4-vram');
+  const kvMode: KvMode =
+    typeof eng.kv_mode === 'string' && VALID_KV_MODES.has(eng.kv_mode)
+      ? (eng.kv_mode as KvMode)
+      : profile === 'fidelity'
+        ? 'fp8-tiered'
+        : 'fp4-vram';
   const engramMode = (eng.engram_mode as EngramMode) || 'ram-fp8';
 
   const rawGpus = Array.isArray(raw.gpus) && raw.gpus.length > 0 ? raw.gpus : [{ id: 0 }, { id: 1 }];
@@ -267,7 +310,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
     Math.min(maxBatchSize, Math.round(num(eng.active_batch_size, num(eng.active_requests, 0))))
   );
 
-  const mtpSteps = Math.max(0, Math.round(num(eng.mtp_steps, 4)));
+  const mtpSteps = Math.max(0, Math.round(num(eng.mtp_steps, 3)));
   const decodeTps = num(inf.decode_tps);
   const rawTpsNoMtp = num(inf.raw_tps_no_mtp);
   const aggregateDecodeTps =
@@ -342,6 +385,7 @@ export function normalizeTelemetry(raw: RawTelemetrySnapshot): NormalizedTelemet
       uptimeSec: num(eng.uptime_sec),
       activeRequests: Math.max(0, Math.round(num(eng.active_requests))),
       queuedRequests: Math.max(0, Math.round(num(eng.queued_requests))),
+      optimizations: normalizeOptimizations(eng.optimizations),
     },
     gpus,
     host: {

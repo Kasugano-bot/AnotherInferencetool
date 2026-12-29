@@ -9,6 +9,8 @@ import type {
   GenerationSettings,
   MediaAttachment,
   NormalizedTelemetry,
+  OptimizationUpdateRequest,
+  OptimizationUpdateResponse,
   ProfileSwitchRequest,
   ProfileSwitchResponse,
   RawTelemetrySnapshot,
@@ -229,6 +231,28 @@ export async function switchProfile(req: ProfileSwitchRequest): Promise<ProfileS
     throw new Error(text || `档位切换失败（HTTP ${res.status}）`);
   }
   return (await res.json()) as ProfileSwitchResponse;
+}
+
+export async function updateOptimizations(
+  req: OptimizationUpdateRequest
+): Promise<OptimizationUpdateResponse> {
+  const res = await fetch('/v1/control/optimizations', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } };
+      if (parsed?.error?.message) msg = parsed.error.message;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `优化开关切换失败（HTTP ${res.status}）`);
+  }
+  return (await res.json()) as OptimizationUpdateResponse;
 }
 
 export async function cancelAllRequests(): Promise<CancelAllResponse> {

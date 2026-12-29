@@ -1190,9 +1190,31 @@ struct ModelRunner::Impl {
 
   std::array<PerGpuDevice, 2> gpus;
   FrSpecVocabTables frspec_vocab;
+  std::atomic<bool> frspec_runtime_enabled{false};
+  std::atomic<bool> suffix_spec_runtime{true};
+  std::atomic<bool> suffix_burst_runtime{true};
+  std::atomic<uint64_t> mtp_draft_graph_gen{0};
+  uint64_t observed_mtp_draft_graph_gen = 0;
+  uint32_t suffix_max_draft_unclamped = 63;
   std::vector<int32_t> deltanet_layer_indices;
 
   bool frspec_active() const { return frspec_vocab.draft_vocab_size > 0; }
+  bool frspec_shortlist_enabled() const {
+    return frspec_active() && frspec_runtime_enabled.load(std::memory_order_acquire);
+  }
+
+  EngineOptimizations snapshot_optimizations() const {
+    EngineOptimizations opt;
+    opt.frspec_available = frspec_active();
+    opt.frspec_enabled = frspec_shortlist_enabled();
+    opt.draft_vocab_size =
+        frspec_active() ? static_cast<uint32_t>(frspec_vocab.draft_vocab_size) : 0U;
+    opt.suffix_spec = suffix_spec_runtime.load(std::memory_order_acquire);
+    opt.suffix_burst = suffix_burst_runtime.load(std::memory_order_acquire);
+    opt.int8_prefill = get_int8_prefill_policy().enabled;
+    opt.deltanet_fast_scan = (get_deltanet_fast_scan_mode() > 0);
+    return opt;
+  }
 
   Status allocate_and_upload_frspec_tables(int gpu_idx) {
     auto& dev = gpus[static_cast<size_t>(gpu_idx)];
@@ -1211,11 +1233,10 @@ struct ModelRunner::Impl {
     auto align256 = [](size_t n) -> size_t { return (n + 255ULL) & ~255ULL; };
 
     const size_t full_bytes = align256(static_cast<size_t>(V) * sizeof(int32_t));
-    const size_t half_bytes = align256(static_cast<size_t>(V_half) * sizeof(int32_t));
     const size_t draft_bytes = align256(static_cast<size_t>(V_draft) * sizeof(int32_t));
-    const size_t total_bytes =
-        (gpu_idx == 0) ? (full_bytes + full_bytes + draft_bytes + full_bytes)
-                       : (half_bytes + draft_bytes + full_bytes);
+    // Upload full_perm & full_inv_perm on BOTH GPUs (+1.4 MiB on GPU1) so runtime
+    // FR-Spec shortlist toggle OFF -> full-248K MTP drafting stays 100% bit-exact zero-sync!
+    const size_t total_bytes = full_bytes + full_bytes + draft_bytes + full_bytes;
 
     Status st = alloc_device_bytes(dev.device_id, total_bytes, dev.d_lm_perm_buf);
     if (!st) return st;
@@ -1223,29 +1244,19 @@ struct ModelRunner::Impl {
 
     uint8_t* base = static_cast<uint8_t*>(dev.d_lm_perm_buf);
     void* cs = dev.compute_stream.native_handle();
-    if (gpu_idx == 0) {
-      dev.d_full_perm = reinterpret_cast<int32_t*>(base);
-      dev.d_local_full_perm = dev.d_full_perm;
-      dev.d_full_inv_perm = reinterpret_cast<int32_t*>(base + full_bytes);
-      dev.d_draft_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes);
-      dev.d_draft_inv_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes + draft_bytes);
-      st = cuda_memcpy_async(dev.d_full_perm, frspec_vocab.full_perm.data(),
-                             static_cast<size_t>(V) * sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::Host, cs);
-      if (!st) return st;
-      st = cuda_memcpy_async(dev.d_full_inv_perm, frspec_vocab.full_inv_perm.data(),
-                             static_cast<size_t>(V) * sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::Host, cs);
-      if (!st) return st;
-    } else {
-      dev.d_local_full_perm = reinterpret_cast<int32_t*>(base);
-      dev.d_draft_perm = reinterpret_cast<int32_t*>(base + half_bytes);
-      dev.d_draft_inv_perm = reinterpret_cast<int32_t*>(base + half_bytes + draft_bytes);
-      st = cuda_memcpy_async(dev.d_local_full_perm, frspec_vocab.full_perm.data() + V_half,
-                             static_cast<size_t>(V_half) * sizeof(int32_t),
-                             MemorySpace::Device, MemorySpace::Host, cs);
-      if (!st) return st;
-    }
+    dev.d_full_perm = reinterpret_cast<int32_t*>(base);
+    dev.d_local_full_perm = (gpu_idx == 0) ? dev.d_full_perm : (dev.d_full_perm + V_half);
+    dev.d_full_inv_perm = reinterpret_cast<int32_t*>(base + full_bytes);
+    dev.d_draft_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes);
+    dev.d_draft_inv_perm = reinterpret_cast<int32_t*>(base + 2ULL * full_bytes + draft_bytes);
+    st = cuda_memcpy_async(dev.d_full_perm, frspec_vocab.full_perm.data(),
+                           static_cast<size_t>(V) * sizeof(int32_t),
+                           MemorySpace::Device, MemorySpace::Host, cs);
+    if (!st) return st;
+    st = cuda_memcpy_async(dev.d_full_inv_perm, frspec_vocab.full_inv_perm.data(),
+                           static_cast<size_t>(V) * sizeof(int32_t),
+                           MemorySpace::Device, MemorySpace::Host, cs);
+    if (!st) return st;
     st = cuda_memcpy_async(dev.d_draft_perm, frspec_vocab.draft_perm.data(),
                            static_cast<size_t>(V_draft) * sizeof(int32_t),
                            MemorySpace::Device, MemorySpace::Host, cs);
@@ -2178,6 +2189,7 @@ struct ModelRunner::Impl {
     eng.ready = ready.load(std::memory_order_relaxed);
     eng.active_requests = active_requests.load();
     eng.queued_requests = queued_requests.load();
+    eng.optimizations = snapshot_optimizations();
     telemetry->update_engine_state(eng);
 
     constexpr double kMiB = 1024.0 * 1024.0;
@@ -4915,7 +4927,8 @@ struct ModelRunner::Impl {
                                           int32_t slot_id,
                                           int32_t mtp_cache_pos,
                                           uint32_t k_steps,
-                                          bool graph_capture_mode) {
+                                          bool graph_capture_mode,
+                                          bool use_shortlist) {
     auto& dev = gpus[static_cast<size_t>(g)];
     void* cs = dev.compute_stream.native_handle();
     const int8_t dev_id = static_cast<int8_t>(dev.device_id);
@@ -4937,10 +4950,11 @@ struct ModelRunner::Impl {
                                                    DType::FP32, MemorySpace::Device, dev_id);
     TensorView d_partial = TensorView::make_contiguous(dev.dec.d_partial.data, {1, H}, DType::BF16,
                                                        MemorySpace::Device, dev_id);
-    const bool use_shortlist = frspec_active();
     const int32_t draft_vocab = use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
     const int32_t draft_local = draft_vocab / 2;
     const QuantLinearDesc& lm_w = use_shortlist ? dev.lm_head_draft : dev.lm_head;
+    const int32_t* d_draft_map = use_shortlist ? dev.d_draft_perm : dev.d_full_perm;
+    const int32_t* d_draft_inv_map = use_shortlist ? dev.d_draft_inv_perm : dev.d_full_inv_perm;
     TensorView d_logits = TensorView::make_contiguous(dev.dec.d_logits.data,
                                                       {1, draft_vocab}, DType::BF16,
                                                       MemorySpace::Device, dev_id);
@@ -5027,12 +5041,12 @@ struct ModelRunner::Impl {
       if (!s) return s;
 
       // Both GPUs have identical draft d_logits -> apply identical penalties & deterministic 28-SM Top-K
-      // sampling (mapping shortlist indices back to original token IDs via d_draft_perm) with ZERO sync!
+      // sampling (mapping shortlist/full indices back to original token IDs) with ZERO sync!
       s = kernels::ops::apply_sampling_penalties_device_ctrl(
           d_logits, dev.dec.d_pen_ids.as<int32_t>(), dev.dec.d_pen_cnts.as<int32_t>(),
           &dev.dec.d_mtp_ctrl->pen_ctrl, kMaxPenaltyTokens, cs,
           dev.dec.d_mtp_ctrl->tok_seq + 1, static_cast<int32_t>(step),
-          dev.d_draft_inv_perm, model_cfg.vocab_size);
+          d_draft_inv_map, model_cfg.vocab_size);
       if (!s) return s;
 
       int32_t* dist_ids =
@@ -5046,7 +5060,7 @@ struct ModelRunner::Impl {
       int32_t* dist_len = (g == 0) ? (dev.dec.d_draft_dist_lens + step) : nullptr;
       s = kernels::ops::sample_token_device_ctrl(d_logits, &dev.dec.d_mtp_ctrl->samp_steps[step],
                                                  &dev.dec.d_mtp_ctrl->tok_seq[step + 1], dist_ids,
-                                                 dist_probs, dist_len, cs, dev.d_draft_perm);
+                                                 dist_probs, dist_len, cs, d_draft_map);
       if (!s) return s;
     }
 
@@ -5066,6 +5080,7 @@ struct ModelRunner::Impl {
                                                 int32_t slot_id,
                                                 int32_t mtp_cache_pos,
                                                 uint32_t step,
+                                                bool use_shortlist,
                                                 SlotState* pen_sl = nullptr) {
     auto& dev = gpus[static_cast<size_t>(g)];
     void* cs = dev.compute_stream.native_handle();
@@ -5087,10 +5102,10 @@ struct ModelRunner::Impl {
                                                        MemorySpace::Device, dev_id);
     TensorView d_pos = TensorView::make_contiguous(dev.dec.d_pos.data, {3, 1}, DType::INT32,
                                                    MemorySpace::Device, dev_id);
-    const bool use_shortlist = frspec_active();
     const int32_t draft_vocab = use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
     const int32_t draft_local = draft_vocab / 2;
     const QuantLinearDesc& lm_w = use_shortlist ? dev.lm_head_draft : dev.lm_head;
+    const int32_t* d_draft_map = use_shortlist ? dev.d_draft_perm : dev.d_full_perm;
     TensorView d_logits = TensorView::make_contiguous(dev.dec.d_logits.data,
                                                       {1, draft_vocab}, DType::BF16,
                                                       MemorySpace::Device, dev_id);
@@ -5173,7 +5188,7 @@ struct ModelRunner::Impl {
       int32_t* dist_len = dev.dec.d_draft_dist_lens + step;
       s = kernels::ops::sample_token_device_ctrl(d_logits, &dev.dec.d_mtp_ctrl->samp_steps[step],
                                                  &dev.dec.d_mtp_ctrl->tok_seq[step + 1], dist_ids,
-                                                 dist_probs, dist_len, cs, dev.d_draft_perm);
+                                                 dist_probs, dist_len, cs, d_draft_map);
       if (!s) return s;
       auto* h_stage_i32 = static_cast<int32_t*>(h_tok_out_stage.host_ptr);
       s = cuda_memcpy_async(h_stage_i32 + 17, &dev.dec.d_mtp_ctrl->tok_seq[step + 1],
@@ -5201,6 +5216,23 @@ struct ModelRunner::Impl {
         !gpus[0].mtp_weights.available || !gpus[0].dec.allocated || !h_mtp_ctrl_stage.host_ptr) {
       return Status::ok();
     }
+
+    // Safely drop only MTP draft graphs on scheduler thread when FR-Spec shortlist toggled live.
+    const uint64_t cur_mtp_gen = mtp_draft_graph_gen.load(std::memory_order_acquire);
+    if (cur_mtp_gen != observed_mtp_draft_graph_gen) {
+      for (int g = 0; g < 2; ++g) {
+        auto& dev = gpus[static_cast<size_t>(g)];
+        for (size_t si = 0; si < dev.mtp_draft_graphs.size(); ++si) {
+          for (size_t ki = 0; ki < dev.mtp_draft_graphs[si].size(); ++ki) {
+            dev.mtp_draft_graphs[si][ki].destroy();
+            dev.mtp_graph_captured[si][ki] = false;
+            dev.mtp_graph_failed[si][ki] = false;
+          }
+        }
+      }
+      observed_mtp_draft_graph_gen = cur_mtp_gen;
+    }
+    const bool use_shortlist = frspec_shortlist_enabled();
 
     const int32_t H = model_cfg.hidden_size;
     const size_t emb_row_bytes = static_cast<size_t>(H) * sizeof(uint16_t);
@@ -5287,7 +5319,7 @@ struct ModelRunner::Impl {
             Status s = dev.mtp_draft_graphs[s_idx][k_idx].begin_capture(dev.compute_stream);
             if (s.is_ok()) {
               s = execute_mtp_draft_k_steps_on_gpu(g, slot_id, mtp_cache_pos, k_steps,
-                                                   /*graph_capture_mode=*/true);
+                                                   /*graph_capture_mode=*/true, use_shortlist);
               Status end_s = dev.mtp_draft_graphs[s_idx][k_idx].end_capture(dev.compute_stream);
               if (s.is_ok()) s = end_s;
             }
@@ -5380,7 +5412,7 @@ struct ModelRunner::Impl {
         Status s = upload_history(g);
         if (!s) return s;
         s = execute_mtp_draft_k_steps_on_gpu(g, slot_id, mtp_cache_pos, k_steps,
-                                             /*graph_capture_mode=*/false);
+                                             /*graph_capture_mode=*/false, use_shortlist);
         if (!s) return s;
         return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
@@ -5435,7 +5467,8 @@ struct ModelRunner::Impl {
       std::memcpy(h_pos_stage.host_ptr, pos3, sizeof(pos3));
 
       Status st = run_dual_gpu([&](int g) -> Status {
-        Status s = execute_mtp_draft_step_fallback_on_gpu(g, slot_id, cache_pos, step, &sl);
+        Status s = execute_mtp_draft_step_fallback_on_gpu(g, slot_id, cache_pos, step,
+                                                          use_shortlist, &sl);
         if (!s) return s;
         return gpus[static_cast<size_t>(g)].compute_stream.synchronize();
       });
@@ -6884,8 +6917,8 @@ struct ModelRunner::Impl {
       log_diag(st.is_ok() ? "ait-slot" : "ait-err", oss.str(), !st.is_ok());
     }
     const bool success = st.is_ok() && !was_cancelled;
-    if (success && rt_cfg.enable_suffix_spec && sl.req && sl.req->req.use_prefix_cache &&
-        sl.generated_count >= 4 &&
+    if (success && suffix_spec_runtime.load(std::memory_order_acquire) && sl.req &&
+        sl.req->req.use_prefix_cache && sl.generated_count >= 4 &&
         sl.context.size() >= static_cast<size_t>(sl.prompt_len) + sl.generated_count) {
       suffix_drafter.ingest_completed_sequence(
           sl.context.data() + static_cast<size_t>(sl.prompt_len), sl.generated_count);
@@ -7958,7 +7991,9 @@ struct ModelRunner::Impl {
     }
 
     // Incrementally sync Tier-1 per-slot suffix index with accepted context tokens (O(1)/tok).
-    if (rt_cfg.enable_suffix_spec && use_mtp && sl.suffix_index.size() < sl.context.size()) {
+    const bool suffix_spec_now = suffix_spec_runtime.load(std::memory_order_acquire);
+    const bool suffix_burst_now = suffix_burst_runtime.load(std::memory_order_acquire);
+    if (suffix_spec_now && use_mtp && sl.suffix_index.size() < sl.context.size()) {
       sl.suffix_index.append_batch(sl.context.data() + sl.suffix_index.size(),
                                    sl.context.size() - sl.suffix_index.size());
     }
@@ -7971,7 +8006,7 @@ struct ModelRunner::Impl {
     draft_toks.reserve(static_cast<size_t>(kMaxBurstVerifyM));
     bool has_draft_dist = false;
     const bool suffix_eligible =
-        (rt_cfg.enable_suffix_spec && use_mtp && max_spec_horizon >= 2U &&
+        (suffix_spec_now && use_mtp && max_spec_horizon >= 2U &&
          !(allow_boost_k5 && greq.explicit_seed));
     if (suffix_eligible) {
       std::array<int32_t, 16> stop_buf{};
@@ -7982,9 +8017,9 @@ struct ModelRunner::Impl {
       for (int32_t sid_tok : greq.stop_token_ids) {
         if (stop_n < stop_buf.size()) stop_buf[stop_n++] = sid_tok;
       }
-      const uint32_t cap_cfg = rt_cfg.enable_suffix_burst
-                                   ? std::min<uint32_t>(rt_cfg.suffix_max_draft, 63U)
-                                   : std::min<uint32_t>(rt_cfg.suffix_max_draft, 15U);
+      const uint32_t cap_cfg = suffix_burst_now
+                                   ? std::min<uint32_t>(suffix_max_draft_unclamped, 63U)
+                                   : std::min<uint32_t>(suffix_max_draft_unclamped, 15U);
       const int32_t max_suf_k = static_cast<int32_t>(std::min<uint32_t>(max_spec_horizon, cap_cfg));
       auto suf = suffix_drafter.draft(sl.suffix_index, sl.context.data(), sl.context.size(),
                                       max_suf_k, sl.suffix_feedback, stop_buf.data(), stop_n);
@@ -8678,6 +8713,9 @@ struct ModelRunner::Impl {
       }
     }
 
+    // Capture FR-Spec shortlist mode once on scheduler thread so both GPUs agree on AllGather width!
+    const bool use_shortlist = frspec_shortlist_enabled();
+
     auto run_one_batched_mtp_layer = [&](int g, uint32_t step,
                                          const int32_t* h_step_meta) -> Status {
       auto& dev = gpus[static_cast<size_t>(g)];
@@ -8699,7 +8737,6 @@ struct ModelRunner::Impl {
       TensorView d_topk_w = TensorView::make_contiguous(
           dev.dec.d_topk_w.data, {B, model_cfg.num_experts_per_tok}, DType::FP32,
           MemorySpace::Device, dev_id);
-      const bool use_shortlist = frspec_active();
       const int32_t draft_vocab =
           use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
       const int32_t local_vocab = draft_vocab / 2;
@@ -8797,7 +8834,8 @@ struct ModelRunner::Impl {
         if (!s) return s;
 
         const int32_t draft_vocab =
-            frspec_active() ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+            use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+        const int32_t* d_draft_map = use_shortlist ? dev.d_draft_perm : dev.d_full_perm;
         TensorView d_logits = TensorView::make_contiguous(
             dev.dec.d_logits.data, {B, draft_vocab}, DType::BF16, MemorySpace::Device,
             dev_id);
@@ -8841,7 +8879,7 @@ struct ModelRunner::Impl {
                 d_logits.slice_dim0(b, 1), &buf.d_bmtp_ctrl->samp[ctrl_idx],
                 &buf.d_bmtp_ctrl->tok_seq[(step + 1) * static_cast<uint32_t>(B) +
                                           static_cast<uint32_t>(b)],
-                dist_ids, dist_probs, dist_len, cs, dev.d_draft_perm);
+                dist_ids, dist_probs, dist_len, cs, d_draft_map);
             if (!s) return s;
           }
         }
@@ -8936,9 +8974,9 @@ struct ModelRunner::Impl {
         if (!s) return s;
 
         if (g == 0) {
-          const bool use_shortlist = frspec_active();
           const int32_t draft_vocab =
               use_shortlist ? frspec_vocab.draft_vocab_size : model_cfg.vocab_size;
+          const int32_t* d_draft_map = use_shortlist ? dev.d_draft_perm : dev.d_full_perm;
           TensorView d_logits = TensorView::make_contiguous(
               dev.dec.d_logits.data, {B, draft_vocab}, DType::BF16, MemorySpace::Device,
               dev_id);
@@ -8966,7 +9004,7 @@ struct ModelRunner::Impl {
                                           static_cast<uint32_t>(b)],
                 buf.d_draft_dist_ids + dist_slot * kernels::ops::kMaxSamplingDistK,
                 buf.d_draft_dist_probs + dist_slot * kernels::ops::kMaxSamplingDistK,
-                buf.d_draft_dist_lens + dist_slot, cs, dev.d_draft_perm);
+                buf.d_draft_dist_lens + dist_slot, cs, d_draft_map);
             if (!s) return s;
           }
           s = cuda_memcpy_async(h_stage_i32,
@@ -11132,6 +11170,24 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
   impl_->mtp.init(impl_->model_cfg, impl_->rt_cfg);
 
   if (rt_cfg.pack_dir.empty()) {
+    const uint32_t V = static_cast<uint32_t>(std::max<int32_t>(0, impl_->model_cfg.vocab_size));
+    const uint32_t dv = impl_->rt_cfg.draft_vocab_size;
+    if (dv > 0 && dv < V && (dv % 128u) == 0u) {
+      impl_->frspec_vocab.vocab_size = static_cast<int32_t>(V);
+      impl_->frspec_vocab.draft_vocab_size = static_cast<int32_t>(dv);
+    }
+    impl_->frspec_runtime_enabled.store(impl_->frspec_active(), std::memory_order_release);
+    impl_->suffix_max_draft_unclamped = std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, 63u);
+    impl_->suffix_spec_runtime.store(impl_->rt_cfg.enable_suffix_spec, std::memory_order_release);
+    impl_->suffix_burst_runtime.store(impl_->rt_cfg.enable_suffix_burst, std::memory_order_release);
+    SuffixDraftConfig scfg;
+    scfg.enabled = impl_->rt_cfg.enable_suffix_spec;
+    scfg.enable_burst = impl_->rt_cfg.enable_suffix_burst;
+    scfg.max_draft = static_cast<int32_t>(impl_->suffix_max_draft_unclamped);
+    impl_->suffix_drafter.configure(scfg);
+    const auto i8_pol = resolve_int8_prefill_policy(impl_->rt_cfg);
+    impl_->rt_cfg.enable_int8_prefill = i8_pol.enabled;
+    set_int8_prefill_policy(i8_pol);
     impl_->ready.store(false);
     impl_->has_pack = false;
     impl_->publish_telemetry();
@@ -11184,6 +11240,7 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
       if (!st) return st;
     }
   }
+  impl_->frspec_runtime_enabled.store(impl_->frspec_active(), std::memory_order_release);
 
   if (!impl_->rt_cfg.enable_suffix_spec_explicit) {
     if (const char* ss = std::getenv("AIT_SUFFIX_SPEC"); ss && ss[0] != '\0') {
@@ -11204,14 +11261,17 @@ Status ModelRunner::init(const RuntimeConfig& rt_cfg, host::TelemetryCollector* 
       }
     }
   }
+  impl_->suffix_max_draft_unclamped = std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, 63u);
   const uint32_t max_suf_cap = impl_->rt_cfg.enable_suffix_burst ? 63u : 15u;
   impl_->rt_cfg.suffix_max_draft =
-      std::clamp<uint32_t>(impl_->rt_cfg.suffix_max_draft, 1u, max_suf_cap);
+      std::clamp<uint32_t>(impl_->suffix_max_draft_unclamped, 1u, max_suf_cap);
+  impl_->suffix_spec_runtime.store(impl_->rt_cfg.enable_suffix_spec, std::memory_order_release);
+  impl_->suffix_burst_runtime.store(impl_->rt_cfg.enable_suffix_burst, std::memory_order_release);
   {
     SuffixDraftConfig scfg;
     scfg.enabled = impl_->rt_cfg.enable_suffix_spec;
     scfg.enable_burst = impl_->rt_cfg.enable_suffix_burst;
-    scfg.max_draft = static_cast<int32_t>(impl_->rt_cfg.suffix_max_draft);
+    scfg.max_draft = static_cast<int32_t>(impl_->suffix_max_draft_unclamped);
     if (const char* ns = std::getenv("AIT_SUFFIX_NO_SNAP"); ns && ns[0] != '\0' && ns[0] != '0') {
       scfg.snap_to_graph_buckets = false;
     }
@@ -11794,6 +11854,73 @@ Status ModelRunner::switch_profile(Profile new_profile,
     impl_->log_diag("ait-profile", oss.str(), true);
   }
   impl_->publish_telemetry();
+  return Status::ok();
+}
+
+EngineOptimizations ModelRunner::runtime_optimizations() const {
+  if (!impl_) return EngineOptimizations{};
+  return impl_->snapshot_optimizations();
+}
+
+Status ModelRunner::update_optimizations(const RuntimeOptimizationPatch& patch,
+                                         EngineOptimizations& out_current) {
+  if (!impl_) return Status::error("ModelRunner not initialized");
+
+  if (patch.set_frspec_enabled) {
+    if (patch.frspec_enabled && !impl_->frspec_active()) {
+      out_current = impl_->snapshot_optimizations();
+      return Status::error(
+          "FR-Spec 128K was disabled at startup (--draft-vocab-size 0); restart server to enable");
+    }
+    const bool prev = impl_->frspec_runtime_enabled.exchange(
+        patch.frspec_enabled && impl_->frspec_active(), std::memory_order_acq_rel);
+    if (prev != (patch.frspec_enabled && impl_->frspec_active())) {
+      impl_->mtp_draft_graph_gen.fetch_add(1, std::memory_order_acq_rel);
+    }
+  }
+
+  if (patch.set_suffix_spec || patch.set_suffix_burst) {
+    const bool next_spec = patch.set_suffix_spec
+                               ? patch.suffix_spec
+                               : impl_->suffix_spec_runtime.load(std::memory_order_acquire);
+    const bool next_burst = patch.set_suffix_burst
+                                ? patch.suffix_burst
+                                : impl_->suffix_burst_runtime.load(std::memory_order_acquire);
+    impl_->suffix_spec_runtime.store(next_spec, std::memory_order_release);
+    impl_->suffix_burst_runtime.store(next_burst, std::memory_order_release);
+    impl_->suffix_drafter.set_runtime_toggles(next_spec, next_burst);
+  }
+
+  if (patch.set_int8_prefill) {
+    Int8PrefillPolicy pol;
+    pol.enabled = patch.int8_prefill;
+    pol.dense_w8 = patch.int8_prefill;
+    pol.dense_w4 = false;  // Keep W4A16-g64 default on speed dense/HC
+    pol.moe_w4 = patch.int8_prefill;
+    pol.index_qk = patch.int8_prefill;
+    pol.fused_ar_hc = patch.int8_prefill;
+    set_int8_prefill_policy(pol);
+  }
+
+  if (patch.set_deltanet_fast_scan) {
+    set_deltanet_fast_scan_mode(patch.deltanet_fast_scan ? 1 : 0);
+  }
+
+  out_current = impl_->snapshot_optimizations();
+  if (impl_->telemetry) {
+    impl_->telemetry->update_engine_optimizations(out_current);
+  }
+  {
+    std::ostringstream oss;
+    oss << "live optimizations updated: frspec=" << (out_current.frspec_enabled ? "1" : "0")
+        << " (avail=" << (out_current.frspec_available ? "1" : "0")
+        << ",V=" << out_current.draft_vocab_size << ")"
+        << " suffix_spec=" << (out_current.suffix_spec ? "1" : "0")
+        << " suffix_burst=" << (out_current.suffix_burst ? "1" : "0")
+        << " int8_prefill=" << (out_current.int8_prefill ? "1" : "0")
+        << " deltanet_fast_scan=" << (out_current.deltanet_fast_scan ? "1" : "0");
+    impl_->log_diag("ait-opt", oss.str(), true);
+  }
   return Status::ok();
 }
 

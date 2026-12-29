@@ -361,6 +361,7 @@ class TelemetryCollector {
 
   // Thread-safe atomic updates called by ModelRunner / Server / Host subsystems.
   void update_engine_state(const EngineTelemetry& engine);
+  void update_engine_optimizations(const EngineOptimizations& opt);
   void update_vram_breakdown(int gpu_id, const GpuVramBreakdown& breakdown);
   void update_ram_breakdown(const HostRamBreakdown& breakdown);
   void update_inference_metrics(const InferenceTelemetry& inf);

@@ -80,6 +80,16 @@ struct HostTelemetry {
   double radix_l2_max_gb = 256.0;
 };
 
+struct EngineOptimizations {
+  bool frspec_available = false;
+  bool frspec_enabled = false;
+  uint32_t draft_vocab_size = 0;
+  bool suffix_spec = true;
+  bool suffix_burst = true;
+  bool int8_prefill = true;
+  bool deltanet_fast_scan = true;
+};
+
 struct EngineTelemetry {
   std::string model_id = "Qwen/Qwen4-35B-A3B";
   std::string profile = "speed";        // "speed" | "fidelity"
@@ -97,6 +107,7 @@ struct EngineTelemetry {
   uint32_t active_requests = 0;
   uint32_t queued_requests = 0;
   uint64_t total_requests = 0;
+  EngineOptimizations optimizations;
 };
 
 struct InferenceTelemetry {
@@ -166,6 +177,7 @@ struct BenchmarkResult {
 };
 
 // Exact canonical JSON serializers shared by server & unit tests (see docs/TELEMETRY_API.md).
+JsonValue optimizations_to_json(const EngineOptimizations& opt);
 JsonValue telemetry_to_json(const TelemetrySnapshot& snap);
 std::string telemetry_to_json_string(const TelemetrySnapshot& snap, int indent = -1);
 

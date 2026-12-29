@@ -1019,6 +1019,286 @@ progress.meter::-moz-progress-bar {
 }
 
 /* ==========================================================================
+   监控页 Row 1.5 — 加速引擎与 KV 缓存实时控制卡
+   ========================================================================== */
+
+.opt-control-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.72rem;
+  background: linear-gradient(165deg, #111925 0%, #10161f 75%);
+  border-color: #26364c;
+}
+
+.opt-bar-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.8fr) minmax(0, 1fr);
+  gap: 0.9rem;
+  align-items: end;
+}
+
+.opt-control-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0.42rem;
+  min-inline-size: 0;
+}
+
+.opt-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.opt-group-title {
+  margin: 0;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-secondary);
+}
+
+.opt-seg-group {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.4rem;
+  padding: 3px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.opt-seg-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+  min-block-size: 40px;
+  padding: 0.34rem 0.6rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.opt-seg-btn:hover:not(:disabled) {
+  background: var(--bg-panel-alt);
+  color: var(--text-primary);
+}
+
+.opt-seg-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.opt-seg-btn[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.15);
+  border-color: rgba(56, 189, 248, 0.62);
+  color: #e0f2fe;
+}
+
+.opt-seg-name {
+  font-size: 0.78rem;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.opt-seg-hint {
+  font-size: 0.68rem;
+  color: var(--text-muted);
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.opt-seg-btn[aria-pressed="true"] .opt-seg-hint {
+  color: #7dd3fc;
+}
+
+.opt-mtp-group {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.36rem;
+  padding: 3px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.opt-mtp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 40px;
+  padding: 0.3rem 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.opt-mtp-btn:hover:not(:disabled) {
+  background: var(--bg-panel-alt);
+  color: var(--text-primary);
+}
+
+.opt-mtp-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.opt-mtp-btn[aria-pressed="true"] {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.62);
+  color: #a7f3d0;
+}
+
+.opt-switches-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding-block-start: 0.62rem;
+  border-block-start: 1px solid var(--border-subtle);
+}
+
+.opt-switch-grid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.58rem;
+}
+
+.opt-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.32rem;
+  padding: 0.56rem 0.72rem;
+  background: var(--bg-panel-alt);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  min-inline-size: 0;
+  transition: border-color 0.15s ease, background-color 0.15s ease, opacity 0.15s ease;
+}
+
+.opt-tile[data-state="on"] {
+  border-color: rgba(52, 211, 153, 0.34);
+  background: linear-gradient(180deg, rgba(52, 211, 153, 0.05) 0%, var(--bg-panel-alt) 100%);
+}
+
+.opt-tile[data-unavailable="true"],
+.opt-tile[data-dependent-off="true"] {
+  opacity: 0.62;
+  background: rgba(16, 22, 31, 0.7);
+}
+
+.opt-tile-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+
+.opt-tile-title {
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-primary);
+  cursor: pointer;
+  line-height: 1.25;
+}
+
+.opt-tile[data-unavailable="true"] .opt-tile-title,
+.opt-tile[data-dependent-off="true"] .opt-tile-title {
+  cursor: not-allowed;
+  color: var(--text-muted);
+}
+
+.opt-tile-desc {
+  margin: 0;
+  font-size: 0.7rem;
+  color: var(--text-muted);
+  line-height: 1.38;
+  flex: 1 1 auto;
+}
+
+.opt-tile-state {
+  align-self: flex-start;
+  font-size: 0.68rem;
+  font-weight: 600;
+  padding: 0.08rem 0.42rem;
+  border-radius: 4px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.opt-tile[data-state="on"] .opt-tile-state {
+  background: rgba(52, 211, 153, 0.13);
+  border-color: rgba(52, 211, 153, 0.42);
+  color: #6ee7b7;
+}
+
+/* 原生 HTML <input type="checkbox" switch>（Safari 17.4+）与无障碍降级开关 */
+input[type="checkbox"][switch].opt-switch-input {
+  accent-color: var(--accent-emerald);
+  margin: 0;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+input[type="checkbox"][switch].opt-switch-input:disabled {
+  cursor: not-allowed;
+}
+
+html.no-native-switch input[type="checkbox"][switch].opt-switch-input {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  inline-size: 38px;
+  block-size: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-canvas);
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+html.no-native-switch input[type="checkbox"][switch].opt-switch-input::after {
+  content: "";
+  position: absolute;
+  inset-inline-start: 2px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 999px;
+  background: var(--text-secondary);
+  transition: transform 0.16s ease, background-color 0.16s ease;
+}
+
+html.no-native-switch input[type="checkbox"][switch].opt-switch-input:checked {
+  background: rgba(52, 211, 153, 0.32);
+  border-color: var(--accent-emerald);
+}
+
+html.no-native-switch input[type="checkbox"][switch].opt-switch-input:checked::after {
+  transform: translateX(16px);
+  background: #6ee7b7;
+}
+
+html.no-native-switch input[type="checkbox"][switch].opt-switch-input:disabled {
+  opacity: 0.55;
+}
+
+/* ==========================================================================
    监控页 Row 2 — 双卡 RTX 3060 监控（2 列并排大卡，主次两层）
    ========================================================================== */
 
@@ -2665,6 +2945,14 @@ input[type="range"]::-moz-range-thumb {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .opt-bar-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .opt-switch-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
   .host-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2677,6 +2965,10 @@ input[type="range"]::-moz-range-thumb {
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .opt-switch-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .playground-chat-card {
     block-size: 640px;
   }
@@ -2684,6 +2976,14 @@ input[type="range"]::-moz-range-thumb {
 
 @media (max-width: 720px) {
   .perf-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .opt-seg-group {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .opt-switch-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -2700,9 +3000,11 @@ input[type="range"]::-moz-range-thumb {
   .btn,
   .profile-btn,
   .effort-btn,
+  .opt-seg-btn,
+  .opt-mtp-btn,
   .conn-pill,
   .btn-cancel-all {
-    min-block-size: 38px;
+    min-block-size: 42px;
   }
 }
 
@@ -2717,9 +3019,20 @@ input[type="range"]::-moz-range-thumb {
   .btn,
   .btn-cancel-all,
   .profile-switch,
+  .opt-seg-group,
+  .opt-seg-btn[aria-pressed="true"],
+  .opt-mtp-group,
+  .opt-mtp-btn[aria-pressed="true"],
+  .opt-tile,
+  html.no-native-switch input[type="checkbox"][switch].opt-switch-input,
   .stacked-bar,
   .toast-item {
     border: 1px solid ButtonBorder;
+  }
+
+  .opt-seg-btn[aria-pressed="true"],
+  .opt-mtp-btn[aria-pressed="true"] {
+    outline: 2px solid Highlight;
   }
 
   .tab-btn[aria-selected="true"]::after {

@@ -549,6 +549,13 @@ Status TelemetryCollector::start(const ModelConfig& model_cfg, const RuntimeConf
   impl_->snap.engine.active_batch_size = 0;
   impl_->snap.engine.p2p_enabled = rt_cfg.enable_p2p;
   impl_->snap.engine.transport = rt_cfg.enable_p2p ? "p2p" : "pinned_wc";
+  impl_->snap.engine.optimizations.frspec_available = (rt_cfg.draft_vocab_size > 0);
+  impl_->snap.engine.optimizations.frspec_enabled = (rt_cfg.draft_vocab_size > 0);
+  impl_->snap.engine.optimizations.draft_vocab_size = rt_cfg.draft_vocab_size;
+  impl_->snap.engine.optimizations.suffix_spec = rt_cfg.enable_suffix_spec;
+  impl_->snap.engine.optimizations.suffix_burst = rt_cfg.enable_suffix_burst;
+  impl_->snap.engine.optimizations.int8_prefill = get_int8_prefill_policy().enabled;
+  impl_->snap.engine.optimizations.deltanet_fast_scan = (get_deltanet_fast_scan_mode() > 0);
   impl_->snap.gpus[0].id = rt_cfg.gpu_ids[0];
   impl_->snap.gpus[1].id = rt_cfg.gpu_ids[1];
   impl_->snap.host.radix_l2_max_gb =
@@ -595,6 +602,12 @@ void TelemetryCollector::update_engine_state(const EngineTelemetry& engine) {
   impl_->snap.engine = engine;
   impl_->snap.engine.uptime_sec = uptime;
   impl_->snap.engine.total_requests = total_reqs;
+}
+
+void TelemetryCollector::update_engine_optimizations(const EngineOptimizations& opt) {
+  if (!impl_) return;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->snap.engine.optimizations = opt;
 }
 
 void TelemetryCollector::update_vram_breakdown(int gpu_id, const GpuVramBreakdown& breakdown) {

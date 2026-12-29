@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -188,6 +189,11 @@ class SuffixDrafter {
 
   void configure(const SuffixDraftConfig& cfg);
   const SuffixDraftConfig& config() const noexcept { return cfg_; }
+  void set_runtime_toggles(bool enabled, bool enable_burst) noexcept;
+  bool runtime_enabled() const noexcept { return enabled_atomic_.load(std::memory_order_acquire); }
+  bool runtime_burst_enabled() const noexcept {
+    return burst_atomic_.load(std::memory_order_acquire);
+  }
 
   // Snap draft length K into Dual-3060 discrete verify buckets {2, 4, 7, 15, 31, 63}
   // (M = K + 1 in {3, 5, 8, 16} via CUDA Graph decode; M in {32, 64} via DeviceArena TC burst).
@@ -212,6 +218,9 @@ class SuffixDrafter {
 
  private:
   SuffixDraftConfig cfg_;
+  int32_t configured_max_draft_ = SuffixDraftConfig::kMaxBurstDraft;
+  std::atomic<bool> enabled_atomic_{true};
+  std::atomic<bool> burst_atomic_{true};
   SharedSuffixCorpus corpus_;
 
   mutable std::shared_mutex stats_mu_;
