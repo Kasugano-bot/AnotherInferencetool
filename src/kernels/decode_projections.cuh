@@ -40,6 +40,7 @@ struct DecodeMatrix {
 };
 struct DecodeInputs {
   const uint4* x;
+  const __half* x_f16;
   DecodeMatrix first, second, third, fourth;
   __nv_bfloat16* gate;
   __nv_bfloat16* index_k;
@@ -49,50 +50,59 @@ enum class DecodeLayout { Linear, QueryGate, IndexQK };
 
 template <DecodeLayout Layout>
 __device__ __forceinline__ void store_decode_element(__nv_bfloat16* out, __nv_bfloat16* other,
-                                                     int n, __nv_bfloat16 val) {
+                                                     int m, int stride, int n, __nv_bfloat16 val) {
   if constexpr (Layout == DecodeLayout::QueryGate) {
-    ((n & 256) ? other : out)[(n / 512) * 256 + (n & 255)] = val;
+    ((n & 256) ? (other + m * 2048) : (out + m * 2048))[(n / 512) * 256 + (n & 255)] = val;
   } else if constexpr (Layout == DecodeLayout::IndexQK) {
-    if (n < 512) out[n] = val;
-    else other[n - 512] = val;
+    if (n < 512) out[m * 512 + n] = val;
+    else other[m * 128 + (n - 512)] = val;
   } else {
-    out[n] = val;
+    out[m * stride + n] = val;
   }
 }
 
 // A and B have only 16 BF16 rows each. Assign one CTA per row in the same
 // grid as the large projections. Preserve the original eight-warp FP32 sum
 // even when a CTA contains four warps and each warp handles two stripes.
-template <int Threads>
+template <int Threads, int kM = 1>
 __device__ __forceinline__ void project_delta_gate(const uint4* x, DecodeMatrix m, int row) {
   static_assert(Threads == 128 || Threads == 256);
-  __shared__ float partial[8];
+  __shared__ float partial[kM][8];
 #pragma unroll
   for (int i = threadIdx.x; i < 256; i += Threads) {
-    const uint4 a = x[i], w = __ldg(m.w + row * 256 + i);
-    const auto* av = reinterpret_cast<const __nv_bfloat162*>(&a);
+    const uint4 w = __ldg(m.w + row * 256 + i);
     const auto* wv = reinterpret_cast<const __nv_bfloat162*>(&w);
-    float dot = 0.0f;
+    float2 wf[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      const float2 a2 = __bfloat1622float2(av[j]), w2 = __bfloat1622float2(wv[j]);
-      dot += a2.x * w2.x;
-      dot += a2.y * w2.y;
+    for (int j = 0; j < 4; ++j) wf[j] = __bfloat1622float2(wv[j]);
+#pragma unroll
+    for (int r = 0; r < kM; ++r) {
+      const uint4 a = __ldg(x + r * 256 + i);
+      const auto* av = reinterpret_cast<const __nv_bfloat162*>(&a);
+      float dot = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float2 a2 = __bfloat1622float2(av[j]);
+        dot += a2.x * wf[j].x;
+        dot += a2.y * wf[j].y;
+      }
+      dot = warp_reduce_sum(dot);
+      if (!(i & 31)) partial[r][i >> 5] = dot;
     }
-    dot = warp_reduce_sum(dot);
-    if (!(i & 31)) partial[i >> 5] = dot;
   }
   __syncthreads();
-  if (!threadIdx.x) {
+  if (threadIdx.x < kM) {
+    const int r = threadIdx.x;
     float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) sum += partial[j];
-    m.out[row] = f32_to_bf16(sum);
+    for (int j = 0; j < 8; ++j) sum += partial[r][j];
+    m.out[r * 16 + row] = f32_to_bf16(sum);
   }
 }
 
 }  // namespace ait::kernels::detail
 
 namespace ait::kernels::moe {
-Status project_marlin_m1(const detail::DecodeInputs& inputs, bool qsa, cudaStream_t stream);
+Status project_marlin_decode(const detail::DecodeInputs& inputs, bool qsa, int rows,
+                             void* workspace, size_t workspace_bytes, cudaStream_t stream);
 }

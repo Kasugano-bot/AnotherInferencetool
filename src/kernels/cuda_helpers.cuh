@@ -261,23 +261,28 @@ inline int64_t tensor_last_dim(const TensorView& v) {
 // Internal cross-TU kernel fusion hooks (compiled inside libait_kernels.a, zero public header changes)
 namespace ait::kernels::internal {
 
-// Fused HC-4 W4A16 down projection + (1/hc_count) scale + SiLU for M <= 4 (deterministic Split-K, 0 memset!)
+// Fused HC-4 W4A16 down projection + (1/hc_count) scale + SiLU for M <= 8 (deterministic Split-K, 0 memset!)
+// Optional pre-converted h_norm_f16 avoids a separate cast launch; optional down_f16_out lets
+// hc_w4a16_up_mix_reduce consume FP16 directly with zero BF16->FP16 conversion overhead.
 Status hc_w4a16_down_silu(const TensorView& h_norm_bf16,
                           const QuantLinearDesc& w_down,
                           TensorView& down_silu_out,
                           float inv_hc_count,
                           void* workspace,
                           size_t workspace_bytes,
-                          void* cuda_stream);
+                          void* cuda_stream,
+                          const void* h_norm_f16 = nullptr,
+                          void* down_f16_out = nullptr);
 
-// Fused HC-4 W4A16 up projection + sigmoid(up)*h_norm + mean over hc_count streams for M <= 4 (0 HBM up buf!)
+// Fused HC-4 W4A16 up projection + sigmoid(up)*h_norm + mean over hc_count streams for M <= 8 (0 HBM up buf!)
 Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
                               const QuantLinearDesc& w_up,
                               const TensorView& h_norm_bf16,
                               TensorView& block_input_out,
                               int32_t hc_count,
                               int32_t hidden_size,
-                              void* cuda_stream);
+                              void* cuda_stream,
+                              const void* down_f16 = nullptr);
 
 // DeltaNet fast chunkwise-64 FP16-TC scan runtime override (-1 = use AIT_DN_FAST_SCAN env var).
 void set_deltanet_fast_scan_override(int mode);

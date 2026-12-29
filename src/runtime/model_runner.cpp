@@ -2639,10 +2639,11 @@ struct ModelRunner::Impl {
 
     Status st;
     bool projected = false;
-    if (use_fixed && !kv_only && num_tokens == 1 && qsa_hd == 256 && idx_hd == 128) {
+    if (use_fixed && !kv_only && num_tokens >= 1 && num_tokens <= kernels::kDecodeTileRows &&
+        qsa_hd == 256 && idx_hd == 128) {
       st = kernels::ops::try_qsa_projections_m1(
           d_x, lw.qsa_q_proj, lw.qsa_k_proj, lw.qsa_v_proj, lw.qsa_index_qk_proj,
-          d_q, d_gate, d_k, d_v, d_idx_q, d_idx_k, projected, cs);
+          d_q, d_gate, d_k, d_v, d_idx_q, d_idx_k, projected, cs, ws, ws_bytes);
       if (!st) return st;
     }
     if (!projected) {
@@ -3441,10 +3442,10 @@ struct ModelRunner::Impl {
         }
 
         bool projected = false;
-        if (use_fixed && num_tokens == 1) {
+        if (use_fixed && num_tokens >= 1 && num_tokens <= kernels::kDecodeTileRows) {
           st = kernels::ops::try_deltanet_projections_m1(
               d_x, lw.dn_in_qkv, lw.dn_in_z, lw.dn_in_a, lw.dn_in_b,
-              d_qkv, d_z, d_a, d_b, projected, cs);
+              d_qkv, d_z, d_a, d_b, projected, cs, ws, ws_bytes);
           if (!st) return st;
         }
         if (!projected) {
@@ -4060,27 +4061,37 @@ struct ModelRunner::Impl {
     TensorView d_attn_out = TensorView::make_contiguous(
         dev.dec.d_attn_out.data, {B, qsa_hq_local, qsa_hd}, DType::BF16, MemorySpace::Device, dev_id);
 
-    Status st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, false, ws, ws_bytes, cs, /*match_solo=*/true);
-    if (!st) return st;
-    st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
-    if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, false, ws, ws_bytes, cs, /*match_solo=*/true);
-    if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, false, ws, ws_bytes, cs, /*match_solo=*/true);
-    if (!st) return st;
-    st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes, cs, /*match_solo=*/true);
-    if (!st) return st;
+    Status st;
+    bool projected = false;
+    if (B >= 1 && B <= kernels::kDecodeTileRows && qsa_hd == 256 && idx_hd == 128) {
+      st = kernels::ops::try_qsa_projections_m1(
+          d_x, lw.qsa_q_proj, lw.qsa_k_proj, lw.qsa_v_proj, lw.qsa_index_qk_proj,
+          d_q, d_gate, d_k, d_v, d_idx_q, d_idx_k, projected, cs, ws, ws_bytes);
+      if (!st) return st;
+    }
+    if (!projected) {
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_q_proj, d_qgate, false, ws, ws_bytes, cs, /*match_solo=*/true);
+      if (!st) return st;
+      st = kernels::ops::qsa_split_q_gate_bf16(d_qgate, d_q, d_gate, cs);
+      if (!st) return st;
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_k_proj, d_k, false, ws, ws_bytes, cs, /*match_solo=*/true);
+      if (!st) return st;
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_v_proj, d_v, false, ws, ws_bytes, cs, /*match_solo=*/true);
+      if (!st) return st;
+      st = kernels::ops::quant_linear_bf16(d_x, lw.qsa_index_qk_proj, d_idx_qk, false, ws, ws_bytes, cs, /*match_solo=*/true);
+      if (!st) return st;
 
-    const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
-    const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
-    const size_t qk_pitch = q_row_bytes + k_row_bytes;
-    st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
-                                static_cast<size_t>(B), dev.device_id, cs);
-    if (!st) return st;
-    st = memcpy_2d_device_async(d_idx_k.data, k_row_bytes,
-                                static_cast<const uint8_t*>(d_idx_qk.data) + q_row_bytes, qk_pitch,
-                                k_row_bytes, static_cast<size_t>(B), dev.device_id, cs);
-    if (!st) return st;
+      const size_t q_row_bytes = static_cast<size_t>(idx_hq * idx_hd) * sizeof(uint16_t);
+      const size_t k_row_bytes = static_cast<size_t>(idx_hkv * idx_hd) * sizeof(uint16_t);
+      const size_t qk_pitch = q_row_bytes + k_row_bytes;
+      st = memcpy_2d_device_async(d_idx_q.data, q_row_bytes, d_idx_qk.data, qk_pitch, q_row_bytes,
+                                  static_cast<size_t>(B), dev.device_id, cs);
+      if (!st) return st;
+      st = memcpy_2d_device_async(d_idx_k.data, k_row_bytes,
+                                  static_cast<const uint8_t*>(d_idx_qk.data) + q_row_bytes, qk_pitch,
+                                  k_row_bytes, static_cast<size_t>(B), dev.device_id, cs);
+      if (!st) return st;
+    }
 
     st = kernels::ops::qsa_norm_mrope_bf16(
         d_q, d_k, d_idx_q, lw.qsa_q_norm, lw.qsa_k_norm, lw.qsa_idx_q_norm,
@@ -4521,14 +4532,23 @@ struct ModelRunner::Impl {
             dev.dec.d_dn_out.data, {B, dn_params.num_v_heads_local, dn_params.val_head_dim},
             DType::BF16, MemorySpace::Device, dev_id);
 
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, false, ws, ws_bytes, cs, /*match_solo=*/true);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, false, ws, ws_bytes, cs, /*match_solo=*/true);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs, /*match_solo=*/true);
-        if (!st) return st;
-        st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs, /*match_solo=*/true);
-        if (!st) return st;
+        bool projected = false;
+        if (B >= 1 && B <= kernels::kDecodeTileRows) {
+          st = kernels::ops::try_deltanet_projections_m1(
+              d_x, lw.dn_in_qkv, lw.dn_in_z, lw.dn_in_a, lw.dn_in_b,
+              d_qkv, d_z, d_a, d_b, projected, cs, ws, ws_bytes);
+          if (!st) return st;
+        }
+        if (!projected) {
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_qkv, d_qkv, false, ws, ws_bytes, cs, /*match_solo=*/true);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_z, d_z, false, ws, ws_bytes, cs, /*match_solo=*/true);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_a, d_a, false, ws, ws_bytes, cs, /*match_solo=*/true);
+          if (!st) return st;
+          st = kernels::ops::quant_linear_bf16(d_x, lw.dn_in_b, d_b, false, ws, ws_bytes, cs, /*match_solo=*/true);
+          if (!st) return st;
+        }
 
         st = kernels::deltanet::deltanet_decode_batched(
             d_qkv, d_z, lw.dn_conv1d, d_a, d_b, lw.dn_a_log, lw.dn_dt_bias, lw.dn_norm,

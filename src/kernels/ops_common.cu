@@ -714,7 +714,6 @@ __device__ __forceinline__ void w8a16_g128_tile(
     const uint4* __restrict__ activations, const uint4* __restrict__ weights,
     const __half* __restrict__ scales, __nv_bfloat16* __restrict__ out,
     float inv_hc, int block, __nv_bfloat16* other = nullptr, int stride = 0) {
-  static_assert(kM == 1 || Layout == DecodeLayout::Linear);
   static_assert(kWidth % (512 * kWarpsPerRow) == 0);
   constexpr int kVectors = kWidth / 16;
   constexpr int kRows = 4 / kWarpsPerRow;
@@ -728,16 +727,15 @@ __device__ __forceinline__ void w8a16_g128_tile(
   #pragma unroll unroll_k
   for (int i = 0; i < kVectors; i += 32 * kWarpsPerRow) {
     const int v = i + warp * 32 + lane;
-    uint4 w[kCols];
-    float scale[kCols];
-    #pragma unroll
-    for (int c = 0; c < kCols; ++c) {
-      w[c] = __ldg(weights + (first + c) * kVectors + v);
-      scale[c] = __half2float(__ldg(scales + (first + c) * (kWidth / 128) + (v >> 3)));
-    }
-    #pragma unroll
-    for (int m = 0; m < kM; ++m) {
-      const uint4* x = activations + m * (kWidth / 8) + v * 2;
+    if constexpr (kM == 1) {
+      uint4 w[kCols];
+      float scale[kCols];
+      #pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        w[c] = __ldg(weights + (first + c) * kVectors + v);
+        scale[c] = __half2float(__ldg(scales + (first + c) * (kWidth / 128) + (v >> 3)));
+      }
+      const uint4* x = activations + v * 2;
       const uint4 lo = __ldg(x), hi = __ldg(x + 1);
       const uint2 a[4] = {make_uint2(lo.x, lo.y), make_uint2(lo.z, lo.w),
                           make_uint2(hi.x, hi.y), make_uint2(hi.z, hi.w)};
@@ -748,7 +746,50 @@ __device__ __forceinline__ void w8a16_g128_tile(
         for (int q = 0; q < 4; ++q) {
           float w0, w1, w2, w3;
           unpack_w8x4_scaled<false>(qw[q], nullptr, scale[c], w0, w1, w2, w3);
-          sum[c][m] += dot_bf16x4_f32(a[q], w0, w1, w2, w3);
+          sum[c][0] += dot_bf16x4_f32(a[q], w0, w1, w2, w3);
+        }
+      }
+    } else {
+      // Hoist INT8->FP32 weight dequant outside the kM loop and BF16->FP32 activation
+      // unpack outside the kCols loop (100% bit-exact FP32 reduction order!).
+      float wf[kCols][16];
+      #pragma unroll
+      for (int c = 0; c < kCols; ++c) {
+        const uint4 wv = __ldg(weights + (first + c) * kVectors + v);
+        const float sc = __half2float(__ldg(scales + (first + c) * (kWidth / 128) + (v >> 3)));
+        const uint32_t qw[4] = {wv.x, wv.y, wv.z, wv.w};
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+          unpack_w8x4_scaled<false>(qw[q], nullptr, sc,
+                                    wf[c][q * 4 + 0], wf[c][q * 4 + 1],
+                                    wf[c][q * 4 + 2], wf[c][q * 4 + 3]);
+        }
+      }
+      #pragma unroll
+      for (int m = 0; m < kM; ++m) {
+        const uint4* x = activations + m * (kWidth / 8) + v * 2;
+        const uint4 lo = __ldg(x), hi = __ldg(x + 1);
+        const auto* b0 = reinterpret_cast<const __nv_bfloat162*>(&lo);
+        const auto* b1 = reinterpret_cast<const __nv_bfloat162*>(&hi);
+        float af[16];
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          const float2 f0 = __bfloat1622float2(b0[p]);
+          const float2 f1 = __bfloat1622float2(b1[p]);
+          af[2 * p + 0] = f0.x;
+          af[2 * p + 1] = f0.y;
+          af[8 + 2 * p + 0] = f1.x;
+          af[8 + 2 * p + 1] = f1.y;
+        }
+        #pragma unroll
+        for (int c = 0; c < kCols; ++c) {
+          #pragma unroll
+          for (int q = 0; q < 4; ++q) {
+            sum[c][m] += fmaf(af[q * 4 + 0], wf[c][q * 4 + 0],
+                              fmaf(af[q * 4 + 1], wf[c][q * 4 + 1],
+                                   fmaf(af[q * 4 + 2], wf[c][q * 4 + 2],
+                                        af[q * 4 + 3] * wf[c][q * 4 + 3])));
+          }
         }
       }
     }
@@ -761,7 +802,7 @@ __device__ __forceinline__ void w8a16_g128_tile(
       const float result = warp_reduce_sum(sum[c][m]);
       if constexpr (kWarpsPerRow == 1) {
         static_assert(!kSilu);
-        if (lane == 0) store_decode_element<Layout>(out + m * stride, other, first + c, f32_to_bf16(result));
+        if (lane == 0) store_decode_element<Layout>(out, other, m, stride, first + c, f32_to_bf16(result));
       } else if (lane == 0) {
         partial[c][local_row][warp][m] = result;
       }
@@ -775,7 +816,7 @@ __device__ __forceinline__ void w8a16_g128_tile(
       #pragma unroll
       for (int w = 0; w < kWarpsPerRow; ++w) result += partial[c][local_row][w][m];
       if constexpr (kSilu) result = silu_f32(bf16_to_f32(f32_to_bf16(result)) * inv_hc);
-      store_decode_element<Layout>(out + m * stride, other, first + c, f32_to_bf16(result));
+      store_decode_element<Layout>(out, other, m, stride, first + c, f32_to_bf16(result));
     }
   }
 }
@@ -789,28 +830,37 @@ __global__ void w8a16_g128_kernel(
       activations, weights, scales, out, inv_hc, blockIdx.x, nullptr, stride);
 }
 
-template <bool Qsa>
-__global__ void w8_inputs_m1_kernel(DecodeInputs p) {
+template <bool Qsa, int kM = 1>
+__global__ void w8_inputs_decode_kernel(DecodeInputs p) {
+  constexpr int kBigCols = (kM >= 4) ? 4 : 1;
+  constexpr int kFirstBlocks = 1024 / kBigCols;
   const int b = blockIdx.x;
-  if (b < 1024) {
+  if (b < kFirstBlocks) {
     constexpr auto layout = Qsa ? DecodeLayout::QueryGate : DecodeLayout::Linear;
-    w8a16_g128_tile<2048, 1, false, layout>(
-        p.x, p.first.w, reinterpret_cast<const __half*>(p.first.scale), p.first.out, 1.f, b, p.gate);
+    w8a16_g128_tile<2048, 1, false, layout, kM, kBigCols>(
+        p.x, p.first.w, reinterpret_cast<const __half*>(p.first.scale), p.first.out, 1.f, b, p.gate, 4096);
   } else if constexpr (Qsa) {
-    if (b < 1536) {
-      const DecodeMatrix m = b < 1280 ? p.second : p.third;
-      w8a16_g128_tile<2048, 4>(p.x, m.w, reinterpret_cast<const __half*>(m.scale), m.out,
-                                   1.f, b % 256);
+    const int rb = b - kFirstBlocks;
+    if (rb < 512) {
+      const DecodeMatrix m = rb < 256 ? p.second : p.third;
+      w8a16_g128_tile<2048, 4, false, DecodeLayout::Linear, kM, 1>(
+          p.x, m.w, reinterpret_cast<const __half*>(m.scale), m.out, 1.f, rb % 256, nullptr, 256);
     } else {
-      w8a16_g128_tile<2048, 2, false, DecodeLayout::IndexQK>(
+      w8a16_g128_tile<2048, 2, false, DecodeLayout::IndexQK, kM, 1>(
           p.x, p.fourth.w, reinterpret_cast<const __half*>(p.fourth.scale), p.fourth.out,
-          1.f, b - 1536, p.index_k);
+          1.f, rb - 512, p.index_k, 640);
     }
-  } else if (b < 1536) {
-    w8a16_g128_tile<2048, 1>(p.x, p.second.w, reinterpret_cast<const __half*>(p.second.scale),
-                                 p.second.out, 1.f, b - 1024);
   } else {
-    project_delta_gate<128>(p.x, b < 1552 ? p.third : p.fourth, b % 16);
+    constexpr int kSecondBlocks = 512 / kBigCols;
+    const int rb = b - kFirstBlocks;
+    if (rb < kSecondBlocks) {
+      w8a16_g128_tile<2048, 1, false, DecodeLayout::Linear, kM, kBigCols>(
+          p.x, p.second.w, reinterpret_cast<const __half*>(p.second.scale),
+          p.second.out, 1.f, rb, nullptr, 2048);
+    } else {
+      const int gb = rb - kSecondBlocks;
+      project_delta_gate<128, kM>(p.x, gb < 16 ? p.third : p.fourth, gb & 15);
+    }
   }
 }
 
@@ -2168,25 +2218,68 @@ __global__ void hc_up_g128_kernel(const uint4* __restrict__ down, const uint4* _
   const int i = threadIdx.x & 15, channel = (threadIdx.x >> 4) & 1;
   const int stream = threadIdx.x >> 5;
   const int base = blockIdx.x * kChannels;
-  uint4 v[kPairs];
-  float scale[kPairs];
-  #pragma unroll
-  for (int f = 0; f < kPairs; ++f) {
-    const int n = stream * 2048 + base + 2 * f + channel;
-    v[f] = __ldg(q + 16 * n + i);
-    scale[f] = __half2float(__ldg(scales + 2 * n + i / 8));
-  }
   __shared__ float gate[kM][4][kChannels];
-  #pragma unroll 2
-  for (int m = 0; m < kM; ++m) {
-    const uint4 a = __ldg(down + m * 32 + 2 * i);
-    const uint4 b = __ldg(down + m * 32 + 2 * i + 1);
+  if constexpr (kM == 1) {
+    uint4 v[kPairs];
+    float scale[kPairs];
+    #pragma unroll
+    for (int f = 0; f < kPairs; ++f) {
+      const int n = stream * 2048 + base + 2 * f + channel;
+      v[f] = __ldg(q + 16 * n + i);
+      scale[f] = __half2float(__ldg(scales + 2 * n + i / 8));
+    }
+    const uint4 a = __ldg(down + 2 * i);
+    const uint4 b = __ldg(down + 2 * i + 1);
     #pragma unroll
     for (int f = 0; f < kPairs; ++f) {
       float k = dot_bf16_i8x16(a, b, v[f]) * scale[f];
       #pragma unroll
       for (int off = 8; off > 0; off >>= 1) k += __shfl_xor_sync(0xffffffffu, k, off);
-      if (i == 0) gate[m][stream][2 * f + channel] = k;
+      if (i == 0) gate[0][stream][2 * f + channel] = k;
+    }
+  } else {
+    // Hoist INT8->FP32 weight unpack outside kM loop and BF16->FP32 down unpack outside kPairs loop
+    // (preserves exact dot_bf16_i8x16 * scale FP32 order: 100% bit-exact!).
+    float wf[kPairs][16];
+    float scale[kPairs];
+    #pragma unroll
+    for (int f = 0; f < kPairs; ++f) {
+      const int n = stream * 2048 + base + 2 * f + channel;
+      const uint4 wv = __ldg(q + 16 * n + i);
+      scale[f] = __half2float(__ldg(scales + 2 * n + i / 8));
+      const int8_t* wb = reinterpret_cast<const int8_t*>(&wv);
+      #pragma unroll
+      for (int p = 0; p < 16; ++p) wf[f][p] = static_cast<float>(wb[p]);
+    }
+    #pragma unroll 2
+    for (int m = 0; m < kM; ++m) {
+      const uint4 a = __ldg(down + m * 32 + 2 * i);
+      const uint4 b = __ldg(down + m * 32 + 2 * i + 1);
+      const auto* a2 = reinterpret_cast<const __nv_bfloat162*>(&a);
+      const auto* b2 = reinterpret_cast<const __nv_bfloat162*>(&b);
+      float af[16];
+      #pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        const float2 fa = __bfloat1622float2(a2[p]);
+        const float2 fb = __bfloat1622float2(b2[p]);
+        af[2 * p + 0] = fa.x;
+        af[2 * p + 1] = fa.y;
+        af[8 + 2 * p + 0] = fb.x;
+        af[8 + 2 * p + 1] = fb.y;
+      }
+      #pragma unroll
+      for (int f = 0; f < kPairs; ++f) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) {
+          dot += af[2 * p] * wf[f][2 * p] + af[2 * p + 1] * wf[f][2 * p + 1] +
+                 af[8 + 2 * p] * wf[f][8 + 2 * p] + af[8 + 2 * p + 1] * wf[f][8 + 2 * p + 1];
+        }
+        float k = dot * scale[f];
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) k += __shfl_xor_sync(0xffffffffu, k, off);
+        if (i == 0) gate[m][stream][2 * f + channel] = k;
+      }
     }
   }
   __syncthreads();
@@ -4837,13 +4930,14 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
                                   void* workspace,
                                   size_t workspace_bytes,
                                   void* cuda_stream,
-                                  bool match_solo) {
+                                  bool match_solo,
+                                  const void* h_norm_f16 = nullptr) {
   const int32_t total_T = static_cast<int32_t>(tensor_rows(h_norm));
   if (match_solo && total_T > kDecodeTileRows && total_T <= kMaxSoloOrderRows) {
     return split_decode_rows(total_T, [&](int start, int n) {
       auto out = block_input_out.slice_dim0(start, n);
       return hc_pre_mix_from_hnorm_bf16(h_norm.slice_dim0(start, n), hc, out,
-                                         workspace, workspace_bytes, cuda_stream, true);
+                                         workspace, workspace_bytes, cuda_stream, true, nullptr);
     });
   }
   const bool small = total_T <= 5 || (match_solo && total_T <= kDecodeTileRows);
@@ -4862,13 +4956,19 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
   TensorView down = TensorView::make_contiguous(ws, {total_T, lowrank}, DType::BF16,
                                                 MemorySpace::Device, h_norm.device_id);
   void* rem_ws = ws + down_bytes;
-  const size_t rem_bytes = workspace_bytes - down_bytes;
+  size_t rem_bytes = workspace_bytes - down_bytes;
 
   const float inv_hc = 1.0f / static_cast<float>(hc_count);
   const bool down_w4 = (hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G64 ||
                         hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G128);
   const bool up_w4 = (hc.input_mix_up.scheme == QuantScheme::MarlinW4A16_G64 ||
                       hc.input_mix_up.scheme == QuantScheme::MarlinW4A16_G128);
+  void* down_f16 = nullptr;
+  if (down_w4 && up_w4 && small && total_T >= 2 && rem_bytes >= down_bytes + 65536ULL) {
+    down_f16 = rem_ws;
+    rem_ws = static_cast<uint8_t*>(rem_ws) + down_bytes;
+    rem_bytes -= down_bytes;
+  }
   const bool down_w8 = (hc.input_mix_down.scheme == QuantScheme::W8A16_G128 ||
                         hc.input_mix_down.scheme == QuantScheme::W8A16_PerChannel) &&
                        (hc.input_mix_down.qweight.dtype == DType::INT8 ||
@@ -4883,7 +4983,8 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
   // 1. Fused Down + (1/4)*SiLU
   if (down_w4) {
     if (small) {
-      st = internal::hc_w4a16_down_silu(h_norm, hc.input_mix_down, down, inv_hc, rem_ws, rem_bytes, cuda_stream);
+      st = internal::hc_w4a16_down_silu(h_norm, hc.input_mix_down, down, inv_hc, rem_ws, rem_bytes,
+                                        cuda_stream, h_norm_f16, down_f16);
       if (!st) return st;
     } else if (total_T <= 16 && (hc_dim % 16) == 0 && (lowrank % 64) == 0) {
       const int32_t gsize = (hc.input_mix_down.group_size > 0)
@@ -5005,7 +5106,7 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
   if (up_w4) {
     if (small) {
       return internal::hc_w4a16_up_mix_reduce(down, hc.input_mix_up, h_norm, block_input_out,
-                                              hc_count, H, cuda_stream);
+                                              hc_count, H, cuda_stream, down_f16);
     }
     if (total_T <= 16 && lowrank <= 512 && (lowrank % 16) == 0 && (H % 64) == 0 &&
         hc.input_mix_up.bias.empty()) {
@@ -5610,7 +5711,7 @@ Status moe_router_topk_bf16(const TensorView& hidden,
 }
 
 namespace {
-bool decode_row(const TensorView& v, int n) {
+bool decode_rows_match(const TensorView& v, int64_t n) {
   return !v.empty() && v.dtype == DType::BF16 && v.is_contiguous() && v.numel() == n;
 }
 
@@ -5618,7 +5719,7 @@ bool decode_matrix(const QuantLinearDesc& m, QuantScheme scheme, int rows) {
   if (m.scheme != scheme || m.in_features != 2048 || m.out_features != rows ||
       !m.bias.empty() || m.qweight.empty() || !m.qweight.is_contiguous() ||
       (reinterpret_cast<uintptr_t>(m.qweight.data) & 15u)) return false;
-  if (scheme == QuantScheme::None) return decode_row(m.qweight, rows * 2048);
+  if (scheme == QuantScheme::None) return decode_rows_match(m.qweight, static_cast<int64_t>(rows) * 2048);
   const bool w4 = scheme == QuantScheme::MarlinW4A16_G64;
   const int group = w4 ? 64 : 128;
   return (w4 || scheme == QuantScheme::W8A16_G128) &&
@@ -5634,48 +5735,64 @@ DecodeMatrix decode_view(const QuantLinearDesc& w, TensorView& out) {
 }
 
 template <bool Qsa>
-Status launch_inputs_m1(const DecodeInputs& p, QuantScheme scheme, void* stream) {
-  if (scheme == QuantScheme::MarlinW4A16_G64) return moe::project_marlin_m1(p, Qsa, as_stream(stream));
-  constexpr int blocks = Qsa ? 1024 + 256 + 256 + 320 : 1024 + 512 + 16 + 16;
-  w8_inputs_m1_kernel<Qsa><<<blocks, 128, 0, as_stream(stream)>>>(p);
-  return cuda_status(cudaGetLastError(), "w8_inputs_m1_kernel");
+Status launch_inputs_decode(const DecodeInputs& p, QuantScheme scheme, int rows,
+                            void* workspace, size_t workspace_bytes, void* stream) {
+  if (scheme == QuantScheme::MarlinW4A16_G64) {
+    return moe::project_marlin_decode(p, Qsa, rows, workspace, workspace_bytes, as_stream(stream));
+  }
+  return dispatch_decode_rows(rows, [&]<int kM>() {
+    constexpr int kBigCols = (kM >= 4) ? 4 : 1;
+    constexpr int kFirst = 1024 / kBigCols;
+    constexpr int blocks = Qsa ? (kFirst + 256 + 256 + 320) : (kFirst + 512 / kBigCols + 16 + 16);
+    w8_inputs_decode_kernel<Qsa, kM><<<blocks, 128, 0, as_stream(stream)>>>(p);
+    return cuda_status(cudaGetLastError(), "w8_inputs_decode_kernel");
+  });
 }
 }  // namespace
 
 Status try_deltanet_projections_m1(
     const TensorView& x, const QuantLinearDesc& qkv, const QuantLinearDesc& z,
     const QuantLinearDesc& a, const QuantLinearDesc& b, TensorView& out_qkv,
-    TensorView& out_z, TensorView& out_a, TensorView& out_b, bool& launched, void* stream) {
+    TensorView& out_z, TensorView& out_a, TensorView& out_b, bool& launched, void* stream,
+    void* workspace, size_t workspace_bytes) {
   const auto scheme = qkv.scheme;
-  launched = scheme != QuantScheme::None && decode_row(x, 2048) &&
+  const int64_t rows = (x.ndim > 0 && x.numel() % 2048 == 0) ? (x.numel() / 2048) : 0;
+  launched = scheme != QuantScheme::None && rows >= 1 && rows <= kDecodeTileRows &&
+             decode_rows_match(x, rows * 2048) &&
              !(reinterpret_cast<uintptr_t>(x.data) & 15u) &&
              decode_matrix(qkv, scheme, 4096) && decode_matrix(z, scheme, 2048) &&
              decode_matrix(a, QuantScheme::None, 16) && decode_matrix(b, QuantScheme::None, 16) &&
-             decode_row(out_qkv, 4096) && decode_row(out_z, 2048) &&
-             decode_row(out_a, 16) && decode_row(out_b, 16);
+             decode_rows_match(out_qkv, rows * 4096) && decode_rows_match(out_z, rows * 2048) &&
+             decode_rows_match(out_a, rows * 16) && decode_rows_match(out_b, rows * 16);
   if (!launched) return Status::ok();
-  return launch_inputs_m1<false>({x.as<uint4>(), decode_view(qkv, out_qkv), decode_view(z, out_z),
-                                  decode_view(a, out_a), decode_view(b, out_b), nullptr, nullptr},
-                                 scheme, stream);
+  return launch_inputs_decode<false>({x.as<uint4>(), nullptr, decode_view(qkv, out_qkv),
+                                      decode_view(z, out_z), decode_view(a, out_a),
+                                      decode_view(b, out_b), nullptr, nullptr},
+                                     scheme, static_cast<int>(rows), workspace, workspace_bytes, stream);
 }
 
 Status try_qsa_projections_m1(
     const TensorView& x, const QuantLinearDesc& q_gate, const QuantLinearDesc& k,
     const QuantLinearDesc& v, const QuantLinearDesc& index_qk, TensorView& out_q,
     TensorView& out_gate, TensorView& out_k, TensorView& out_v,
-    TensorView& out_index_q, TensorView& out_index_k, bool& launched, void* stream) {
+    TensorView& out_index_q, TensorView& out_index_k, bool& launched, void* stream,
+    void* workspace, size_t workspace_bytes) {
   const auto scheme = q_gate.scheme;
-  launched = scheme != QuantScheme::None && decode_row(x, 2048) &&
+  const int64_t rows = (x.ndim > 0 && x.numel() % 2048 == 0) ? (x.numel() / 2048) : 0;
+  launched = scheme != QuantScheme::None && rows >= 1 && rows <= kDecodeTileRows &&
+             decode_rows_match(x, rows * 2048) &&
              !(reinterpret_cast<uintptr_t>(x.data) & 15u) &&
              decode_matrix(q_gate, scheme, 4096) && decode_matrix(k, scheme, 256) &&
              decode_matrix(v, scheme, 256) && decode_matrix(index_qk, scheme, 640) &&
-             decode_row(out_q, 2048) && decode_row(out_gate, 2048) && decode_row(out_k, 256) &&
-             decode_row(out_v, 256) && decode_row(out_index_q, 512) && decode_row(out_index_k, 128);
+             decode_rows_match(out_q, rows * 2048) && decode_rows_match(out_gate, rows * 2048) &&
+             decode_rows_match(out_k, rows * 256) && decode_rows_match(out_v, rows * 256) &&
+             decode_rows_match(out_index_q, rows * 512) && decode_rows_match(out_index_k, rows * 128);
   if (!launched) return Status::ok();
-  return launch_inputs_m1<true>({x.as<uint4>(), decode_view(q_gate, out_q), decode_view(k, out_k),
-                                 decode_view(v, out_v), decode_view(index_qk, out_index_q),
-                                 out_gate.as<__nv_bfloat16>(), out_index_k.as<__nv_bfloat16>()},
-                                scheme, stream);
+  return launch_inputs_decode<true>({x.as<uint4>(), nullptr, decode_view(q_gate, out_q),
+                                     decode_view(k, out_k), decode_view(v, out_v),
+                                     decode_view(index_qk, out_index_q),
+                                     out_gate.as<__nv_bfloat16>(), out_index_k.as<__nv_bfloat16>()},
+                                    scheme, static_cast<int>(rows), workspace, workspace_bytes, stream);
 }
 
 Status quant_linear_bf16(const TensorView& input,

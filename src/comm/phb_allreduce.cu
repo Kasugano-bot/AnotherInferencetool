@@ -24,7 +24,8 @@ Status hc_pre_mix_from_hnorm_bf16(const TensorView& h_norm,
                                   void* workspace,
                                   size_t workspace_bytes,
                                   void* cuda_stream,
-                                  bool match_solo);
+                                  bool match_solo,
+                                  const void* h_norm_f16 = nullptr);
 }  // namespace ait::kernels::ops
 
 namespace ait::comm {
@@ -1700,7 +1701,8 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     uint64_t max_spin_cycles,
     uint32_t spin_backoff_ns,
     bool skip_fence,
-    const uint8_t* down_weight, const uint8_t* up_weight, int weight_bytes) {
+    const uint8_t* down_weight, const uint8_t* up_weight, int weight_bytes,
+    __half* __restrict__ d_hnorm_f16_out = nullptr) {
   if constexpr (kTagged) {
     // Let the PCIe stores from the leading row CTAs leave before fetching
     // packed HC weights into L2 on idle SMs. The next GEMV is independent
@@ -1734,6 +1736,7 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     d_prev_inj_weights += row * HC;
     d_hc_stream_inout += row * HC * H;
     d_hnorm_out += row * HC * H;
+    if (d_hnorm_f16_out != nullptr) d_hnorm_f16_out += row * HC * H;
     if (d_next_inj_out) {
       d_next_inj_out = static_cast<uint8_t*>(d_next_inj_out) +
                        row * HC * (next_inj_fp32 ? sizeof(float) : sizeof(__nv_bfloat16));
@@ -1899,6 +1902,9 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
     const float inv_rms = s_wsum[s][0];
 
     uint4* ov = reinterpret_cast<uint4*>(d_hnorm_out + (static_cast<size_t>(t) * HC + s) * H);
+    uint4* ov_f16 = d_hnorm_f16_out
+                        ? reinterpret_cast<uint4*>(d_hnorm_f16_out + (static_cast<size_t>(t) * HC + s) * H)
+                        : nullptr;
     __shared__ float s_inj_red[4][4][8];
     const int32_t w_base = s * H;
     #pragma unroll
@@ -1928,6 +1934,13 @@ __global__ void __launch_bounds__(512) allreduce_hc_inject_norm_inject_small_ker
         }
       }
       ov[vi] = res;
+      if (ov_f16 != nullptr) {
+        uint4 res_f16;
+        __half2* h2 = reinterpret_cast<__half2*>(&res_f16);
+        #pragma unroll
+        for (int p = 0; p < 4; ++p) h2[p] = __float22half2_rn(__bfloat1622float2(r2[p]));
+        ov_f16[vi] = res_f16;
+      }
       if (inject) {
         #pragma unroll
         for (int row = 0; row < HC; ++row) {
@@ -4213,6 +4226,12 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
       uint8_t* ws = reinterpret_cast<uint8_t*>(workspace);
       TensorView h_norm = TensorView::make_contiguous(
           ws, {num_tokens, 8192}, DType::BF16, MemorySpace::Device, static_cast<int8_t>(gpu_id));
+      const bool emit_f16 =
+          (num_tokens >= 2 && num_tokens <= kernels::kDecodeTileRows &&
+           next_hc.input_mix_down.scheme == QuantScheme::MarlinW4A16_G64 &&
+           workspace_bytes >= 2 * hn_bytes + down_bytes + 65536ULL);
+      __half* h_norm_f16 = emit_f16 ? reinterpret_cast<__half*>(ws + hn_bytes) : nullptr;
+      const size_t hn_total_bytes = emit_f16 ? (2 * hn_bytes) : hn_bytes;
       const auto& down = next_hc.input_mix_down.qweight;
       const auto& up = next_hc.input_mix_up.qweight;
       const size_t bytes = down.nbytes();
@@ -4248,7 +4267,8 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
             impl_->timed_out_ptr(r),
             impl_->max_spin_cycles[r],
             impl_->spin_backoff_ns,
-            impl_->skip_sys_fence, down.as<uint8_t>(), up.as<uint8_t>(), static_cast<int>(bytes));
+            impl_->skip_sys_fence, down.as<uint8_t>(), up.as<uint8_t>(), static_cast<int>(bytes),
+            h_norm_f16);
       };
       // In-place FP32 injection is row-local. A packed BF16 result could
       // overwrite another CTA's FP32 input, so retain the serial fallback.
@@ -4268,7 +4288,8 @@ Status DualGpuComm::all_reduce_hc_inject_pre_mix_bf16(int gpu_id,
         impl_->ar_bytes.fetch_add(total_bytes, std::memory_order_relaxed);
       }
       return ait::kernels::ops::hc_pre_mix_from_hnorm_bf16(
-          h_norm, next_hc, d_next_x_out, ws + hn_bytes, workspace_bytes - hn_bytes, cuda_stream, match_solo);
+          h_norm, next_hc, d_next_x_out, ws + hn_total_bytes, workspace_bytes - hn_total_bytes,
+          cuda_stream, match_solo, h_norm_f16);
     }
   }
 
