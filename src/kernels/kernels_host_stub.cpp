@@ -95,14 +95,15 @@ Status hc_pre_mix_from_hnorm_prefill(const void*, const float*, int32_t, const H
 }
 Status try_deltanet_projections_m1(
     const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&, const QuantLinearDesc&,
-    const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, bool& launched, void*) {
+    const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, bool& launched, void*,
+    void*, size_t) {
   launched = false;
   return Status::ok();
 }
 Status try_qsa_projections_m1(
     const TensorView&, const QuantLinearDesc&, const QuantLinearDesc&, const QuantLinearDesc&,
     const QuantLinearDesc&, TensorView&, TensorView&, TensorView&, TensorView&, TensorView&,
-    TensorView&, bool& launched, void*) {
+    TensorView&, bool& launched, void*, void*, size_t) {
   launched = false;
   return Status::ok();
 }

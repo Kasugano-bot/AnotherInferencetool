@@ -309,19 +309,21 @@ Status hc_pre_mix_from_hnorm_prefill(const void* h_norm_ptr,
                                      size_t workspace_bytes,
                                      void* cuda_stream);
 
-// Single-token input projections for the two TP shards of Qwen4-35B-A3B.
+// Decode input projections (M = 1..kDecodeTileRows) for the two TP shards of Qwen4-35B-A3B.
 // A successful return with launched=false leaves outputs untouched. The caller
 // then runs the individual projections for a different layout or quantization.
 Status try_deltanet_projections_m1(
     const TensorView& x, const QuantLinearDesc& qkv, const QuantLinearDesc& z,
     const QuantLinearDesc& a, const QuantLinearDesc& b, TensorView& out_qkv,
-    TensorView& out_z, TensorView& out_a, TensorView& out_b, bool& launched, void* stream);
+    TensorView& out_z, TensorView& out_a, TensorView& out_b, bool& launched, void* stream,
+    void* workspace = nullptr, size_t workspace_bytes = 0);
 
 Status try_qsa_projections_m1(
     const TensorView& x, const QuantLinearDesc& q_gate, const QuantLinearDesc& k,
     const QuantLinearDesc& v, const QuantLinearDesc& index_qk, TensorView& out_q,
     TensorView& out_gate, TensorView& out_k, TensorView& out_v,
-    TensorView& out_index_q, TensorView& out_index_k, bool& launched, void* stream);
+    TensorView& out_index_q, TensorView& out_index_k, bool& launched, void* stream,
+    void* workspace = nullptr, size_t workspace_bytes = 0);
 
 // On-the-fly FP8/FP4 conversion helpers for Engram, Indexer & KV Cache.
 Status dequant_fp8_e4m3_to_bf16(const TensorView& src_fp8,
