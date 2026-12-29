@@ -167,6 +167,31 @@ void test_config_cli_and_vram_budget() {
   const auto b3 = ait::estimate_vram_budget(mc, rt3);
   CHECK(b3.exceeds_usable_vram);
 
+  // FWHT-256 Rotated 4-bit & K4V3 100%-VRAM KV modes: CLI parse, naming, & VRAM budgets (< 11.65 GiB!)
+  {
+    const char* argv_fw4[] = {"ait-server", "--profile", "fidelity", "--kv-mode", "fwht4-vram",
+                              "--max-context", "262144", "--mtp-steps", "3"};
+    ait::RuntimeConfig rt_fw4;
+    CHECK(ait::parse_cli_args(9, const_cast<char**>(argv_fw4), rt_fw4, err));
+    CHECK(rt_fw4.kv_mode == ait::KvMode::Fwht4Vram);
+    CHECK(std::string(ait::kv_mode_name(rt_fw4.kv_mode)) == "fwht4-vram");
+    const auto b_fw4 = ait::estimate_vram_budget(mc, rt_fw4);
+    CHECK(!b_fw4.exceeds_usable_vram);
+    CHECK(b_fw4.kv_vram_gib > 0.69 && b_fw4.kv_vram_gib < 0.71);  // ~715 MiB = 0.698 GiB
+
+    const char* argv_fw43[] = {"ait-server", "--profile", "fidelity", "--kv-mode", "fwht-k4v3-vram",
+                               "--max-context", "262144", "--mtp-steps", "3"};
+    ait::RuntimeConfig rt_fw43;
+    CHECK(ait::parse_cli_args(9, const_cast<char**>(argv_fw43), rt_fw43, err));
+    CHECK(rt_fw43.kv_mode == ait::KvMode::FwhtK4V3Vram);
+    CHECK(std::string(ait::kv_mode_name(rt_fw43.kv_mode)) == "fwht-k4v3-vram");
+    const auto b_fw43 = ait::estimate_vram_budget(mc, rt_fw43);
+    CHECK(!b_fw43.exceeds_usable_vram);
+    CHECK(b_fw43.kv_vram_gib > 0.60 && b_fw43.kv_vram_gib < 0.62);  // ~627 MiB = 0.612 GiB
+    CHECK(b_fw43.kv_vram_gib < b_fw4.kv_vram_gib);
+    CHECK(b_fw4.kv_vram_gib < b1.kv_vram_gib);  // Saves ~165 MiB vs fp4-vram!
+  }
+
   // Real HF config.json parsing test
   const std::string cfg_path = "/tmp/ait_test_hf_config_" + std::to_string(::getpid()) + ".json";
   {

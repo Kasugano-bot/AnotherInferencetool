@@ -1350,10 +1350,16 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       }
     }
 
-    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram}) {
-      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram,
+                        KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
+      const int k_packed = (mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram || mode == KvMode::FwhtK4V3Vram)
+                               ? (D / 2)
+                               : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+      const int v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
       const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
-      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * d_packed), vp(max_blk * Hkv * blk_sz * d_packed);
+      const double cos_min = (mode == KvMode::FwhtK4V3Vram) ? 0.99
+                             : ((mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram) ? 0.992 : 0.9995);
+      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * k_packed), vp(max_blk * Hkv * blk_sz * v_packed);
       DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz * sc_per_tok), vs(max_blk * Hkv * blk_sz * sc_per_tok);
       std::vector<int32_t> bt(max_blk);
       for (int i = 0; i < max_blk; ++i) bt[i] = i;
@@ -1363,8 +1369,8 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       cache.kv_mode = mode; cache.seq_len = S; cache.max_blocks = max_blk;
       cache.block_size = blk_sz; cache.top_k_blocks = 512;
       cache.num_kv_heads_local = Hkv; cache.head_dim = D;
-      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
-      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, k_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, v_packed}, DType::UINT8);
       cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
@@ -1388,7 +1394,7 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       CHECK_OK(strm.synchronize());
       char label[64];
       std::snprintf(label, sizeof(label), "QSA Dense TC Prefill (%s, prefix=19+67)", kv_mode_name(mode));
-      assert_cos(label, from_bf16_vec(dout.copy_to()), ref, (mode == KvMode::Fp4Vram) ? 0.992 : 0.9995);
+      assert_cos(label, from_bf16_vec(dout.copy_to()), ref, cos_min);
     }
   }
 
@@ -1444,10 +1450,16 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       }
     }
 
-    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram}) {
-      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+    for (KvMode mode : {KvMode::Bf16Tiered, KvMode::Fp8Vram, KvMode::Fp4Vram,
+                        KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
+      const int k_packed = (mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram || mode == KvMode::FwhtK4V3Vram)
+                               ? (D / 2)
+                               : (mode == KvMode::Bf16Tiered ? D * 2 : D);
+      const int v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
       const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
-      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * d_packed), vp(max_blk * Hkv * blk_sz * d_packed);
+      const double cos_min = (mode == KvMode::FwhtK4V3Vram) ? 0.978
+                             : ((mode == KvMode::Fp4Vram || mode == KvMode::Fwht4Vram) ? 0.99 : 0.9995);
+      DevBuf<uint8_t> kp(max_blk * Hkv * blk_sz * k_packed), vp(max_blk * Hkv * blk_sz * v_packed);
       DevBuf<uint16_t> ks(max_blk * Hkv * blk_sz * sc_per_tok), vs(max_blk * Hkv * blk_sz * sc_per_tok);
       std::vector<int32_t> bt(max_blk);
       for (int i = 0; i < max_blk; ++i) bt[i] = i;
@@ -1457,8 +1469,8 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       cache.kv_mode = mode; cache.seq_len = S; cache.max_blocks = max_blk;
       cache.block_size = blk_sz; cache.top_k_blocks = K_sel;
       cache.num_kv_heads_local = Hkv; cache.head_dim = D;
-      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
-      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, d_packed}, DType::UINT8);
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {max_blk, Hkv, blk_sz, k_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {max_blk, Hkv, blk_sz, v_packed}, DType::UINT8);
       cache.k_scales = TensorView::make_contiguous(ks.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       cache.v_scales = TensorView::make_contiguous(vs.ptr, {max_blk, Hkv, blk_sz, sc_per_tok}, DType::FP16);
       cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);
@@ -1486,7 +1498,7 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
       std::vector<float> got_last(got_all.begin() + size_t(chunk_len - 1) * Hq * D, got_all.end());
       char label[64];
       std::snprintf(label, sizeof(label), "QSA Sparse MMA TC Prefill (%s, >2K)", kv_mode_name(mode));
-      assert_cos(label, got_last, ref_last, (mode == KvMode::Fp4Vram) ? 0.99 : 0.9995);
+      assert_cos(label, got_last, ref_last, cos_min);
       // Duplicate one sparse selection across queries. A single broadcast
       // row takes the generic path, repeated rows use the CTA block plan.
       if (mode == KvMode::Bf16Tiered) continue;
@@ -1570,17 +1582,18 @@ void test_qsa_prefill_tc(DevBuf<uint8_t>& ws, CudaStream& strm) {
     dbt.copy_from(bt); dsel.copy_from(sel);
     auto vsel = TensorView::make_contiguous(dsel.ptr, {CL, K_sel}, DType::INT32);
 
-    for (KvMode mode : {KvMode::Fp8Vram, KvMode::Fp4Vram}) {
-      const int d_packed = (mode == KvMode::Fp4Vram) ? (D / 2) : D;
+    for (KvMode mode : {KvMode::Fp8Vram, KvMode::Fp4Vram, KvMode::Fwht4Vram, KvMode::FwhtK4V3Vram}) {
+      const int k_packed = (mode == KvMode::Fp8Vram) ? D : (D / 2);
+      const int v_packed = (mode == KvMode::FwhtK4V3Vram) ? ((D * 3) / 8) : k_packed;
       const int sc_per_tok = (mode == KvMode::Fp4Vram) ? (D / 16) : 1;
-      DevBuf<uint8_t> kp(1024 * Hkv * 4 * d_packed), vp(1024 * Hkv * 4 * d_packed);
+      DevBuf<uint8_t> kp(1024 * Hkv * 4 * k_packed), vp(1024 * Hkv * 4 * v_packed);
       DevBuf<uint16_t> ks(1024 * Hkv * 4 * sc_per_tok), vs(1024 * Hkv * 4 * sc_per_tok);
       kp.copy_from_zero(); vp.copy_from_zero(); ks.copy_from_zero(); vs.copy_from_zero();
       kernels::qsa::QsaLayerCacheView cache;
       cache.kv_mode = mode; cache.seq_len = 8192; cache.max_blocks = max_blk;
       cache.block_size = 4; cache.top_k_blocks = K_sel; cache.num_kv_heads_local = Hkv; cache.head_dim = D;
-      cache.k_pool = TensorView::make_contiguous(kp.ptr, {1024, Hkv, 4, d_packed}, DType::UINT8);
-      cache.v_pool = TensorView::make_contiguous(vp.ptr, {1024, Hkv, 4, d_packed}, DType::UINT8);
+      cache.k_pool = TensorView::make_contiguous(kp.ptr, {1024, Hkv, 4, k_packed}, DType::UINT8);
+      cache.v_pool = TensorView::make_contiguous(vp.ptr, {1024, Hkv, 4, v_packed}, DType::UINT8);
       cache.k_scales = TensorView::make_contiguous(ks.ptr, {1024, Hkv, 4, sc_per_tok}, DType::FP16);
       cache.v_scales = TensorView::make_contiguous(vs.ptr, {1024, Hkv, 4, sc_per_tok}, DType::FP16);
       cache.block_table = TensorView::make_contiguous(dbt.ptr, {max_blk}, DType::INT32);

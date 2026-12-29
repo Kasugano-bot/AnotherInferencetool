@@ -1060,6 +1060,7 @@ struct ModelRunner::Impl {
     size_t qsa_indexer_bytes = 0;
     size_t qsa_kv_bytes = 0;
     size_t qsa_block_kv_bytes = 0;
+    size_t qsa_block_v_bytes = 0;
     int32_t qsa_gpu_slots = 0;
 
     // Captured CUDA Graphs (memory-lean for 16-slot RTX 3060 budget):
@@ -1818,20 +1819,47 @@ struct ModelRunner::Impl {
     if (!st) return st;
 
     DType kv_dt = DType::FP4_E2M1;
-    size_t elem_packed_dim = static_cast<size_t>(head_dim) / 2;
+    size_t k_elem_packed_dim = static_cast<size_t>(head_dim) / 2;
+    size_t v_elem_packed_dim = static_cast<size_t>(head_dim) / 2;
     size_t scales_per_token = static_cast<size_t>(head_dim) / 16;
+    size_t block_k_bytes =
+        dtype_nbytes(DType::FP4_E2M1, static_cast<int64_t>(kv_heads_local) * blk_sz * head_dim);
+    size_t block_v_bytes = block_k_bytes;
     if (rt_cfg.kv_mode == KvMode::Fp8Vram || rt_cfg.kv_mode == KvMode::Fp8Tiered) {
       kv_dt = DType::FP8_E4M3;
-      elem_packed_dim = static_cast<size_t>(head_dim);
+      k_elem_packed_dim = static_cast<size_t>(head_dim);
+      v_elem_packed_dim = static_cast<size_t>(head_dim);
       scales_per_token = 1;
+      block_k_bytes =
+          dtype_nbytes(kv_dt, static_cast<int64_t>(kv_heads_local) * blk_sz * head_dim);
+      block_v_bytes = block_k_bytes;
     } else if (rt_cfg.kv_mode == KvMode::Bf16Tiered) {
       kv_dt = DType::BF16;
-      elem_packed_dim = static_cast<size_t>(head_dim);
+      k_elem_packed_dim = static_cast<size_t>(head_dim);
+      v_elem_packed_dim = static_cast<size_t>(head_dim);
       scales_per_token = 0;
+      block_k_bytes =
+          dtype_nbytes(kv_dt, static_cast<int64_t>(kv_heads_local) * blk_sz * head_dim);
+      block_v_bytes = block_k_bytes;
+    } else if (rt_cfg.kv_mode == KvMode::Fwht4Vram) {
+      kv_dt = DType::UINT8;
+      k_elem_packed_dim = static_cast<size_t>(head_dim) / 2;
+      v_elem_packed_dim = static_cast<size_t>(head_dim) / 2;
+      scales_per_token = 1;
+      block_k_bytes = static_cast<size_t>(kv_heads_local) * static_cast<size_t>(blk_sz) *
+                      k_elem_packed_dim;
+      block_v_bytes = block_k_bytes;
+    } else if (rt_cfg.kv_mode == KvMode::FwhtK4V3Vram) {
+      kv_dt = DType::UINT8;
+      k_elem_packed_dim = static_cast<size_t>(head_dim) / 2;
+      v_elem_packed_dim = (static_cast<size_t>(head_dim) * 3ULL) / 8ULL;  // 96 B/tok (64B mag + 32B sgn)
+      scales_per_token = 1;
+      block_k_bytes = static_cast<size_t>(kv_heads_local) * static_cast<size_t>(blk_sz) *
+                      k_elem_packed_dim;
+      block_v_bytes = static_cast<size_t>(kv_heads_local) * static_cast<size_t>(blk_sz) *
+                      v_elem_packed_dim;
     }
 
-    const size_t block_kv_bytes =
-        dtype_nbytes(kv_dt, static_cast<int64_t>(kv_heads_local) * blk_sz * head_dim);
     const size_t scale_bytes_per_block =
         static_cast<size_t>(kv_heads_local) * static_cast<size_t>(blk_sz) * scales_per_token * 2ULL;
     const bool is_tiered =
@@ -1841,12 +1869,14 @@ struct ModelRunner::Impl {
       const uint64_t capped_hot =
           std::min<uint64_t>(rt_cfg.hot_kv_bytes_per_gpu, 512ULL * 1024 * 1024);
       const uint64_t per_layer = capped_hot / static_cast<uint64_t>(n_qsa_total);
-      const uint64_t bytes_per_slot = 2ULL * block_kv_bytes + 2ULL * scale_bytes_per_block;
+      const uint64_t bytes_per_slot =
+          static_cast<uint64_t>(block_k_bytes + block_v_bytes) + 2ULL * scale_bytes_per_block;
       gpu_slots = static_cast<int32_t>(
           std::clamp<uint64_t>(per_layer / std::max<uint64_t>(1, bytes_per_slot), 16,
                                static_cast<uint64_t>(max_blocks)));
     }
-    dev.qsa_block_kv_bytes = block_kv_bytes;
+    dev.qsa_block_kv_bytes = block_k_bytes;
+    dev.qsa_block_v_bytes = block_v_bytes;
     dev.qsa_gpu_slots = gpu_slots;
 
     dev.qsa_caches.resize(static_cast<size_t>(n_qsa_total));
@@ -1885,7 +1915,8 @@ struct ModelRunner::Impl {
       const size_t idx_tail_pos_pool_bytes = static_cast<size_t>(S) * idx_tail_pos_slot_bytes;
       const size_t idx_tail_len_pool_bytes = static_cast<size_t>(S) * sizeof(int32_t);
 
-      const size_t kv_pool_bytes = static_cast<size_t>(gpu_slots) * block_kv_bytes;
+      const size_t k_pool_bytes = static_cast<size_t>(gpu_slots) * block_k_bytes;
+      const size_t v_pool_bytes = static_cast<size_t>(gpu_slots) * block_v_bytes;
       const size_t kv_scale_bytes = static_cast<size_t>(gpu_slots) * scale_bytes_per_block;
       // Tiered modes allocate per-layer [max_slots, max_blocks] hot-slot block tables;
       // Non-tiered modes share dev.d_all_indexer_block_tables (0 extra VRAM per layer!).
@@ -1898,7 +1929,7 @@ struct ModelRunner::Impl {
           ((idx_tail_len_pool_bytes + 255ULL) & ~255ULL) +
           ((idx_tail_slot_bytes + 255ULL) & ~255ULL) +
           ((idx_tail_pos_slot_bytes + 255ULL) & ~255ULL) +
-          2ULL * ((kv_pool_bytes + 255ULL) & ~255ULL) +
+          ((k_pool_bytes + 255ULL) & ~255ULL) + ((v_pool_bytes + 255ULL) & ~255ULL) +
           2ULL * ((kv_scale_bytes + 255ULL) & ~255ULL) + ((bt_bytes + 255ULL) & ~255ULL);
 
       void* ptr = nullptr;
@@ -1943,12 +1974,12 @@ struct ModelRunner::Impl {
       tb.tail_pos_bytes = idx_tail_pos_slot_bytes;
 
       c.k_pool = TensorView::make_contiguous(
-          bump(kv_pool_bytes),
-          {gpu_slots, kv_heads_local, blk_sz, static_cast<int64_t>(elem_packed_dim)}, kv_dt,
+          bump(k_pool_bytes),
+          {gpu_slots, kv_heads_local, blk_sz, static_cast<int64_t>(k_elem_packed_dim)}, kv_dt,
           MemorySpace::Device, static_cast<int8_t>(dev.device_id));
       c.v_pool = TensorView::make_contiguous(
-          bump(kv_pool_bytes),
-          {gpu_slots, kv_heads_local, blk_sz, static_cast<int64_t>(elem_packed_dim)}, kv_dt,
+          bump(v_pool_bytes),
+          {gpu_slots, kv_heads_local, blk_sz, static_cast<int64_t>(v_elem_packed_dim)}, kv_dt,
           MemorySpace::Device, static_cast<int8_t>(dev.device_id));
       if (kv_scale_bytes > 0) {
         c.k_scales = TensorView::make_contiguous(
@@ -1996,7 +2027,7 @@ struct ModelRunner::Impl {
       }
 
       dev.qsa_indexer_bytes += idx_k_bytes + idx_s_bytes;
-      dev.qsa_kv_bytes += 2ULL * kv_pool_bytes + 2ULL * kv_scale_bytes + bt_bytes;
+      dev.qsa_kv_bytes += k_pool_bytes + v_pool_bytes + 2ULL * kv_scale_bytes + bt_bytes;
     }
 
     constexpr double kMiB = 1024.0 * 1024.0;
@@ -5598,7 +5629,9 @@ struct ModelRunner::Impl {
     const size_t tail_b = gpus[0].qsa_tail_backups[0].tail_bf16_bytes;
     const size_t tail_p_b = gpus[0].qsa_tail_backups[0].tail_pos_bytes;
     const size_t kv_blk_b = gpus[0].qsa_block_kv_bytes;
-    const size_t kv_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t kv_v_blk_b = gpus[0].qsa_block_v_bytes;
+    const size_t k_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t v_slice = static_cast<size_t>(num_blocks) * kv_v_blk_b;
     const size_t scale_blk_b =
         c0.k_scales.empty()
             ? 0
@@ -5606,7 +5639,7 @@ struct ModelRunner::Impl {
     const size_t scale_slice = static_cast<size_t>(num_blocks) * scale_blk_b;
     const size_t bt_slice = is_tiered ? (static_cast<size_t>(num_blocks) * sizeof(int32_t)) : 0ULL;
     const size_t per_layer_bytes = 2ULL * sizeof(int32_t) + idx_k_slice + idx_s_slice + tail_b +
-                                   tail_p_b + 2ULL * kv_slice + 2ULL * scale_slice + bt_slice;
+                                   tail_p_b + k_slice + v_slice + 2ULL * scale_slice + bt_slice;
 
     out_qsa.resize(sizeof(hdr) + 2ULL * static_cast<size_t>(n_qsa) * per_layer_bytes);
     std::memcpy(out_qsa.data(), &hdr, sizeof(hdr));
@@ -5683,10 +5716,10 @@ struct ModelRunner::Impl {
         }
         uint8_t* dst_k_base = p;
         copies.runs(dst_k_base, c.k_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b);
-        p += kv_slice;
+        p += k_slice;
         uint8_t* dst_v_base = p;
-        copies.runs(dst_v_base, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_blk_b);
-        p += kv_slice;
+        copies.runs(dst_v_base, c.v_pool.data, kv_src_slots.data(), num_blocks, kv_v_blk_b);
+        p += v_slice;
         uint8_t* dst_ks_base = nullptr;
         uint8_t* dst_vs_base = nullptr;
         if (scale_slice > 0) {
@@ -5803,7 +5836,9 @@ struct ModelRunner::Impl {
     const size_t tail_b = gpus[0].qsa_tail_backups[0].tail_bf16_bytes;
     const size_t tail_p_b = gpus[0].qsa_tail_backups[0].tail_pos_bytes;
     const size_t kv_blk_b = gpus[0].qsa_block_kv_bytes;
-    const size_t kv_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t kv_v_blk_b = gpus[0].qsa_block_v_bytes;
+    const size_t k_slice = static_cast<size_t>(num_blocks) * kv_blk_b;
+    const size_t v_slice = static_cast<size_t>(num_blocks) * kv_v_blk_b;
     const size_t scale_blk_b =
         c0.k_scales.empty()
             ? 0
@@ -5811,7 +5846,7 @@ struct ModelRunner::Impl {
     const size_t scale_slice = static_cast<size_t>(num_blocks) * scale_blk_b;
     const size_t bt_slice = is_tiered ? (static_cast<size_t>(num_blocks) * sizeof(int32_t)) : 0ULL;
     const size_t per_layer_bytes = 2ULL * sizeof(int32_t) + idx_k_slice + idx_s_slice + tail_b +
-                                   tail_p_b + 2ULL * kv_slice + 2ULL * scale_slice + bt_slice;
+                                   tail_p_b + k_slice + v_slice + 2ULL * scale_slice + bt_slice;
     if (qsa_buf.size() < sizeof(hdr) + 2ULL * static_cast<size_t>(n_qsa) * per_layer_bytes) {
       return false;
     }
@@ -5921,8 +5956,8 @@ struct ModelRunner::Impl {
         const size_t layer_end = dn_b + ple_b + h39_b + (q + 1) * per_layer_bytes;
         if (is_tiered && layer_end > valid && restore_blocks * kv_blk_b >= (256ULL << 10)) {
           if (!copies.status) return copies.status;
-          const uint8_t* ks = scale_slice ? p + 2 * kv_slice : nullptr;
-          const host::KvSnapshotSlice src{p, p + kv_slice, ks, ks ? ks + scale_slice : nullptr,
+          const uint8_t* ks = scale_slice ? p + k_slice + v_slice : nullptr;
+          const host::KvSnapshotSlice src{p, p + k_slice, ks, ks ? ks + scale_slice : nullptr,
                                           kv_blk_b, scale_blk_b};
           auto restored = host::kv_tier_restore_snapshot_paged(
               kv_tier, g, q, slot_phys, kv_dst_slots.data(), restore_blocks, src, c.k_pool.data,
@@ -5932,9 +5967,9 @@ struct ModelRunner::Impl {
         }
 
         copies.runs(c.k_pool.data, p, kv_dst_slots.data(), restore_blocks, kv_blk_b);
-        p += kv_slice;
-        copies.runs(c.v_pool.data, p, kv_dst_slots.data(), restore_blocks, kv_blk_b);
-        p += kv_slice;
+        p += k_slice;
+        copies.runs(c.v_pool.data, p, kv_dst_slots.data(), restore_blocks, kv_v_blk_b);
+        p += v_slice;
         if (scale_slice > 0) {
           copies.runs(c.k_scales.data, p, kv_dst_slots.data(), restore_blocks, scale_blk_b);
           p += scale_slice;
@@ -5966,7 +6001,8 @@ struct ModelRunner::Impl {
     const size_t est_qsa_size =
         sizeof(QsaRadixSnapHeader) +
         2ULL * gpus[0].qsa_caches.size() *
-            (static_cast<size_t>(m_blks) * (gpus[0].qsa_block_kv_bytes * 2ULL + 1024ULL) +
+            (static_cast<size_t>(m_blks) *
+                 (gpus[0].qsa_block_kv_bytes + gpus[0].qsa_block_v_bytes + 1024ULL) +
              65536ULL);
     return radix_cache.acquire_snapshot(id, dn_ple_size, est_qsa_size, snapshot);
   }
@@ -6019,7 +6055,8 @@ struct ModelRunner::Impl {
     const size_t blocks = (sl.prompt_len + model_cfg.qsa_block_size - 1) / model_cfg.qsa_block_size;
     const size_t scales = c.k_scales.empty() ? 0 : c.k_scales.nbytes() / dev.qsa_gpu_slots;
     const size_t block = static_cast<size_t>(c.indexer_kv_heads) * c.indexer_head_dim +
-                         c.indexer_kv_heads * 2 + 2 * (dev.qsa_block_kv_bytes + scales);
+                         c.indexer_kv_heads * 2 + dev.qsa_block_kv_bytes + dev.qsa_block_v_bytes +
+                         2 * scales;
     const size_t layers = qsa_layer_indices.size() + (sl.mtp_seq_len > 0 ? 1 : 0);
     const size_t fixed = dev.deltanet_single_slot_bytes + dev.ple_conv_single_slot_bytes +
                          model_cfg.hc_stream_dim() * 2 + layers * (tail.tail_bf16_bytes + tail.tail_pos_bytes);
@@ -6143,7 +6180,7 @@ struct ModelRunner::Impl {
         }
         const int32_t* slots_kv = tiered ? hot.data() : phys;
         runs(c.k_pool.data, slots_kv, dev.qsa_block_kv_bytes);
-        runs(c.v_pool.data, slots_kv, dev.qsa_block_kv_bytes);
+        runs(c.v_pool.data, slots_kv, dev.qsa_block_v_bytes);
         if (!c.k_scales.empty()) {
           const size_t scales = c.k_scales.nbytes() / dev.qsa_gpu_slots;
           runs(c.k_scales.data, slots_kv, scales);
@@ -11184,7 +11221,8 @@ Status ModelRunner::switch_profile(Profile new_profile,
   const auto est = estimate_vram_budget(impl_->model_cfg, trial_cfg);
   if (est.exceeds_usable_vram || est.total_per_gpu_gib > VramBudgetEstimate::kUsableVramCapGiB) {
     return Status::error("Requested profile/kv_mode exceeds RTX 3060 11.65 GiB usable VRAM (" +
-                         std::to_string(est.total_per_gpu_gib) + " GiB); use fp8-tiered or fp4-vram");
+                         std::to_string(est.total_per_gpu_gib) +
+                         " GiB); use fp8-tiered, fwht4-vram, fwht-k4v3-vram, or fp4-vram");
   }
 
   // Pre-validate dense shards BEFORE releasing existing buffers so failures leave engine intact!

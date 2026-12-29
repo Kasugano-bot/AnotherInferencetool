@@ -32,6 +32,8 @@ const char* kv_mode_name(KvMode m) {
     case KvMode::Fp8Tiered: return "fp8-tiered";
     case KvMode::Fp8Vram: return "fp8-vram";
     case KvMode::Bf16Tiered: return "bf16-tiered";
+    case KvMode::Fwht4Vram: return "fwht4-vram";
+    case KvMode::FwhtK4V3Vram: return "fwht-k4v3-vram";
   }
   return "fp4-vram";
 }
@@ -88,6 +90,14 @@ bool parse_kv_mode(const std::string& s, KvMode& out) {
   }
   if (s == "bf16-tiered" || s == "bf16_tiered") {
     out = KvMode::Bf16Tiered;
+    return true;
+  }
+  if (s == "fwht4-vram" || s == "fwht4_vram") {
+    out = KvMode::Fwht4Vram;
+    return true;
+  }
+  if (s == "fwht-k4v3-vram" || s == "fwht_k4v3_vram" || s == "fwht43-vram") {
+    out = KvMode::FwhtK4V3Vram;
     return true;
   }
   return false;
@@ -233,7 +243,9 @@ bool parse_cli_args(int argc, char** argv, RuntimeConfig& out, std::string& erro
       std::string v;
       if (!need_val(v)) return false;
       if (!parse_kv_mode(v, out.kv_mode)) {
-        error_msg = "Invalid --kv-mode (expected fp4-vram|fp8-tiered|fp8-vram|bf16-tiered): " + v;
+        error_msg =
+            "Invalid --kv-mode (expected fp4-vram|fp8-tiered|fp8-vram|bf16-tiered|fwht4-vram|fwht-k4v3-vram): " +
+            v;
         return false;
       }
       out.kv_mode_explicit = true;
@@ -620,6 +632,8 @@ VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeC
   // 10+1 QSA layers 256K KV Cache (TP=2 -> 1 KV head/GPU x 256 dim x 2 (K+V)):
   //   FP4-g16 (5 bits/elem incl. FP16 group-16 scales): 11 * 262144 * 512 * (5/8) = 0.859 GiB/GPU
   //   FP8-vram (8.5 bits/elem incl. scales):            11 * 262144 * 512 * (8.5/8) = 1.461 GiB/GPU
+  //   FWHT4-vram (4.0625 bits/elem incl. g256 FP16):    11 * 262144 * 512 * (4.0625/8) = 0.698 GiB/GPU
+  //   FWHT-K4V3-vram (3.5625 bits/elem incl. g256):     11 * 262144 * 512 * (3.5625/8) = 0.612 GiB/GPU
   const double kv_elems_per_gpu = static_cast<double>(n_qsa_total) *
                                   static_cast<double>(rt.max_context) *
                                   (static_cast<double>(model.qsa_num_key_value_heads) / 2.0) *
@@ -634,6 +648,12 @@ VramBudgetEstimate estimate_vram_budget(const ModelConfig& model, const RuntimeC
       break;
     case KvMode::Fp8Vram:
       est.kv_vram_gib = (kv_elems_per_gpu * (8.5 / 8.0)) / kGiB;
+      break;
+    case KvMode::Fwht4Vram:
+      est.kv_vram_gib = (kv_elems_per_gpu * (4.0625 / 8.0)) / kGiB;
+      break;
+    case KvMode::FwhtK4V3Vram:
+      est.kv_vram_gib = (kv_elems_per_gpu * (3.5625 / 8.0)) / kGiB;
       break;
   }
 
