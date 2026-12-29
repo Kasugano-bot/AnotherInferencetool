@@ -279,4 +279,7 @@ Status hc_w4a16_up_mix_reduce(const TensorView& down_bf16,
                               int32_t hidden_size,
                               void* cuda_stream);
 
+// DeltaNet fast chunkwise-64 FP16-TC scan runtime override (-1 = use AIT_DN_FAST_SCAN env var).
+void set_deltanet_fast_scan_override(int mode);
+
 }  // namespace ait::kernels::internal

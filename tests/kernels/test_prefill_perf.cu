@@ -2,6 +2,7 @@
 #include "ait/kernels.h"
 #include "ait/pack_format.h"
 #include "ait/tensor.h"
+#include "cuda_helpers.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1882,6 +1883,231 @@ void test_int8_prefill_bench(DevBuf<uint8_t>& ws, CudaStream& strm) {
   }
 }
 
+// 8. DeltaNet Fast Chunkwise-64 FP16-TC Scan (2-Hv GQA Sharing + TC-Schur UT Invert + Double-Buffered Scan)
+void test_deltanet_fast_scan(DevBuf<uint8_t>& ws, CudaStream& strm) {
+  std::printf("\n=== 8. DeltaNet Fast Chunkwise-64 FP16-TC Scan (Sub-Opt 4C) ===\n");
+  CHECK_CUDA(cudaSetDevice(0));
+  void* cs = strm.native_handle();
+  CudaEvent e0, e1;
+  CHECK_OK(e0.create(0));
+  CHECK_OK(e1.create(0));
+
+  // Parity (Normal + 200x V-outlier), 64-chunk L=4096 Recurrence Drift & L=2048 Speed Benchmark
+  {
+    kernels::deltanet::DeltaNetParams dp;
+    dp.num_k_heads_local = 8; dp.num_v_heads_local = 16;
+    dp.key_head_dim = 128; dp.val_head_dim = 128; dp.conv_kernel_size = 4; dp.eps = 1e-6f;
+    const int32_t conv_dim = (2 * dp.num_k_heads_local + dp.num_v_heads_local) * 128;
+
+    // (i) Exact L=195 + Outlier V=200x parity vs sequential FP32 decode reference
+    for (int outlier : {0, 1}) {
+      const int32_t L = 195;
+      auto qkv_f = rand_vec(size_t(L) * conv_dim, 9201 + outlier, 0.25f);
+      if (outlier) {
+        // Inject 200x outlier into V channels on several rows to test dynamic v_scale!
+        for (int t = 10; t < 180; t += 23) {
+          for (int c = 2048; c < 4096; c += 17) qkv_f[size_t(t) * conv_dim + c] *= 200.0f;
+        }
+      }
+      auto qkv16 = to_bf16_vec(qkv_f);
+      auto z16 = to_bf16_vec(rand_vec(size_t(L) * 16 * 128, 9202 + outlier, 0.25f));
+      auto cw16 = to_bf16_vec(rand_vec(size_t(conv_dim) * 4, 9203 + outlier, 0.2f));
+      auto a16 = to_bf16_vec(rand_vec(size_t(L) * 16, 9204 + outlier, 0.2f));
+      auto b16 = to_bf16_vec(rand_vec(size_t(L) * 16, 9205 + outlier, 0.2f));
+      auto alog = rand_vec(16, 9206 + outlier, 0.1f);
+      auto dtb = rand_vec(16, 9207 + outlier, 0.1f);
+      auto nw = rand_vec(128, 9208 + outlier, 0.1f);
+      for (auto& v : nw) v += 1.0f;
+
+      DevBuf<uint16_t> dqkv(qkv16.size()), dz(z16.size()), dcw(cw16.size()), da(a16.size()), db(b16.size());
+      DevBuf<float> dalog(alog.size()), ddtb(dtb.size()), dnw(nw.size());
+      dqkv.copy_from(qkv16); dz.copy_from(z16); dcw.copy_from(cw16); da.copy_from(a16); db.copy_from(b16);
+      dalog.copy_from(alog); ddtb.copy_from(dtb); dnw.copy_from(nw);
+
+      auto vqkv = TensorView::make_contiguous(dqkv.ptr, {1, L, conv_dim}, DType::BF16);
+      auto vz = TensorView::make_contiguous(dz.ptr, {1, L, 16 * 128}, DType::BF16);
+      auto vcw = TensorView::make_contiguous(dcw.ptr, {conv_dim, 4}, DType::BF16);
+      auto va = TensorView::make_contiguous(da.ptr, {1, L, 16}, DType::BF16);
+      auto vb = TensorView::make_contiguous(db.ptr, {1, L, 16}, DType::BF16);
+      auto valog = TensorView::make_contiguous(dalog.ptr, {16}, DType::FP32);
+      auto vdtb = TensorView::make_contiguous(ddtb.ptr, {16}, DType::FP32);
+      auto vnw = TensorView::make_contiguous(dnw.ptr, {128}, DType::FP32);
+
+      DevBuf<float> s_ref(16 * 128 * 128); s_ref.copy_from_zero();
+      DevBuf<uint16_t> c_ref(conv_dim * 3); c_ref.copy_from_zero();
+      DevBuf<uint16_t> o_ref(size_t(L) * 16 * 128);
+      kernels::deltanet::DeltaNetLayerState st_ref{
+          TensorView::make_contiguous(s_ref.ptr, {1, 16, 128, 128}, DType::FP32),
+          TensorView::make_contiguous(c_ref.ptr, {1, conv_dim, 3}, DType::BF16)};
+      auto vo_ref = TensorView::make_contiguous(o_ref.ptr, {1, L, 16, 128}, DType::BF16);
+      CHECK_OK(kernels::deltanet::deltanet_decode_step(vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_ref, vo_ref, dp, cs));
+      CHECK_OK(strm.synchronize());
+      auto ref_o = from_bf16_vec(o_ref.copy_to());
+      auto ref_s = s_ref.copy_to();
+      auto ref_c = c_ref.copy_to();
+
+      for (int mode : {0, 1, 2}) {
+        kernels::internal::set_deltanet_fast_scan_override(mode);
+        DevBuf<float> s_chk(16 * 128 * 128); s_chk.copy_from_zero();
+        DevBuf<uint16_t> c_chk(conv_dim * 3); c_chk.copy_from_zero();
+        DevBuf<uint16_t> o_chk(size_t(L) * 16 * 128);
+        kernels::deltanet::DeltaNetLayerState st_chk{
+            TensorView::make_contiguous(s_chk.ptr, {1, 16, 128, 128}, DType::FP32),
+            TensorView::make_contiguous(c_chk.ptr, {1, conv_dim, 3}, DType::BF16)};
+        auto vo_chk = TensorView::make_contiguous(o_chk.ptr, {1, L, 16, 128}, DType::BF16);
+        CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+            vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_chk, vo_chk, dp, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        char lbl_o[96], lbl_s[96];
+        std::snprintf(lbl_o, sizeof(lbl_o), "DeltaNet FastScan=%d %s out (L=195)",
+                      mode, outlier ? "Outlier200x" : "Normal");
+        std::snprintf(lbl_s, sizeof(lbl_s), "DeltaNet FastScan=%d %s state (L=195)",
+                      mode, outlier ? "Outlier200x" : "Normal");
+        assert_cos(lbl_o, from_bf16_vec(o_chk.copy_to()), ref_o, 0.9995);
+        assert_cos(lbl_s, s_chk.copy_to(), ref_s, 0.9995);
+        if (c_chk.copy_to() != ref_c) {
+          std::fprintf(stderr, "FATAL: DeltaNet FastScan=%d conv_state mismatch!\n", mode);
+          std::exit(1);
+        }
+      }
+    }
+
+    // (ib) Non-paired GVA=1 (Hk=8, Hv=8 -> kPairHv=false) parity vs sequential FP32 decode reference
+    {
+      kernels::deltanet::DeltaNetParams dp1 = dp;
+      dp1.num_k_heads_local = 8; dp1.num_v_heads_local = 8;
+      const int32_t L = 130;
+      const int32_t cd1 = (2 * 8 + 8) * 128;
+      auto qkv16 = to_bf16_vec(rand_vec(size_t(L) * cd1, 9251, 0.25f));
+      auto z16 = to_bf16_vec(rand_vec(size_t(L) * 8 * 128, 9252, 0.25f));
+      auto cw16 = to_bf16_vec(rand_vec(size_t(cd1) * 4, 9253, 0.2f));
+      auto a16 = to_bf16_vec(rand_vec(size_t(L) * 8, 9254, 0.2f));
+      auto b16 = to_bf16_vec(rand_vec(size_t(L) * 8, 9255, 0.2f));
+      auto alog = rand_vec(8, 9256, 0.1f);
+      auto dtb = rand_vec(8, 9257, 0.1f);
+      auto nw = rand_vec(128, 9258, 0.1f);
+      for (auto& v : nw) v += 1.0f;
+      DevBuf<uint16_t> dqkv(qkv16.size()), dz(z16.size()), dcw(cw16.size()), da(a16.size()), db(b16.size());
+      DevBuf<float> dalog(alog.size()), ddtb(dtb.size()), dnw(nw.size());
+      dqkv.copy_from(qkv16); dz.copy_from(z16); dcw.copy_from(cw16); da.copy_from(a16); db.copy_from(b16);
+      dalog.copy_from(alog); ddtb.copy_from(dtb); dnw.copy_from(nw);
+      auto vqkv = TensorView::make_contiguous(dqkv.ptr, {1, L, cd1}, DType::BF16);
+      auto vz = TensorView::make_contiguous(dz.ptr, {1, L, 8 * 128}, DType::BF16);
+      auto vcw = TensorView::make_contiguous(dcw.ptr, {cd1, 4}, DType::BF16);
+      auto va = TensorView::make_contiguous(da.ptr, {1, L, 8}, DType::BF16);
+      auto vb = TensorView::make_contiguous(db.ptr, {1, L, 8}, DType::BF16);
+      auto valog = TensorView::make_contiguous(dalog.ptr, {8}, DType::FP32);
+      auto vdtb = TensorView::make_contiguous(ddtb.ptr, {8}, DType::FP32);
+      auto vnw = TensorView::make_contiguous(dnw.ptr, {128}, DType::FP32);
+      DevBuf<float> s_ref(8 * 128 * 128), s_chk(8 * 128 * 128);
+      DevBuf<uint16_t> c_ref(cd1 * 3), c_chk(cd1 * 3), o_ref(size_t(L) * 8 * 128), o_chk(size_t(L) * 8 * 128);
+      s_ref.copy_from_zero(); c_ref.copy_from_zero();
+      s_chk.copy_from_zero(); c_chk.copy_from_zero();
+      kernels::deltanet::DeltaNetLayerState st_ref{
+          TensorView::make_contiguous(s_ref.ptr, {1, 8, 128, 128}, DType::FP32),
+          TensorView::make_contiguous(c_ref.ptr, {1, cd1, 3}, DType::BF16)};
+      kernels::deltanet::DeltaNetLayerState st_chk{
+          TensorView::make_contiguous(s_chk.ptr, {1, 8, 128, 128}, DType::FP32),
+          TensorView::make_contiguous(c_chk.ptr, {1, cd1, 3}, DType::BF16)};
+      auto vo_ref = TensorView::make_contiguous(o_ref.ptr, {1, L, 8, 128}, DType::BF16);
+      auto vo_chk = TensorView::make_contiguous(o_chk.ptr, {1, L, 8, 128}, DType::BF16);
+      CHECK_OK(kernels::deltanet::deltanet_decode_step(vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_ref, vo_ref, dp1, cs));
+      kernels::internal::set_deltanet_fast_scan_override(1);
+      CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+          vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_chk, vo_chk, dp1, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      assert_cos("DeltaNet FastScan=1 GVA1 out (L=130)", from_bf16_vec(o_chk.copy_to()), from_bf16_vec(o_ref.copy_to()), 0.9995);
+      assert_cos("DeltaNet FastScan=1 GVA1 state (L=130)", s_chk.copy_to(), s_ref.copy_to(), 0.9995);
+      kernels::internal::set_deltanet_fast_scan_override(-1);
+    }
+
+    // (ii) Long-horizon 64-chunk (L=4096) recurrence drift stress test + L=2048 speed ablation!
+    {
+      const int32_t LL = 4096;
+      auto qkv16 = to_bf16_vec(rand_vec(size_t(LL) * conv_dim, 9301, 0.25f));
+      auto z16 = to_bf16_vec(rand_vec(size_t(LL) * 16 * 128, 9302, 0.25f));
+      auto cw16 = to_bf16_vec(rand_vec(size_t(conv_dim) * 4, 9303, 0.2f));
+      auto a16 = to_bf16_vec(rand_vec(size_t(LL) * 16, 9304, 0.2f));
+      auto b16 = to_bf16_vec(rand_vec(size_t(LL) * 16, 9305, 0.2f));
+      auto alog = rand_vec(16, 9306, 0.1f);
+      auto dtb = rand_vec(16, 9307, 0.1f);
+      auto nw = rand_vec(128, 9308, 0.1f);
+      for (auto& v : nw) v += 1.0f;
+
+      DevBuf<uint16_t> dqkv(qkv16.size()), dz(z16.size()), dcw(cw16.size()), da(a16.size()), db(b16.size());
+      DevBuf<float> dalog(alog.size()), ddtb(dtb.size()), dnw(nw.size());
+      dqkv.copy_from(qkv16); dz.copy_from(z16); dcw.copy_from(cw16); da.copy_from(a16); db.copy_from(b16);
+      dalog.copy_from(alog); ddtb.copy_from(dtb); dnw.copy_from(nw);
+
+      auto vqkv = TensorView::make_contiguous(dqkv.ptr, {1, LL, conv_dim}, DType::BF16);
+      auto vz = TensorView::make_contiguous(dz.ptr, {1, LL, 16 * 128}, DType::BF16);
+      auto vcw = TensorView::make_contiguous(dcw.ptr, {conv_dim, 4}, DType::BF16);
+      auto va = TensorView::make_contiguous(da.ptr, {1, LL, 16}, DType::BF16);
+      auto vb = TensorView::make_contiguous(db.ptr, {1, LL, 16}, DType::BF16);
+      auto valog = TensorView::make_contiguous(dalog.ptr, {16}, DType::FP32);
+      auto vdtb = TensorView::make_contiguous(ddtb.ptr, {16}, DType::FP32);
+      auto vnw = TensorView::make_contiguous(dnw.ptr, {128}, DType::FP32);
+
+      DevBuf<float> s_base(16 * 128 * 128); s_base.copy_from_zero();
+      DevBuf<uint16_t> c_base(conv_dim * 3); c_base.copy_from_zero();
+      DevBuf<uint16_t> o_base(size_t(LL) * 16 * 128);
+      kernels::deltanet::DeltaNetLayerState st_base{
+          TensorView::make_contiguous(s_base.ptr, {1, 16, 128, 128}, DType::FP32),
+          TensorView::make_contiguous(c_base.ptr, {1, conv_dim, 3}, DType::BF16)};
+      auto vo_base = TensorView::make_contiguous(o_base.ptr, {1, LL, 16, 128}, DType::BF16);
+      kernels::internal::set_deltanet_fast_scan_override(0);
+      CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+          vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_base, vo_base, dp, ws.ptr, ws.count, cs));
+      CHECK_OK(strm.synchronize());
+      auto base_o = from_bf16_vec(o_base.copy_to());
+      auto base_s = s_base.copy_to();
+
+      for (int mode : {1, 2}) {
+        kernels::internal::set_deltanet_fast_scan_override(mode);
+        DevBuf<float> s_f(16 * 128 * 128); s_f.copy_from_zero();
+        DevBuf<uint16_t> c_f(conv_dim * 3); c_f.copy_from_zero();
+        DevBuf<uint16_t> o_f(size_t(LL) * 16 * 128);
+        kernels::deltanet::DeltaNetLayerState st_f{
+            TensorView::make_contiguous(s_f.ptr, {1, 16, 128, 128}, DType::FP32),
+            TensorView::make_contiguous(c_f.ptr, {1, conv_dim, 3}, DType::BF16)};
+        auto vo_f = TensorView::make_contiguous(o_f.ptr, {1, LL, 16, 128}, DType::BF16);
+        CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+            vqkv, vz, vcw, va, vb, valog, vdtb, vnw, st_f, vo_f, dp, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        char lo[96], ls[96];
+        std::snprintf(lo, sizeof(lo), "DeltaNet 64-chunk Drift FastScan=%d out", mode);
+        std::snprintf(ls, sizeof(ls), "DeltaNet 64-chunk Drift FastScan=%d state", mode);
+        assert_cos(lo, from_bf16_vec(o_f.copy_to()), base_o, 0.9995);
+        assert_cos(ls, s_f.copy_to(), base_s, 0.9995);
+      }
+
+      // L=2048 speed ablation (x30 DeltaNet layers/chunk)
+      const int32_t LB = 2048;
+      auto vbqkv = TensorView::make_contiguous(dqkv.ptr, {1, LB, conv_dim}, DType::BF16);
+      auto vbz = TensorView::make_contiguous(dz.ptr, {1, LB, 16 * 128}, DType::BF16);
+      auto vba = TensorView::make_contiguous(da.ptr, {1, LB, 16}, DType::BF16);
+      auto vbb = TensorView::make_contiguous(db.ptr, {1, LB, 16}, DType::BF16);
+      auto vbout = TensorView::make_contiguous(o_base.ptr, {1, LB, 16, 128}, DType::BF16);
+      for (int mode : {0, 1, 2}) {
+        kernels::internal::set_deltanet_fast_scan_override(mode);
+        for (int i = 0; i < 3; ++i)
+          CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+              vbqkv, vbz, vcw, vba, vbb, valog, vdtb, vnw, st_base, vbout, dp, ws.ptr, ws.count, cs));
+        CHECK_OK(strm.synchronize());
+        CHECK_OK(e0.record(strm));
+        for (int i = 0; i < 15; ++i)
+          CHECK_OK(kernels::deltanet::deltanet_prefill_chunkwise(
+              vbqkv, vbz, vcw, vba, vbb, valog, vdtb, vnw, st_base, vbout, dp, ws.ptr, ws.count, cs));
+        CHECK_OK(e1.record(strm)); CHECK_OK(e1.synchronize());
+        double ms = CudaEvent::elapsed_ms(e0, e1) / 15.0;
+        std::printf("  [BENCH 4C]    DeltaNet FastScan=%d (L=2048): %.3f ms/layer (x30 = %.1f ms/chunk)\n",
+                    mode, ms, ms * 30.0);
+      }
+      kernels::internal::set_deltanet_fast_scan_override(-1);
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1895,6 +2121,11 @@ int main(int argc, char** argv) {
   if (argc == 2 && std::strcmp(argv[1], "--int8-bench") == 0) {
     DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
     test_int8_prefill_bench(ws, strm);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dn-fast-only") == 0) {
+    DevBuf<uint8_t> ws(64ULL * 1024 * 1024, 0);
+    test_deltanet_fast_scan(ws, strm);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--short-only") == 0) {
@@ -1922,6 +2153,7 @@ int main(int argc, char** argv) {
   test_router_prefill(strm);
   test_moe_prefill_bm64(ws, strm);
   test_deltanet_prefill_scan(ws, strm);
+  test_deltanet_fast_scan(ws, strm);
   test_fp8_prefill_allreduce();
   test_qsa_prefill_tc(ws, strm);
   test_int8_prefill_bench(ws, strm);
